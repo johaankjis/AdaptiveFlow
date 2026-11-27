@@ -529,9 +529,12 @@ def _event_plan(workload: Mapping[str, Any], poll_interval_s: float):
     for k in range(poll_count + 1):
         events.append((round(k * poll_interval_s, 6), 0, "poll", None))
     for phase in workload["phases"]:
-        events.append((float(phase["start_s"]), 1, "phase_start", phase))
-        events.append((float(phase["end_s"]), 2, "phase_end", phase))
-    events.append((trial_duration, 3, "trial_end", None))
+        start_s = float(phase["start_s"])
+        prepare_s = max(0.0, start_s - 1.0)
+        events.append((prepare_s, 1, "server_prepare", phase))
+        events.append((start_s, 2, "phase_start", phase))
+        events.append((float(phase["end_s"]), 3, "phase_end", phase))
+    events.append((trial_duration, 4, "trial_end", None))
     events.sort(key=lambda item: (item[0], item[1]))
     return events
 
@@ -609,10 +612,10 @@ def run_experiment(
 
         dst_ip = plan.hosts[ENDPOINT_DST].ip
         ping_proc = backend.start_host_process(
-            ENDPOINT_SRC, ["ping", "-i", str(probe_interval_s), "-D", dst_ip])
+            ENDPOINT_SRC, ["ping", "-n", "-i", str(probe_interval_s), "-D", dst_ip])
 
         client_procs: dict[tuple[str, str], Any] = {}
-        server_procs: dict[str, Any] = {}
+        server_procs: dict[tuple[str, str], Any] = {}
 
         with open(counters_path, "w", encoding="utf-8") as counters_fh:
             def wait_until(target_s: float) -> None:
@@ -629,12 +632,24 @@ def run_experiment(
                     for sample in backend.read_link_counters(elapsed_s):
                         counters_fh.write(json.dumps(sample.to_dict()) + "\n")
                     counters_fh.flush()
+                elif kind == "server_prepare":
+                    phase_id = payload["phase_id"]
+                    for flow in payload["flows"]:
+                        skey = (phase_id, str(flow["dst_port"]))
+                        if skey not in server_procs:
+                            server_procs[skey] = backend.start_host_process(
+                                ENDPOINT_DST,
+                                ["iperf3", "-s", "-p", str(flow["dst_port"]), "-1", "-J"],
+                            )
                 elif kind == "phase_start":
                     phase_id = payload["phase_id"]
                     for flow in payload["flows"]:
-                        server_procs[str(flow["dst_port"])] = backend.start_host_process(
-                            ENDPOINT_DST,
-                            ["iperf3", "-s", "-p", str(flow["dst_port"]), "-1", "-J"])
+                        skey = (phase_id, str(flow["dst_port"]))
+                        if skey not in server_procs:
+                            server_procs[skey] = backend.start_host_process(
+                                ENDPOINT_DST,
+                                ["iperf3", "-s", "-p", str(flow["dst_port"]), "-1", "-J"],
+                            )
                         client_command = [
                             "iperf3", "-u", "-c", dst_ip,
                             "-p", str(flow["dst_port"]),
@@ -654,7 +669,11 @@ def run_experiment(
                     for key, proc in list(client_procs.items()):
                         if key[0] != phase_id:
                             continue
-                        result = proc.wait()
+                        try:
+                            result = proc.wait(timeout_s=15.0)
+                        except subprocess.TimeoutExpired:
+                            proc.terminate()
+                            result = proc.wait(timeout_s=5.0)
                         (raw_dir / f"iperf3_{key[0]}_{key[1]}.json").write_text(
                             result.stdout, encoding="utf-8")
                         client_procs.pop(key)
@@ -663,11 +682,23 @@ def run_experiment(
                             "flow_id": key[1],
                             "planned_s": event_time, "observed_s": clock() - t0,
                         })
-                    for key in list(server_procs):
-                        server_procs.pop(key).wait()
+                    for skey in [k for k in list(server_procs) if k[0] == phase_id]:
+                        sproc = server_procs.pop(skey)
+                        try:
+                            sproc.wait(timeout_s=5.0)
+                        except subprocess.TimeoutExpired:
+                            sproc.terminate()
+                            try:
+                                sproc.wait(timeout_s=2.0)
+                            except subprocess.TimeoutExpired:
+                                sproc.kill()
                 elif kind == "trial_end":
                     ping_proc.terminate()
-                    ping_result = ping_proc.wait()
+                    try:
+                        ping_result = ping_proc.wait(timeout_s=5.0)
+                    except subprocess.TimeoutExpired:
+                        ping_proc.kill()
+                        ping_result = ping_proc.wait(timeout_s=2.0)
                     ping_log_path.write_text(ping_result.stdout, encoding="utf-8")
     finally:
         teardown_report = backend.stop()

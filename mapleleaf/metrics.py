@@ -218,7 +218,7 @@ def parse_iperf3_udp_json(data_or_path: Any, *, offered_rate_bps: int | None = N
 # ---------------------------------------------------------------------------
 
 _REPLY_LINE = re.compile(
-    r"(?:\[(?P<stamp>\d+(?:\.\d+)?)\])?\s*"
+    r"^\s*(?:\[(?P<stamp>\d+(?:\.\d+)?)\]\s+)?.*?"
     r"icmp_seq=(?P<seq>\d+).*?time=(?P<rtt>[\d.]+)\s*ms"
 )
 _PING_SUMMARY = re.compile(
@@ -401,17 +401,19 @@ def compute_link_utilization(
 
         for link_id, link_samples in sorted(by_link.items()):
             capacity = max(s.capacity_bps for s in link_samples) if link_samples else 0
-            # Baseline: the last snapshot at or before the window opens so the
-            # phase is credited exactly with the bytes it produced.
+            # Baseline: the last snapshot at or before the window opens (with a
+            # small tolerance for real Linux timer wake-up jitter) so the phase
+            # is credited accurately with the bytes it produced.
+            boundary_tol = 0.05
             baseline = None
             for s in reversed(link_samples):
-                if s.elapsed_s <= start_s:
+                if s.elapsed_s <= start_s + boundary_tol:
                     baseline = s
                     break
             window = [
                 s for s in link_samples
                 if (baseline is None or s.elapsed_s > baseline.elapsed_s)
-                and s.elapsed_s <= end_s
+                and s.elapsed_s <= end_s + boundary_tol
             ]
             series = ([baseline] if baseline is not None else []) + window
             tx_bytes = rx_bytes = tx_dropped = rx_dropped = 0

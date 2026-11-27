@@ -20,19 +20,21 @@ The proposed Mininet and Open vSwitch experiments require a separate runtime. Us
 
 Define a versioned diamond topology and a static shortest-hop policy with a deterministic tie-break. Verify equal-hop paths and unreachable destinations with Python tests. Generate seeded traffic schedules with offered load below and above the selected route's bottleneck and define a versioned experiment manifest. Document the handoff from those offline models to a future Mininet runner.
 
-## M2B — Emulated routing baseline (proposed)
+## M2B — Emulated routing baseline (pending live validation on Ubuntu 24.04.5 LTS)
 
-1. From a fresh approved VM, a second operator can follow the checked-in setup and run instructions to recreate the stack. A smoke test confirms the controller can program an OpenFlow 1.3 switch and send traffic through the installed rules.
+Development and offline verification stay on the ZimaOS T3 container; live Mininet emulation runs natively on the operator's Ubuntu 24.04.5 LTS PC (`amd64`, kernel `7.0.0-44-generic`, 15 GiB RAM / 12 GiB available, with `openvswitch`, `sch_htb`, `sch_netem`, and `veth` modules verified available). No VM is provisioned, and physical host network interfaces are never modified.
+
+1. From the target Ubuntu 24.04.5 LTS PC, an operator can follow [docs/ubuntu-install.md](docs/ubuntu-install.md) and [scripts/setup_ubuntu.sh](scripts/setup_ubuntu.sh) to recreate the stack, verify readiness with [scripts/verify_ubuntu_env.py](scripts/verify_ubuntu_env.py), and run a smoke test confirming OS-Ken programs an OpenFlow 1.3 switch and passes traffic through the installed rules.
 2. The emulation uses the M2A topology and policy to verify that installed rules and observed traffic follow the expected path.
 3. The M2A workload delivers traffic end to end in the uncongested phase. In the congested phase, measured traffic confirms the configured bottleneck. The baseline retains its static route throughout.
 4. Two clean runs from the same commit and scenario produce the same expected route and traffic schedule. Each run writes a manifest, raw measurements, and a machine-readable summary of per-flow goodput and loss, probe RTT, link utilization, and controller rule changes. Document the measurement intervals and the observed variability between runs.
 5. The runner tears down the topology after success and failure. The second run starts without leftover Mininet interfaces or Open vSwitch bridges from the first.
 
-### Prerequisites for M2B
+### Operator live validation checklist for M2B
 
-- Approve emulation and identify an isolated VM runtime. Confirm the availability of a hypervisor and access to administer the guest.
-- Select a reproducible guest image and kernel with network namespaces, veth, the Open vSwitch datapath, HTB, and netem. Install the guest tools and verify the specified OpenFlow 1.3 session with OS-Ken.
-- Establish and lock the Python dependencies. Record the exact guest image, kernel, and package versions once the stack is verified together.
+- Transfer `m2b-emulation-baseline` to the Ubuntu 24.04.5 LTS PC and run [scripts/setup_ubuntu.sh](scripts/setup_ubuntu.sh) (installing `mininet` `2.3.0-1.1`, `openvswitch-switch` `3.3.9-0ubuntu0.24.04.1`, `iperf3` `3.16-1build2`, and `.venv` with `os-ken==5.0.0`).
+- Verify readiness with `python3 scripts/verify_ubuntu_env.py --json`.
+- Execute the OpenFlow 1.3 smoke test, two repeated `diamond-v1` baseline trials (`seed=42`), variability comparison, and teardown hygiene check per [docs/ubuntu-m2b-runbook.md](docs/ubuntu-m2b-runbook.md).
 
 ## Later milestones
 

@@ -55,7 +55,7 @@ and CLI entry points for Milestone M2B (Emulated routing baseline on Ubuntu
 2. **Controller IPC (`mapleleaf/controller.py`):**
    - Pure-Python rule planner/validator testable without `os-ken`.
    - Thin `BaselineOpenFlow13Controller` (`OSKenApp`) subclass loaded by
-     `osken-manager --ofp-tcp-listen-host 127.0.0.1 --ofp-tcp-listen-port 6653 mapleleaf/controller.py`.
+     `osken-manager --ofp-listen-host 127.0.0.1 --ofp-tcp-listen-port 6653 mapleleaf.controller`.
    - Reads `RoutePlan` JSON from `MAPLELEAF_CONTROLLER_PLAN`.
    - Appends `ControllerEvent` JSONL lines (`switch_connected`, `flow_mod_install`,
      etc.) to `MAPLELEAF_CONTROLLER_EVENTS`.

@@ -349,7 +349,7 @@ class TestSetupScriptAndDocs(unittest.TestCase):
     def test_requirements_emulation_txt_pinned_and_documented(self) -> None:
         self.assertTrue(REQUIREMENTS_PATH.is_file())
         content = REQUIREMENTS_PATH.read_text(encoding="utf-8")
-        self.assertIn("os-ken==2.11.0", content)
+        self.assertIn("os-ken==5.0.0", content)
         self.assertIn("standard library", content)
         self.assertIn("ZERO packages", content)
 

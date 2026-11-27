@@ -20,7 +20,7 @@ step-by-step live experiment runbook.
 | `openvswitch-switch` / `openvswitch-common` (APT) | `3.3.9-0ubuntu0.24.04.1` | OpenFlow 1.3 kernel switch datapath and CLI tools |
 | `iperf3` (APT) | `3.16-1build2` | Per-flow UDP traffic generation and receiver JSON output |
 | `iproute2` / `iputils-ping` / `python3-venv` / `git` | Ubuntu 24.04 standard APT packages | Namespace management, ICMP RTT probes, virtualenv, and Git provenance |
-| Python Virtualenv (`.venv`) | `python3 -m venv --system-site-packages .venv` | Preserves APT `mininet` visibility while isolating `os-ken==2.11.0` from PEP 668 system Python |
+| Python Virtualenv (`.venv`) | `python3 -m venv --system-site-packages .venv` | Preserves APT `mininet` visibility while isolating `os-ken==5.0.0` from PEP 668 system Python |
 
 ## 2. Physical Network Interface Isolation & Safety Guarantees
 
