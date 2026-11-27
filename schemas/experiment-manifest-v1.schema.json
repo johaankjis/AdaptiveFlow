@@ -1,0 +1,212 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "schemas/experiment-manifest-v1.schema.json",
+  "title": "MapleLeaf experiment manifest (v1)",
+  "description": "Offline baseline manifest for one MapleLeaf experiment run: schema version, experiment/run identity, full Git commit, topology and workload identity/version and seed, policy and tool versions, config fingerprints, artifacts, and provenance. Built by mapleleaf.manifest.build_manifest; validated offline by mapleleaf.manifest.validate_manifest.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "experiment_id",
+    "run_id",
+    "trial_index",
+    "git_commit",
+    "topology",
+    "workload",
+    "policy",
+    "tools",
+    "config_fingerprints",
+    "artifacts",
+    "provenance"
+  ],
+  "properties": {
+    "schema": {
+      "const": "mapleleaf.experiment-manifest-v1",
+      "description": "Manifest schema family."
+    },
+    "experiment_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Stable experiment identity, e.g. m2-conventional-baseline."
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Identity of this run, e.g. m2-run-001."
+    },
+    "trial_index": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "1-based repeat number of this run within the experiment."
+    },
+    "git_commit": {
+      "type": "string",
+      "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+      "description": "Full commit SHA of the code that produced the run."
+    },
+    "git_dirty": {
+      "type": "boolean",
+      "description": "Whether the working tree was dirty at run time. Optional; defaults to false."
+    },
+    "topology": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["topology_id"],
+      "properties": {
+        "topology_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Topology identity/version, e.g. diamond-v1."
+        },
+        "topology_version": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Optional explicit integer topology version."
+        },
+        "definition_path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Path of the topology definition file."
+        },
+        "definition_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "sha256 hex digest of the topology definition file."
+        }
+      }
+    },
+    "workload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "workload_id",
+        "workload_version",
+        "workload_schema",
+        "seed"
+      ],
+      "properties": {
+        "workload_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Workload identity, e.g. diamond-baseline-udp-v1."
+        },
+        "workload_version": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Integer version of the workload family."
+        },
+        "workload_schema": {
+          "const": "mapleleaf.workload-v1",
+          "description": "Workload schema name the document conforms to."
+        },
+        "seed": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807,
+          "description": "The explicit workload seed."
+        },
+        "document_path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Path of the written workload document."
+        },
+        "document_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "sha256 hex digest of the workload document (file bytes when a path is given, otherwise the canonical JSON encoding)."
+        }
+      }
+    },
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["policy_id", "policy_version"],
+      "properties": {
+        "policy_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Routing policy identity, e.g. conventional-shortest-path."
+        },
+        "policy_version": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Integer routing policy version."
+        }
+      }
+    },
+    "tools": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Tool name to version string. Always includes python; callers add emulation tools such as mininet or iperf3."
+    },
+    "config_fingerprints": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$"
+      },
+      "description": "Configuration path (or other fingerprint name) to sha256 hex digest. May be empty."
+    },
+    "artifacts": {
+      "type": "array",
+      "description": "Run artifacts in recorded order. May be empty.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "media_type", "size_bytes", "sha256"],
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Path of the artifact file."
+          },
+          "media_type": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Media type derived from the file suffix, e.g. application/json."
+          },
+          "size_bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Size of the artifact file in bytes."
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "sha256 hex digest of the artifact file."
+          }
+        }
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["created_by", "created_at", "runner"],
+      "properties": {
+        "created_by": {
+          "type": "string",
+          "minLength": 1,
+          "description": "What built the manifest, e.g. mapleleaf.manifest.build_manifest."
+        },
+        "created_at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+          "description": "ISO-8601 UTC instant the manifest was made, second resolution."
+        },
+        "runner": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Who or what performed the run."
+        },
+        "notes": {
+          "type": "string",
+          "description": "Optional free-form notes."
+        }
+      }
+    }
+  }
+}
