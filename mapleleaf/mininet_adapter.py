@@ -1,0 +1,1033 @@
+"""MapleLeaf M2B Mininet adapter: deterministic route planner + live backend.
+
+Offline (standard library only, no root):
+
+* :func:`build_route_plan` turns a validated :class:`~mapleleaf.topology.Topology`
+  into a deterministic :class:`~mapleleaf.emulation_contracts.RoutePlan`
+  (host IP/MAC, switch DPIDs, OpenFlow port bindings, shortest-path routes,
+  exact-match flow rules).
+* :func:`link_spec_for_mininet`, :func:`parse_sysfs_counters`,
+  :func:`parse_ping_output`, :func:`parse_ovs_list_br`,
+  :func:`check_teardown_hygiene` and friends are pure helpers.
+
+Live (Ubuntu 24.04 + root + Mininet 2.3 + Open vSwitch + OS-Ken):
+
+* :class:`MininetBackend` implements
+  :class:`~mapleleaf.emulation_contracts.EmulationBackend`.  Mininet is
+  imported lazily inside :meth:`MininetBackend.start` only, so importing this
+  module never requires Mininet.
+
+Isolation guarantees enforced by the backend: the controller must be a
+loopback address, every host address must lie in the private
+``10.10.0.0/24`` Mininet subnet, no NAT / root-namespace host is ever added,
+no physical NIC is attached to any bridge, and the backend refuses to start
+if any bridge or interface name it would create already exists (so teardown
+only ever removes objects it created).
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Iterable, Mapping, Sequence
+
+from mapleleaf.controller import (
+    BaselineRuleEngine,
+    read_controller_events,
+    read_ready_marker,
+    summarize_controller_events,
+)
+from mapleleaf.emulation_contracts import (
+    DEFAULT_CONTROLLER_HOST,
+    DEFAULT_CONTROLLER_PORT,
+    DEFAULT_SUBNET_PREFIX,
+    ENV_CONTROLLER_EVENTS,
+    ENV_CONTROLLER_PLAN,
+    ENV_CONTROLLER_READY,
+    POLICY_ID_BASELINE,
+    POLICY_VERSION_BASELINE,
+    HostAddressing,
+    HostCommandResult,
+    LinkCounterSample,
+    RoutePlan,
+    SmokeTestResult,
+    SwitchFlowRule,
+    SwitchPortBinding,
+    TeardownReport,
+)
+from mapleleaf.routing import shortest_path
+from mapleleaf.topology import Topology, parse_topology
+
+__all__ = [
+    "FLOW_PRIORITY",
+    "HOST_PREFIXLEN",
+    "IFNAMSIZ_MAX",
+    "MininetBackend",
+    "PingStats",
+    "SYSFS_COUNTER_FIELDS",
+    "build_controller_command",
+    "build_controller_env",
+    "build_route_plan",
+    "canonical_link_interfaces",
+    "check_teardown_hygiene",
+    "find_name_conflicts",
+    "format_dpid",
+    "host_interface_names",
+    "host_mac",
+    "link_spec_for_mininet",
+    "owned_bridge_names",
+    "owned_interface_names",
+    "parse_ovs_list_br",
+    "parse_ping_output",
+    "parse_sysfs_counters",
+    "read_sysfs_counters",
+    "route_key",
+    "smoke_test_topology",
+    "validate_plan_isolation",
+]
+
+FLOW_PRIORITY = 100
+HOST_PREFIXLEN = 24
+IFNAMSIZ_MAX = 15  # Linux interface names are at most 15 visible characters
+SYSFS_COUNTER_FIELDS = (
+    "tx_bytes",
+    "rx_bytes",
+    "tx_packets",
+    "rx_packets",
+    "tx_dropped",
+    "rx_dropped",
+)
+_ISOLATED_SUBNET = ipaddress.IPv4Network(f"{DEFAULT_SUBNET_PREFIX}.0/{HOST_PREFIXLEN}")
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+# ---------------------------------------------------------------------------
+# Deterministic route planning (pure Python)
+# ---------------------------------------------------------------------------
+
+
+def route_key(src: str, dst: str) -> str:
+    """Key used in ``RoutePlan.routes`` for the ordered host pair."""
+    return f"{src}->{dst}"
+
+
+def host_mac(index: int) -> str:
+    """1-based host index -> ``00:00:00:00:00:01`` style locally unique MAC."""
+    if not 0 < index < 1 << 48:
+        raise ValueError(f"host index {index} out of range")
+    raw = f"{index:012x}"
+    return ":".join(raw[i : i + 2] for i in range(0, 12, 2))
+
+
+def format_dpid(dpid: int) -> str:
+    """Mininet/OVS DPID string: 16 hex digits."""
+    if not 0 < dpid < 1 << 64:
+        raise ValueError(f"DPID {dpid} out of range")
+    return f"{dpid:016x}"
+
+
+def link_spec_for_mininet(link: Any) -> dict[str, Any]:
+    """TCLink parameters for a link-like object (``capacity_bps``, ``delay_ms``)."""
+    return {
+        "bw": link.capacity_bps / 1_000_000,
+        "delay": f"{link.delay_ms}ms",
+        "use_htb": True,
+    }
+
+
+def build_route_plan(
+    topology: Topology,
+    *,
+    policy_id: str = POLICY_ID_BASELINE,
+    policy_version: int = POLICY_VERSION_BASELINE,
+) -> RoutePlan:
+    """Compile a deterministic RoutePlan for ``topology``.
+
+    Raises ``ValueError`` when the topology cannot be emulated as a static
+    exact-match baseline: a host without exactly one link, a host-to-host
+    link, too many hosts for the isolated /24, an interface name longer than
+    the Linux limit, or any unreachable ordered host pair.
+    """
+    host_ids = sorted(n.id for n in topology.nodes if n.kind == "host")
+    switch_ids = sorted(n.id for n in topology.nodes if n.kind == "switch")
+
+    if len(host_ids) > 254:
+        raise ValueError(
+            f"{len(host_ids)} hosts do not fit in {_ISOLATED_SUBNET} (max 254)"
+        )
+    for link in topology.links:
+        kinds = {topology.node(link.a).kind, topology.node(link.b).kind}
+        if kinds == {"host"}:
+            raise ValueError(
+                f"host-to-host link {link.a}-{link.b} is not supported; "
+                "hosts must attach to a switch"
+            )
+    for hid in host_ids:
+        degree = len(topology.neighbors(hid))
+        if degree != 1:
+            raise ValueError(
+                f"host {hid} has {degree} links; each host needs exactly one"
+            )
+
+    hosts = {
+        hid: HostAddressing(
+            node_id=hid,
+            ip=str(_ISOLATED_SUBNET.network_address + i),
+            prefixlen=HOST_PREFIXLEN,
+            mac=host_mac(i),
+        )
+        for i, hid in enumerate(host_ids, start=1)
+    }
+    switch_dpids = {sid: i for i, sid in enumerate(switch_ids, start=1)}
+
+    bindings: list[SwitchPortBinding] = []
+    port_of: dict[tuple[str, str], int] = {}
+    for sid in switch_ids:
+        for port_no, peer in enumerate(topology.neighbors(sid), start=1):
+            link = topology.link(sid, peer)
+            assert link is not None
+            ifname = f"{sid}-eth{port_no}"
+            if len(ifname) > IFNAMSIZ_MAX:
+                raise ValueError(f"interface name {ifname!r} exceeds {IFNAMSIZ_MAX} chars")
+            bindings.append(
+                SwitchPortBinding(
+                    switch_id=sid,
+                    dpid=switch_dpids[sid],
+                    port_no=port_no,
+                    interface_name=ifname,
+                    peer_id=peer,
+                    peer_kind=topology.node(peer).kind,
+                    link_endpoints=link.endpoints,
+                    capacity_bps=link.capacity_bps,
+                    delay_ms=link.delay_ms,
+                )
+            )
+            port_of[(sid, peer)] = port_no
+    for hid in host_ids:
+        ifname = f"{hid}-eth0"
+        if len(ifname) > IFNAMSIZ_MAX:
+            raise ValueError(f"interface name {ifname!r} exceeds {IFNAMSIZ_MAX} chars")
+
+    routes: dict[str, tuple[str, ...]] = {}
+    rules: dict[tuple, SwitchFlowRule] = {}
+    for src in host_ids:
+        for dst in host_ids:
+            if src == dst:
+                continue
+            path = shortest_path(topology, src, dst)
+            if path is None:
+                raise ValueError(f"host {dst} is unreachable from host {src}")
+            routes[route_key(src, dst)] = path
+            target = hosts[dst]
+            for i in range(1, len(path) - 1):
+                sid = path[i]
+                if sid not in switch_dpids:
+                    raise ValueError(f"route {src}->{dst} transits non-switch {sid}")
+                rule = SwitchFlowRule(
+                    switch_id=sid,
+                    dpid=switch_dpids[sid],
+                    priority=FLOW_PRIORITY,
+                    in_port=port_of[(sid, path[i - 1])],
+                    eth_dst=target.mac,
+                    ipv4_dst=target.ip,
+                    out_port=port_of[(sid, path[i + 1])],
+                    path_src=src,
+                    path_dst=dst,
+                )
+                key = (rule.dpid, rule.in_port, rule.eth_dst, rule.ipv4_dst)
+                existing = rules.get(key)
+                if existing is None:
+                    rules[key] = rule
+                elif existing.out_port != rule.out_port:
+                    raise ValueError(
+                        f"conflicting forwarding on {sid} for {key}: "
+                        f"{existing.out_port} vs {rule.out_port}"
+                    )
+
+    flow_rules = tuple(rules[k] for k in sorted(rules))
+    return RoutePlan(
+        topology_id=topology.topology_id,
+        topology_version=topology.schema_version,
+        policy_id=policy_id,
+        policy_version=policy_version,
+        hosts=hosts,
+        switch_dpids=switch_dpids,
+        port_bindings=tuple(bindings),
+        routes=dict(sorted(routes.items())),
+        flow_rules=flow_rules,
+    )
+
+
+def smoke_test_topology() -> Topology:
+    """Minimal 1-switch / 2-host topology used by the OpenFlow 1.3 smoke test."""
+    return parse_topology(
+        {
+            "schema_version": 1,
+            "topology_id": "m2b-smoke-v1",
+            "nodes": [
+                {"id": "h1", "kind": "host"},
+                {"id": "h2", "kind": "host"},
+                {"id": "s1", "kind": "switch"},
+            ],
+            "links": [
+                {"endpoints": ["h1", "s1"], "capacity_bps": 100_000_000, "delay_ms": 1},
+                {"endpoints": ["h2", "s1"], "capacity_bps": 100_000_000, "delay_ms": 1},
+            ],
+        }
+    )
+
+
+# ---------------------------------------------------------------------------
+# Plan-derived naming helpers (pure Python)
+# ---------------------------------------------------------------------------
+
+
+def canonical_link_interfaces(plan: RoutePlan) -> tuple[SwitchPortBinding, ...]:
+    """One switch-side binding per canonical link, sorted by link id.
+
+    The chosen interface is on the lexically smallest switch endpoint, so
+    ``tx_*`` counts traffic leaving that switch toward the peer and ``rx_*``
+    counts traffic arriving from the peer.
+    """
+    chosen: dict[tuple[str, str], SwitchPortBinding] = {}
+    for b in plan.port_bindings:
+        current = chosen.get(b.link_endpoints)
+        if current is None or b.switch_id < current.switch_id:
+            chosen[b.link_endpoints] = b
+    return tuple(chosen[k] for k in sorted(chosen))
+
+
+def host_interface_names(plan: RoutePlan) -> dict[str, str]:
+    return {hid: f"{hid}-eth0" for hid in sorted(plan.hosts)}
+
+
+def owned_bridge_names(plan: RoutePlan) -> tuple[str, ...]:
+    return tuple(sorted(plan.switch_dpids))
+
+
+def owned_interface_names(plan: RoutePlan) -> tuple[str, ...]:
+    names = {b.interface_name for b in plan.port_bindings}
+    names.update(host_interface_names(plan).values())
+    return tuple(sorted(names))
+
+
+def find_name_conflicts(
+    plan: RoutePlan,
+    present_bridges: Iterable[str],
+    present_interfaces: Iterable[str],
+) -> tuple[str, ...]:
+    """Names this plan would create that already exist on the machine."""
+    wanted = set(owned_bridge_names(plan)) | set(owned_interface_names(plan))
+    present = set(present_bridges) | set(present_interfaces)
+    return tuple(sorted(wanted & present))
+
+
+def validate_plan_isolation(plan: RoutePlan, controller_host: str) -> None:
+    """Raise ValueError unless the controller is loopback and hosts are isolated."""
+    try:
+        ctl = ipaddress.ip_address(controller_host)
+    except ValueError as exc:
+        raise ValueError(f"controller host {controller_host!r} is not an IP") from exc
+    if not ctl.is_loopback:
+        raise ValueError(f"controller host {controller_host} is not loopback")
+    for hid, h in plan.hosts.items():
+        addr = ipaddress.ip_address(h.ip)
+        if addr not in _ISOLATED_SUBNET or h.prefixlen != HOST_PREFIXLEN:
+            raise ValueError(
+                f"host {hid} address {h.cidr} is outside isolated {_ISOLATED_SUBNET}"
+            )
+
+
+# ---------------------------------------------------------------------------
+# Parsers (pure Python)
+# ---------------------------------------------------------------------------
+
+
+def parse_sysfs_counters(values: Mapping[str, str]) -> dict[str, int]:
+    """Parse raw sysfs statistics file contents into non-negative ints."""
+    out: dict[str, int] = {}
+    for name in SYSFS_COUNTER_FIELDS:
+        if name not in values:
+            raise ValueError(f"missing sysfs counter {name}")
+        text = str(values[name]).strip()
+        if not text.isdigit():
+            raise ValueError(f"sysfs counter {name} is not a non-negative int: {text!r}")
+        out[name] = int(text)
+    return out
+
+
+def read_sysfs_counters(
+    interface_name: str, sysfs_net_root: "str | os.PathLike[str]" = "/sys/class/net"
+) -> dict[str, int]:
+    stats_dir = Path(sysfs_net_root) / interface_name / "statistics"
+    raw = {}
+    for name in SYSFS_COUNTER_FIELDS:
+        raw[name] = (stats_dir / name).read_text(encoding="ascii")
+    return parse_sysfs_counters(raw)
+
+
+@dataclass(frozen=True)
+class PingStats:
+    transmitted: int
+    received: int
+    loss_pct: float
+    rtt_min_ms: float | None
+    rtt_avg_ms: float | None
+    rtt_max_ms: float | None
+
+
+_PING_SUMMARY_RE = re.compile(
+    r"(\d+)\s+packets transmitted,\s+(\d+)\s+(?:packets\s+)?received"
+    r"(?:,\s+\+\d+\s+\w+)*,\s+([\d.]+)%\s+packet loss"
+)
+_PING_RTT_RE = re.compile(
+    r"(?:rtt|round-trip)\s+min/avg/max(?:/(?:mdev|stddev))?\s*=\s*"
+    r"([\d.]+)/([\d.]+)/([\d.]+)"
+)
+
+
+def parse_ping_output(text: str) -> PingStats:
+    """Parse iputils/busybox ``ping`` summary output.  Raises ValueError."""
+    m = _PING_SUMMARY_RE.search(text)
+    if m is None:
+        raise ValueError("no ping summary line found")
+    rtt = _PING_RTT_RE.search(text)
+    return PingStats(
+        transmitted=int(m.group(1)),
+        received=int(m.group(2)),
+        loss_pct=float(m.group(3)),
+        rtt_min_ms=float(rtt.group(1)) if rtt else None,
+        rtt_avg_ms=float(rtt.group(2)) if rtt else None,
+        rtt_max_ms=float(rtt.group(3)) if rtt else None,
+    )
+
+
+def parse_ovs_list_br(text: str) -> tuple[str, ...]:
+    return tuple(sorted(line.strip() for line in text.splitlines() if line.strip()))
+
+
+def check_teardown_hygiene(
+    expected_bridges: Iterable[str],
+    expected_interfaces: Iterable[str],
+    present_bridges: Iterable[str],
+    present_interfaces: Iterable[str],
+    errors: Iterable[str] = (),
+) -> TeardownReport:
+    """Compare this topology's names against what still exists after teardown."""
+    leftover_bridges = tuple(sorted(set(expected_bridges) & set(present_bridges)))
+    leftover_ifaces = tuple(
+        sorted(
+            (set(expected_interfaces) | set(expected_bridges)) & set(present_interfaces)
+        )
+    )
+    errs = tuple(errors)
+    return TeardownReport(
+        clean=not leftover_bridges and not leftover_ifaces and not errs,
+        leftover_bridges=leftover_bridges,
+        leftover_interfaces=leftover_ifaces,
+        errors=errs,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Controller process helpers (pure Python)
+# ---------------------------------------------------------------------------
+
+
+def resolve_osken_bin(osken_bin: "str | os.PathLike[str] | None" = None) -> str:
+    """Prefer an explicit binary, then the running interpreter's env, then PATH."""
+    if osken_bin is not None:
+        return os.fspath(osken_bin)
+    sibling = Path(sys.executable).parent / "osken-manager"
+    if sibling.is_file() and os.access(sibling, os.X_OK):
+        return str(sibling)
+    found = shutil.which("osken-manager")
+    if found:
+        return found
+    raise FileNotFoundError(
+        "osken-manager not found next to the running Python or on PATH; "
+        "install os-ken in the .venv or pass osken_bin="
+    )
+
+
+def build_controller_command(
+    osken_bin: str,
+    controller_host: str = DEFAULT_CONTROLLER_HOST,
+    controller_port: int = DEFAULT_CONTROLLER_PORT,
+) -> list[str]:
+    return [
+        osken_bin,
+        "--ofp-listen-host",
+        controller_host,
+        "--ofp-tcp-listen-port",
+        str(int(controller_port)),
+        "mapleleaf.controller",
+    ]
+
+
+def build_controller_env(
+    base_env: Mapping[str, str],
+    *,
+    plan_path: "str | os.PathLike[str]",
+    events_path: "str | os.PathLike[str]",
+    ready_path: "str | os.PathLike[str]",
+    repo_root: "str | os.PathLike[str]" = _REPO_ROOT,
+) -> dict[str, str]:
+    env = dict(base_env)
+    env[ENV_CONTROLLER_PLAN] = os.fspath(plan_path)
+    env[ENV_CONTROLLER_EVENTS] = os.fspath(events_path)
+    env[ENV_CONTROLLER_READY] = os.fspath(ready_path)
+    existing = env.get("PYTHONPATH")
+    root = os.fspath(repo_root)
+    env["PYTHONPATH"] = root if not existing else f"{root}{os.pathsep}{existing}"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
+# ---------------------------------------------------------------------------
+# Host processes
+# ---------------------------------------------------------------------------
+
+
+def _decode(data: Any) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return str(data)
+
+
+class PopenManagedProcess:
+    """ManagedProcess wrapper around a ``subprocess.Popen``-like object."""
+
+    def __init__(
+        self,
+        host_id: str,
+        command: Sequence[str],
+        popen: Any,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.host_id = host_id
+        self.command = tuple(command)
+        self.popen = popen
+        self._clock = clock
+        self.started_s = clock()
+        self._result: HostCommandResult | None = None
+
+    @property
+    def pid(self) -> int:
+        return int(self.popen.pid)
+
+    def poll(self) -> int | None:
+        return self.popen.poll()
+
+    def wait(self, timeout_s: float | None = None) -> HostCommandResult:
+        """Wait for exit; raises ``subprocess.TimeoutExpired`` on timeout."""
+        if self._result is not None:
+            return self._result
+        out, err = self.popen.communicate(timeout=timeout_s)
+        self._result = HostCommandResult(
+            host_id=self.host_id,
+            command=self.command,
+            returncode=int(self.popen.returncode),
+            stdout=_decode(out),
+            stderr=_decode(err),
+            started_s=self.started_s,
+            ended_s=self._clock(),
+        )
+        return self._result
+
+    def terminate(self) -> None:
+        if self.popen.poll() is None:
+            self.popen.terminate()
+
+    def kill(self) -> None:
+        if self.popen.poll() is None:
+            self.popen.kill()
+
+
+def _default_command_runner(argv: Sequence[str], timeout_s: float) -> tuple[int, str, str]:
+    proc = subprocess.run(
+        list(argv),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=timeout_s,
+        check=False,
+    )
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+# ---------------------------------------------------------------------------
+# Live Mininet backend
+# ---------------------------------------------------------------------------
+
+
+class MininetBackend:
+    """EmulationBackend over Mininet 2.3 + OVS (OpenFlow 1.3) + OS-Ken.
+
+    All live operations need root on Ubuntu.  ``command_runner``,
+    ``popen_factory`` and ``sysfs_net_root`` are injection points used by the
+    offline unit tests; production code leaves them at their defaults.
+    """
+
+    def __init__(
+        self,
+        *,
+        osken_bin: "str | os.PathLike[str] | None" = None,
+        ready_timeout_s: float = 20.0,
+        controller_stop_timeout_s: float = 5.0,
+        host_stop_timeout_s: float = 3.0,
+        sysfs_net_root: "str | os.PathLike[str]" = "/sys/class/net",
+        command_runner: Callable[[Sequence[str], float], tuple[int, str, str]] | None = None,
+        popen_factory: Callable[[str, Sequence[str]], Any] | None = None,
+    ) -> None:
+        self.osken_bin = osken_bin
+        self.ready_timeout_s = ready_timeout_s
+        self.controller_stop_timeout_s = controller_stop_timeout_s
+        self.host_stop_timeout_s = host_stop_timeout_s
+        self.sysfs_net_root = Path(sysfs_net_root)
+        self._run = command_runner or _default_command_runner
+        self._popen_factory = popen_factory
+        self._reset_state()
+        self._last_report: TeardownReport | None = None
+
+    def _reset_state(self) -> None:
+        self.plan: RoutePlan | None = None
+        self.net: Any = None
+        self.controller_process: Any = None
+        self._controller_log: Any = None
+        self._events_path: Path | None = None
+        self._events_offset = 0
+        self._tmpdir: str | None = None
+        self._owned_bridges: tuple[str, ...] = ()
+        self._owned_interfaces: tuple[str, ...] = ()
+        self._host_processes: list[PopenManagedProcess] = []
+        self._active = False
+
+    # -- discovery helpers ---------------------------------------------------
+
+    def _list_bridges(self) -> tuple[str, ...]:
+        rc, out, err = self._run(["ovs-vsctl", "list-br"], 10.0)
+        if rc != 0:
+            raise RuntimeError(f"ovs-vsctl list-br failed: {err.strip()}")
+        return parse_ovs_list_br(out)
+
+    def _list_interfaces(self) -> tuple[str, ...]:
+        try:
+            return tuple(sorted(os.listdir(self.sysfs_net_root)))
+        except FileNotFoundError:
+            return ()
+
+    # -- EmulationBackend ------------------------------------------------------
+
+    def start(
+        self,
+        plan: RoutePlan,
+        *,
+        controller_events_path: Path,
+        controller_ready_path: Path,
+        controller_host: str = DEFAULT_CONTROLLER_HOST,
+        controller_port: int = DEFAULT_CONTROLLER_PORT,
+    ) -> None:
+        if self._active:
+            raise RuntimeError("MininetBackend already started; call stop() first")
+        validate_plan_isolation(plan, controller_host)
+        BaselineRuleEngine(plan)  # fail fast on an inconsistent plan
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            raise PermissionError("live Mininet emulation requires root (sudo -E)")
+
+        conflicts = find_name_conflicts(plan, self._list_bridges(), self._list_interfaces())
+        if conflicts:
+            raise RuntimeError(
+                "refusing to start: names already exist on this machine: "
+                + ", ".join(conflicts)
+            )
+
+        self._reset_state()
+        self._last_report = None
+        self._active = True
+        self.plan = plan
+        try:
+            self._start_controller(
+                plan,
+                Path(controller_events_path).resolve(),
+                Path(controller_ready_path).resolve(),
+                controller_host,
+                controller_port,
+            )
+            self._start_mininet(plan, controller_host, controller_port)
+        except BaseException:
+            self.stop()
+            raise
+
+    def _start_controller(
+        self,
+        plan: RoutePlan,
+        events_path: Path,
+        ready_path: Path,
+        host: str,
+        port: int,
+    ) -> None:
+        events_path.parent.mkdir(parents=True, exist_ok=True)
+        ready_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            ready_path.unlink()
+        except FileNotFoundError:
+            pass
+        self._events_path = events_path
+        self._events_offset = events_path.stat().st_size if events_path.exists() else 0
+
+        self._tmpdir = tempfile.mkdtemp(prefix="mapleleaf-m2b-")
+        plan_path = Path(self._tmpdir) / "controller_route_plan.json"
+        plan_path.write_text(
+            json.dumps(plan.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        argv = build_controller_command(resolve_osken_bin(self.osken_bin), host, port)
+        env = build_controller_env(
+            os.environ, plan_path=plan_path, events_path=events_path, ready_path=ready_path
+        )
+        log_path = events_path.parent / "controller.log"
+        self._controller_log = open(log_path, "ab")
+        self.controller_process = subprocess.Popen(
+            argv,
+            env=env,
+            cwd=str(_REPO_ROOT),
+            stdin=subprocess.DEVNULL,
+            stdout=self._controller_log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+
+        deadline = time.monotonic() + self.ready_timeout_s
+        while time.monotonic() < deadline:
+            if self.controller_process.poll() is not None:
+                raise RuntimeError(
+                    f"osken-manager exited early (rc={self.controller_process.returncode}); "
+                    f"see {log_path}"
+                )
+            marker = read_ready_marker(ready_path)
+            if marker is not None:
+                if not marker.get("listen_verified", False):
+                    raise RuntimeError(
+                        f"controller did not confirm listening on {host}:{port}"
+                    )
+                return
+            time.sleep(0.1)
+        raise TimeoutError(f"controller not ready within {self.ready_timeout_s}s")
+
+    def _start_mininet(self, plan: RoutePlan, host: str, port: int) -> None:
+        # Lazy imports: only live runs need Mininet.
+        from mininet.link import TCLink
+        from mininet.net import Mininet
+        from mininet.node import OVSKernelSwitch, RemoteController
+
+        # Record ownership before building, so a partial build is cleaned up.
+        self._owned_bridges = owned_bridge_names(plan)
+        self._owned_interfaces = owned_interface_names(plan)
+
+        net = Mininet(
+            topo=None,
+            controller=None,
+            switch=OVSKernelSwitch,
+            link=TCLink,
+            autoSetMacs=False,
+            autoStaticArp=True,
+            ipBase=str(_ISOLATED_SUBNET),
+            build=False,
+        )
+        self.net = net
+        net.addController(RemoteController("c0", ip=host, port=port))
+        nodes: dict[str, Any] = {}
+        for hid in sorted(plan.hosts):
+            h = plan.hosts[hid]
+            nodes[hid] = net.addHost(hid, ip=h.cidr, mac=h.mac, defaultRoute=None)
+        for sid, dpid in sorted(plan.switch_dpids.items()):
+            nodes[sid] = net.addSwitch(
+                sid,
+                cls=OVSKernelSwitch,
+                dpid=format_dpid(dpid),
+                protocols="OpenFlow13",
+                failMode="secure",
+            )
+
+        port_of = {(b.switch_id, b.peer_id): b for b in plan.port_bindings}
+        for b in canonical_link_interfaces(plan):
+            a, z = b.link_endpoints
+
+            def _port(node: str, peer: str) -> int:
+                binding = port_of.get((node, peer))
+                return 0 if binding is None else binding.port_no  # host side: eth0
+
+            net.addLink(
+                nodes[a],
+                nodes[z],
+                port1=_port(a, z),
+                port2=_port(z, a),
+                **link_spec_for_mininet(b),
+            )
+
+        net.build()
+        net.start()
+
+        for b in plan.port_bindings:
+            intf = nodes[b.switch_id].intfs.get(b.port_no)
+            name = getattr(intf, "name", None)
+            if name != b.interface_name:
+                raise RuntimeError(
+                    f"{b.switch_id} port {b.port_no} is {name!r}, expected {b.interface_name!r}"
+                )
+
+    def _controller_events(self):
+        if self._events_path is None:
+            return []
+        events, _ = read_controller_events(self._events_path, self._events_offset)
+        return events
+
+    def wait_for_switches(self, timeout_s: float = 15.0) -> tuple[int, ...]:
+        """Block until every plan DPID connected and its rules were barrier-confirmed.
+
+        Returns the sorted confirmed DPIDs; raises ``TimeoutError`` listing the
+        missing ones, or ``RuntimeError`` if the controller exited.
+        """
+        if not self._active or self.plan is None:
+            raise RuntimeError("backend is not started")
+        expected = set(self.plan.switch_dpids.values())
+        deadline = time.monotonic() + timeout_s
+        while True:
+            summary = summarize_controller_events(self._controller_events())
+            confirmed = set(summary.confirmed_dpids) & set(summary.connected_dpids)
+            if expected <= confirmed:
+                return tuple(sorted(confirmed & expected))
+            proc = self.controller_process
+            if proc is not None and proc.poll() is not None:
+                raise RuntimeError(f"controller exited (rc={proc.returncode})")
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"switches not ready after {timeout_s}s; missing DPIDs "
+                    f"{sorted(expected - confirmed)}"
+                )
+            time.sleep(0.1)
+
+    def _popen(self, host_id: str, command: Sequence[str]) -> Any:
+        if self._popen_factory is not None:
+            return self._popen_factory(host_id, command)
+        if self.net is None:
+            raise RuntimeError("backend is not started")
+        if self.plan is None or host_id not in self.plan.hosts:
+            raise KeyError(host_id)
+        node = self.net.get(host_id)
+        return node.popen(list(command), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def run_host_command(
+        self,
+        host_id: str,
+        command: Sequence[str],
+        *,
+        timeout_s: float | None = None,
+    ) -> HostCommandResult:
+        proc = PopenManagedProcess(host_id, command, self._popen(host_id, command))
+        try:
+            return proc.wait(timeout_s)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            result = proc.wait(None)
+            return HostCommandResult(
+                host_id=result.host_id,
+                command=result.command,
+                returncode=result.returncode,
+                stdout=result.stdout,
+                stderr=result.stderr + f"\n[mapleleaf] timed out after {timeout_s}s\n",
+                started_s=result.started_s,
+                ended_s=result.ended_s,
+            )
+
+    def start_host_process(
+        self,
+        host_id: str,
+        command: Sequence[str],
+    ) -> PopenManagedProcess:
+        proc = PopenManagedProcess(host_id, command, self._popen(host_id, command))
+        self._host_processes.append(proc)
+        return proc
+
+    def read_link_counters(self, elapsed_s: float) -> tuple[LinkCounterSample, ...]:
+        if self.plan is None:
+            raise RuntimeError("backend is not started")
+        samples = []
+        for b in canonical_link_interfaces(self.plan):
+            c = read_sysfs_counters(b.interface_name, self.sysfs_net_root)
+            samples.append(
+                LinkCounterSample(
+                    elapsed_s=float(elapsed_s),
+                    link_id=b.link_id,
+                    endpoints=b.link_endpoints,
+                    interface_name=b.interface_name,
+                    capacity_bps=b.capacity_bps,
+                    **c,
+                )
+            )
+        return tuple(samples)
+
+    def stop(self) -> TeardownReport:
+        """Idempotent teardown; safe after success, failure or partial start."""
+        if not self._active:
+            if self._last_report is None:
+                self._last_report = TeardownReport(True, (), (), ())
+            return self._last_report
+
+        errors: list[str] = []
+
+        for proc in self._host_processes:
+            try:
+                proc.terminate()
+                try:
+                    proc.popen.wait(timeout=self.host_stop_timeout_s)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.popen.wait(timeout=self.host_stop_timeout_s)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"host process {proc.host_id}: {exc}")
+            for stream in (getattr(proc.popen, "stdout", None), getattr(proc.popen, "stderr", None)):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+        if self.net is not None:
+            try:
+                self.net.stop()
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"mininet stop: {exc}")
+
+        proc = self.controller_process
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=self.controller_stop_timeout_s)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=self.controller_stop_timeout_s)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"controller stop: {exc}")
+        if self._controller_log is not None:
+            try:
+                self._controller_log.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+        for br in self._owned_bridges:
+            try:
+                rc, _, err = self._run(["ovs-vsctl", "--if-exists", "del-br", br], 10.0)
+                if rc != 0:
+                    errors.append(f"del-br {br}: {err.strip()}")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"del-br {br}: {exc}")
+
+        present_bridges: tuple[str, ...] = ()
+        if self._owned_bridges:
+            try:
+                present_bridges = self._list_bridges()
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"list-br: {exc}")
+
+        owned_ifaces = set(self._owned_interfaces)
+        for name in sorted(owned_ifaces & set(self._list_interfaces())):
+            try:
+                self._run(["ip", "link", "delete", name], 10.0)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"ip link delete {name}: {exc}")
+
+        report = check_teardown_hygiene(
+            self._owned_bridges,
+            self._owned_interfaces,
+            present_bridges,
+            self._list_interfaces() if (self._owned_bridges or owned_ifaces) else (),
+            errors,
+        )
+
+        if self._tmpdir is not None:
+            shutil.rmtree(self._tmpdir, ignore_errors=True)
+        self._reset_state()
+        self._last_report = report
+        return report
+
+    def smoke_test(
+        self,
+        *,
+        controller_events_path: Path,
+        controller_ready_path: Path,
+    ) -> SmokeTestResult:
+        if self._active:
+            raise RuntimeError("smoke_test needs an idle backend; call stop() first")
+        plan = build_route_plan(smoke_test_topology())
+        engine = BaselineRuleEngine(plan)
+        expected_mods = sum(engine.expected_flow_mod_count(d) for d in engine.dpids())
+        connected: tuple[int, ...] = ()
+        rules_installed = 0
+        ping = PingStats(0, 0, 100.0, None, None, None)
+        notes: list[str] = []
+        try:
+            self.start(
+                plan,
+                controller_events_path=Path(controller_events_path),
+                controller_ready_path=Path(controller_ready_path),
+            )
+            connected = self.wait_for_switches(15.0)
+            summary = summarize_controller_events(self._controller_events())
+            rules_installed = summary.total_flow_mods
+            dst_ip = plan.hosts["h2"].ip
+            res = self.run_host_command(
+                "h1", ["ping", "-n", "-c", "3", "-W", "2", dst_ip], timeout_s=20.0
+            )
+            ping = parse_ping_output(res.stdout)
+        except Exception as exc:  # noqa: BLE001
+            notes.append(f"{type(exc).__name__}: {exc}")
+        finally:
+            report = self.stop()
+        if not report.clean:
+            notes.append(f"teardown not clean: {report.to_dict()}")
+
+        passed = (
+            not notes
+            and connected == tuple(engine.dpids())
+            and rules_installed == expected_mods
+            and ping.transmitted > 0
+            and ping.received == ping.transmitted
+            and report.clean
+        )
+        if passed:
+            detail = (
+                f"OpenFlow 1.3 smoke test passed: dpids={list(connected)}, "
+                f"{rules_installed} flow mods, ping {ping.received}/{ping.transmitted}"
+            )
+        else:
+            notes.append(
+                f"connected={list(connected)} rules={rules_installed}/{expected_mods} "
+                f"ping={ping.received}/{ping.transmitted}"
+            )
+            detail = "; ".join(notes)
+        return SmokeTestResult(
+            passed=passed,
+            controller_connected_switches=connected,
+            rules_installed=rules_installed,
+            ping_transmitted=ping.transmitted,
+            ping_received=ping.received,
+            ping_loss_pct=ping.loss_pct,
+            rtt_avg_ms=ping.rtt_avg_ms,
+            teardown_clean=report.clean,
+            detail=detail,
+        )
