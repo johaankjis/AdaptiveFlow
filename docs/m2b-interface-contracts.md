@@ -55,7 +55,9 @@ and CLI entry points for Milestone M2B (Emulated routing baseline on Ubuntu
 2. **Controller IPC (`mapleleaf/controller.py`):**
    - Pure-Python rule planner/validator testable without `os-ken`.
    - Thin `BaselineOpenFlow13Controller` (`OSKenApp`) subclass loaded by
-     `osken-manager --ofp-listen-host 127.0.0.1 --ofp-tcp-listen-port 6653 mapleleaf.controller`.
+     `python3 scripts/osken_launcher.py --ofp-listen-host 127.0.0.1 --ofp-tcp-listen-port 6653 mapleleaf.controller`
+     (the in-repo launcher drives the supported `AppManager.run_apps` API;
+     a legacy `osken-manager` binary is preferred when present).
    - Reads `RoutePlan` JSON from `MAPLELEAF_CONTROLLER_PLAN`.
    - Appends `ControllerEvent` JSONL lines (`switch_connected`, `flow_mod_install`,
      etc.) to `MAPLELEAF_CONTROLLER_EVENTS`.
@@ -65,7 +67,9 @@ and CLI entry points for Milestone M2B (Emulated routing baseline on Ubuntu
    - Uses `OVSKernelSwitch(protocols="OpenFlow13", failMode="secure")`,
      `TCLink(bw=capacity_bps/1_000_000, delay=f"{delay_ms}ms", use_htb=True)`,
      and `autoStaticArp=True`.
-   - Launches and stops the `osken-manager` subprocess cleanly.
+   - Launches and stops the controller subprocess cleanly via the
+     in-repo OS-Ken compatibility launcher (`scripts/osken_launcher.py`),
+     preferring a legacy `osken-manager` binary when one exists.
    - `stop()` is idempotent, runs cleanly after success or failure, removes all
      created OVS bridges and Mininet links, and returns a `TeardownReport`.
    - `smoke_test(...)` builds a minimal 1-switch / 2-host OpenFlow 1.3 topology,

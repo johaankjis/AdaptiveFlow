@@ -14,10 +14,15 @@ Two layers live in this module:
     ``ENV_CONTROLLER_READY``.
 
 * A thin OS-Ken application, :class:`BaselineOpenFlow13Controller`, that is
-  only defined when ``os_ken`` is importable.  It is loaded with::
+  only defined when ``os_ken`` is importable.  os-ken >= 4.0 removed the
+  ``osken-manager`` CLI, so the application is loaded with the in-repo
+  compatibility launcher::
 
-      osken-manager --ofp-listen-host 127.0.0.1 --ofp-tcp-listen-port 6653 \\
-          mapleleaf.controller
+      python3 scripts/osken_launcher.py --ofp-listen-host 127.0.0.1 \\
+          --ofp-tcp-listen-port 6653 mapleleaf.controller
+
+  which drives the supported ``os_ken.base.app_manager.AppManager.run_apps``
+  API (falling back to a legacy ``osken-manager`` binary when one exists).
 
   On every ``EventOFPSwitchFeatures`` it installs a priority-0 table-miss
   *drop* rule plus the exact-match ARP and IPv4 unicast rules of the plan for

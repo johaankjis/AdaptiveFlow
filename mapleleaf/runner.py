@@ -70,7 +70,9 @@ _NOT_AVAILABLE = "not-available"
 _TOOL_COMMANDS = (
     ("mininet", ("mn", "--version")),
     ("openvswitch", ("ovs-vsctl", "--version")),
-    ("os_ken", ("osken-manager", "--version")),
+    # os-ken >= 4.0 removed the osken-manager CLI; probe the in-repo
+    # compatibility launcher via the running Python interpreter.
+    ("os_ken", (sys.executable, str(_REPO_ROOT / "scripts" / "osken_launcher.py"), "--check")),
     ("iperf3", ("iperf3", "--version")),
     ("iproute2", ("ip", "-V")),
 )

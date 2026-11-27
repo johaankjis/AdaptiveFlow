@@ -35,8 +35,9 @@ operator's host networking:
    inside isolated Mininet network namespaces with private Mininet-only IPv4
    addresses (`10.10.0.1/24`, `10.10.0.2/24`) and virtual Ethernet (`veth`)
    pairs attached exclusively to temporary Open vSwitch bridges (`s1`–`s4`).
-3. **Loopback-only OpenFlow controller:** `osken-manager` binds strictly to
-   `127.0.0.1:6653`.
+3. **Loopback-only OpenFlow controller:** The MapleLeaf compatibility launcher
+   (`scripts/osken_launcher.py`, replacing the removed `osken-manager` CLI)
+   binds strictly to `127.0.0.1:6653`.
 4. **Read-only verifier:** [scripts/verify_ubuntu_env.py](../scripts/verify_ubuntu_env.py)
    never installs packages, never modifies network state, and never starts or
    stops system services.

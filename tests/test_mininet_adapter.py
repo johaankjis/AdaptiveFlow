@@ -39,6 +39,8 @@ from mapleleaf.mininet_adapter import (
     parse_ping_output,
     parse_sysfs_counters,
     read_sysfs_counters,
+    resolve_controller_launcher,
+    resolve_osken_bin,
     smoke_test_topology,
     validate_plan_isolation,
 )
@@ -267,10 +269,19 @@ class NamingAndIsolationTest(unittest.TestCase):
             validate_plan_isolation(self.plan, "localhost")
 
     def test_controller_command_and_env(self):
-        argv = build_controller_command("/venv/bin/osken-manager")
+        argv = build_controller_command(["/venv/bin/osken-manager"])
         self.assertEqual(
             argv,
             ["/venv/bin/osken-manager", "--ofp-listen-host", "127.0.0.1",
+             "--ofp-tcp-listen-port", "6653", "mapleleaf.controller"],
+        )
+        argv = build_controller_command(
+            ["/usr/bin/python3", "/repo/scripts/osken_launcher.py"], "127.0.0.1", 6653
+        )
+        self.assertEqual(
+            argv,
+            ["/usr/bin/python3", "/repo/scripts/osken_launcher.py",
+             "--ofp-listen-host", "127.0.0.1",
              "--ofp-tcp-listen-port", "6653", "mapleleaf.controller"],
         )
         env = build_controller_env(
@@ -283,6 +294,19 @@ class NamingAndIsolationTest(unittest.TestCase):
         self.assertEqual(env["MAPLELEAF_CONTROLLER_READY"], "/t/ready.json")
         self.assertEqual(env["PYTHONPATH"], "/repo" + os.pathsep + "/x")
         self.assertEqual(env["PATH"], "/bin")
+
+    def test_controller_launcher_resolution(self):
+        # os-ken >= 4.0: no osken-manager binary -> in-repo launcher via python.
+        launcher = resolve_controller_launcher(
+            None, python_bin="/venv/bin/python3", launcher_path="/repo/scripts/osken_launcher.py"
+        )
+        self.assertEqual(launcher, ["/venv/bin/python3", "/repo/scripts/osken_launcher.py"])
+        # Legacy os-ken: osken-manager binary is preferred when it exists.
+        launcher = resolve_controller_launcher(
+            "/venv/bin/osken-manager", python_bin="/venv/bin/python3"
+        )
+        self.assertEqual(launcher, ["/venv/bin/osken-manager"])
+        self.assertEqual(resolve_osken_bin("/opt/osken-manager"), "/opt/osken-manager")
 
     def test_smoke_topology_plan(self):
         plan = build_route_plan(smoke_test_topology())

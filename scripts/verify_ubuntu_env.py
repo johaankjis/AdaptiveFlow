@@ -42,7 +42,6 @@ REQUIRED_BINARIES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("iperf3", ("--version",)),
     ("ip", ("-V",)),
     ("ping", ("-V",)),
-    ("osken-manager", ("--version",)),
 )
 
 REQUIRED_PYTHON_MODULES: tuple[str, ...] = (
@@ -108,6 +107,7 @@ class EnvironmentReport:
     memory_info: Mapping[str, Any]
     binaries: Mapping[str, Mapping[str, Any]]
     python_imports: Mapping[str, Mapping[str, Any]]
+    controller_launcher: Mapping[str, Any]
     ovs_service: Mapping[str, Any]
     teardown_hygiene: Mapping[str, Any]
     checks: tuple[CheckItem, ...]
@@ -123,6 +123,7 @@ class EnvironmentReport:
             "memory_info": dict(self.memory_info),
             "binaries": {k: dict(v) for k, v in self.binaries.items()},
             "python_imports": {k: dict(v) for k, v in self.python_imports.items()},
+            "controller_launcher": dict(self.controller_launcher),
             "ovs_service": dict(self.ovs_service),
             "teardown_hygiene": dict(self.teardown_hygiene),
             "checks": [c.to_dict() for c in self.checks],
@@ -543,6 +544,42 @@ def check_teardown_hygiene(
     return CheckItem("teardown_hygiene", clean, detail, info), info
 
 
+def check_controller_launcher(
+    probes: EnvProbes,
+    venv_python: str | None,
+    repo_root: Path,
+) -> tuple[CheckItem, dict[str, Any]]:
+    """Verify the in-repo OS-Ken compatibility launcher works.
+
+    os-ken >= 4.0 removed the ``osken-manager`` CLI, so MapleLeaf ships
+    ``scripts/osken_launcher.py`` which drives the supported
+    ``AppManager.run_apps`` API.  The probe runs the launcher's
+    ``--check`` self-test with the virtualenv Python.
+    """
+    launcher = repo_root / "scripts" / "osken_launcher.py"
+    info: dict[str, Any] = {
+        "launcher_path": str(launcher),
+        "python": venv_python,
+        "probe": "--check",
+    }
+    if not probes.path_exists(launcher):
+        detail = f"launcher script missing: {launcher}"
+        passed = False
+    elif not venv_python:
+        detail = "virtualenv python not found; cannot probe the OS-Ken launcher"
+        passed = False
+    else:
+        res = probes.run_command((venv_python, str(launcher), "--check"))
+        passed = res.returncode == 0
+        detail = extract_first_line_version(res.stdout, res.stderr) or (
+            "launcher --check returned rc=%d" % res.returncode
+        )
+        info["returncode"] = res.returncode
+        info["output"] = detail
+    item = CheckItem("controller_launcher", passed, detail, info)
+    return item, info
+
+
 def evaluate_environment(
     probes: EnvProbes | None = None,
     *,
@@ -568,12 +605,23 @@ def evaluate_environment(
     ovs_check, ovs_info = check_ovs_service(active_probes, bin_info)
     hygiene_check, hygiene_info = check_teardown_hygiene(active_probes, bin_info)
 
+    # Resolve the same venv python used by check_python_imports.
+    launcher_python = venv_python
+    if launcher_python is None:
+        default_venv_py = venv_dir / "bin" / "python3"
+        if active_probes.path_exists(default_venv_py):
+            launcher_python = str(default_venv_py)
+    launcher_check, launcher_info = check_controller_launcher(
+        active_probes, launcher_python, resolved_root
+    )
+
     checks = (
         os_check,
         kernel_check,
         mem_check,
         bin_check,
         py_check,
+        launcher_check,
         ovs_check,
         hygiene_check,
     )
@@ -587,6 +635,7 @@ def evaluate_environment(
         memory_info=mem_info,
         binaries=bin_info,
         python_imports=py_info,
+        controller_launcher=launcher_info,
         ovs_service=ovs_info,
         teardown_hygiene=hygiene_info,
         checks=checks,

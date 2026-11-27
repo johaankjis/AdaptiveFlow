@@ -235,7 +235,9 @@ class M2BCrossWorkerIntegrationTest(unittest.TestCase):
 
     def test_controller_command_uses_verified_ofp_listen_host_flag(self):
         cmd = mininet_adapter.build_controller_command(
-            "/opt/venv/bin/osken-manager", "127.0.0.1", 6653
+            ["/opt/venv/bin/python3", "/repo/scripts/osken_launcher.py"],
+            "127.0.0.1",
+            6653,
         )
         self.assertIn("--ofp-listen-host", cmd)
         self.assertNotIn("--ofp-tcp-listen-host", cmd)

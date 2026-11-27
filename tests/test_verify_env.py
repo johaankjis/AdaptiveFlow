@@ -86,7 +86,6 @@ def make_ubuntu_2404_probes(
         "iperf3": "/usr/bin/iperf3",
         "ip": "/usr/sbin/ip",
         "ping": "/usr/bin/ping",
-        "osken-manager": str(venv_dir / "bin" / "osken-manager"),
         "systemctl": "/usr/bin/systemctl",
     }
 
@@ -99,7 +98,6 @@ def make_ubuntu_2404_probes(
         "/usr/bin/iperf3": "iperf 3.16 (cJSON 1.7.15)",
         "/usr/sbin/ip": "ip utility, iproute2-6.8.0",
         "/usr/bin/ping": "ping from iputils 20240117",
-        str(venv_dir / "bin" / "osken-manager"): "osken-manager 2.11.0",
     }
 
     def read_text(path: Path) -> str | None:
@@ -119,8 +117,8 @@ def make_ubuntu_2404_probes(
     def path_exists(path: Path) -> bool:
         if path == venv_dir / "bin" / "python3":
             return True
-        if path == venv_dir / "bin" / "osken-manager":
-            return "osken-manager" not in missing_binaries
+        if path == REPO_ROOT / "scripts" / "osken_launcher.py":
+            return True
         if path in {Path("/var/run/openvswitch/db.sock"), Path("/run/openvswitch/db.sock")}:
             return ovs_active
         if path.parent == Path("/sys/module"):
@@ -162,7 +160,15 @@ def make_ubuntu_2404_probes(
             if "mininet" in args[1]:
                 return verify_mod.CommandProbeResult(0, "2.3.0", "")
             if "os_ken" in args[1]:
-                return verify_mod.CommandProbeResult(0, "2.11.0", "")
+                return verify_mod.CommandProbeResult(0, "5.0.0", "")
+
+        if (
+            exe == str(venv_dir / "bin" / "python3")
+            and args == (str(REPO_ROOT / "scripts" / "osken_launcher.py"), "--check")
+        ):
+            return verify_mod.CommandProbeResult(
+                0, "os-ken 5.0.0 (AppManager.run_apps available)", ""
+            )
 
         if exe in version_outputs:
             return verify_mod.CommandProbeResult(0, version_outputs[exe], "")

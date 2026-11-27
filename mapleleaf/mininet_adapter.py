@@ -90,6 +90,8 @@ __all__ = [
     "parse_ping_output",
     "parse_sysfs_counters",
     "read_sysfs_counters",
+    "resolve_controller_launcher",
+    "resolve_osken_bin",
     "route_key",
     "smoke_test_topology",
     "validate_plan_isolation",
@@ -443,29 +445,49 @@ def check_teardown_hygiene(
 # ---------------------------------------------------------------------------
 
 
-def resolve_osken_bin(osken_bin: "str | os.PathLike[str] | None" = None) -> str:
-    """Prefer an explicit binary, then the running interpreter's env, then PATH."""
+def resolve_osken_bin(osken_bin: "str | os.PathLike[str] | None" = None) -> str | None:
+    """Return the ``osken-manager`` executable path, or ``None`` when absent.
+
+    os-ken >= 4.0.0 removed the ``osken-manager`` CLI entirely, so a missing
+    binary is expected and is not an error: the caller falls back to the
+    in-repo ``scripts/osken_launcher.py`` compatibility launcher.
+    """
     if osken_bin is not None:
         return os.fspath(osken_bin)
     sibling = Path(sys.executable).parent / "osken-manager"
     if sibling.is_file() and os.access(sibling, os.X_OK):
         return str(sibling)
-    found = shutil.which("osken-manager")
-    if found:
-        return found
-    raise FileNotFoundError(
-        "osken-manager not found next to the running Python or on PATH; "
-        "install os-ken in the .venv or pass osken_bin="
-    )
+    return shutil.which("osken-manager")
+
+
+OSKEN_LAUNCHER_PATH = _REPO_ROOT / "scripts" / "osken_launcher.py"
+
+
+def resolve_controller_launcher(
+    osken_bin: "str | os.PathLike[str] | None" = None,
+    *,
+    python_bin: str | None = None,
+    launcher_path: "str | os.PathLike[str]" = OSKEN_LAUNCHER_PATH,
+) -> list[str]:
+    """Return the argv prefix that launches the OS-Ken controller.
+
+    Prefers a real ``osken-manager`` binary when one exists (os-ken < 4.0);
+    otherwise uses ``<python> scripts/osken_launcher.py`` which drives the
+    supported ``AppManager.run_apps`` API directly (os-ken >= 4.0).
+    """
+    binary = resolve_osken_bin(osken_bin)
+    if binary is not None:
+        return [binary]
+    return [python_bin or sys.executable, os.fspath(launcher_path)]
 
 
 def build_controller_command(
-    osken_bin: str,
+    launcher: Sequence[str],
     controller_host: str = DEFAULT_CONTROLLER_HOST,
     controller_port: int = DEFAULT_CONTROLLER_PORT,
 ) -> list[str]:
     return [
-        osken_bin,
+        *launcher,
         "--ofp-listen-host",
         controller_host,
         "--ofp-tcp-listen-port",
@@ -693,7 +715,8 @@ class MininetBackend:
         plan_path.write_text(
             json.dumps(plan.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
-        argv = build_controller_command(resolve_osken_bin(self.osken_bin), host, port)
+        launcher = resolve_controller_launcher(self.osken_bin)
+        argv = build_controller_command(launcher, host, port)
         env = build_controller_env(
             os.environ, plan_path=plan_path, events_path=events_path, ready_path=ready_path
         )
@@ -713,7 +736,7 @@ class MininetBackend:
         while time.monotonic() < deadline:
             if self.controller_process.poll() is not None:
                 raise RuntimeError(
-                    f"osken-manager exited early (rc={self.controller_process.returncode}); "
+                    f"controller launcher exited early (rc={self.controller_process.returncode}); "
                     f"see {log_path}"
                 )
             marker = read_ready_marker(ready_path)

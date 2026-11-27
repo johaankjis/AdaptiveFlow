@@ -18,8 +18,9 @@ clean checkout (`git_dirty: false`).
 
 - All experimental traffic stays strictly inside Mininet host namespaces (`h1`,
   `h2` on `10.10.0.0/24`) and temporary Open vSwitch bridges (`s1`–`s4`).
-- The OpenFlow 1.3 controller (`osken-manager`) binds only to loopback
-  (`127.0.0.1:6653`).
+- The OpenFlow 1.3 controller (launched via `scripts/osken_launcher.py`, the
+  in-repo replacement for the removed `osken-manager` CLI) binds only to
+  loopback (`127.0.0.1:6653`).
 - Physical network interfaces (`eth0`, `enp*`, `wlan*`), `/etc/netplan`, and
   the host kernel routing table are **never** modified.
 
@@ -61,14 +62,16 @@ python3 scripts/verify_ubuntu_env.py --json > artifacts/env_verification.json
 - Ubuntu 24.04.5 LTS (`amd64`), kernel `7.0.0-44-generic` (or target 24.04
   kernel with `openvswitch`, `sch_htb`, `sch_netem`, `veth`), all required
   binaries (`python3`, `mn`, `ovs-vsctl`, `ovs-vswitchd`, `iperf3`, `ip`,
-  `ping`, `osken-manager`), Python modules (`mininet`, `os_ken`), active
+  `ping`), Python modules (`mininet`, `os_ken`), the OS-Ken controller
+  launcher self-check (`controller_launcher`), active
   `openvswitch-switch` service, and clean teardown hygiene (`s1`–`s4` absent).
 
 ---
 
 ## Step 3: Run the OpenFlow 1.3 Smoke Test
 
-Verify that `MininetBackend` can launch `osken-manager` on `127.0.0.1:6653`,
+Verify that `MininetBackend` can launch the OS-Ken controller (via the
+in-repo `scripts/osken_launcher.py` compatibility launcher) on `127.0.0.1:6653`,
 connect an OpenFlow 1.3 OVS switch, install static forwarding rules, pass
 end-to-end ICMP ping traffic, and cleanly tear down:
 
