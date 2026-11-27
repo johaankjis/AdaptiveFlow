@@ -16,19 +16,23 @@ The initial checkout at `/home/node/projects/mapleleaf` was clean on `main`, wit
 
 The proposed Mininet and Open vSwitch experiments require a separate runtime. Use an isolated Linux VM, on an approved machine with a hypervisor. A VM can provide its own kernel with the required datapath and traffic-control support. The current container is suitable for unprivileged policy development and analysis.
 
-### Prerequisites for M2
+## M2A — Offline routing baseline
 
-- Approve M2 and identify an isolated VM runtime. Confirm the availability of a hypervisor and access to administer the guest.
-- Select a reproducible guest image and kernel with network namespaces, veth, the Open vSwitch datapath, HTB, and netem. Install the guest tools and verify the specified OpenFlow 1.3 session with OS-Ken.
-- Establish and lock the Python dependencies. Record the exact guest image, kernel, and package versions once the stack is verified together.
+Define a versioned diamond topology and a static shortest-hop policy with a deterministic tie-break. Verify equal-hop paths and unreachable destinations with Python tests. Generate seeded traffic schedules with offered load below and above the selected route's bottleneck and define a versioned experiment manifest. Document the handoff from those offline models to a future Mininet runner.
 
-## M2 — Conventional routing baseline (proposed)
+## M2B — Emulated routing baseline (proposed)
 
 1. From a fresh approved VM, a second operator can follow the checked-in setup and run instructions to recreate the stack. A smoke test confirms the controller can program an OpenFlow 1.3 switch and send traffic through the installed rules.
-2. A versioned diamond topology provides two equal-hop routes between endpoints. The conventional policy picks the shortest path using a documented, deterministic tie-break. Automated tests cover the tie-break and the case where no route exists. The emulation verifies that installed rules and observed traffic follow the expected path.
-3. A versioned workload specifies a seed, link rates and delays, trial duration, and uncongested and congested phases. The uncongested phase delivers traffic end to end. During the congested phase, the offered load exceeds the configured bottleneck rate on the chosen route, and measured traffic confirms the bottleneck. The baseline retains its static route throughout.
+2. The emulation uses the M2A topology and policy to verify that installed rules and observed traffic follow the expected path.
+3. The M2A workload delivers traffic end to end in the uncongested phase. In the congested phase, measured traffic confirms the configured bottleneck. The baseline retains its static route throughout.
 4. Two clean runs from the same commit and scenario produce the same expected route and traffic schedule. Each run writes a manifest, raw measurements, and a machine-readable summary of per-flow goodput and loss, probe RTT, link utilization, and controller rule changes. Document the measurement intervals and the observed variability between runs.
 5. The runner tears down the topology after success and failure. The second run starts without leftover Mininet interfaces or Open vSwitch bridges from the first.
+
+### Prerequisites for M2B
+
+- Approve emulation and identify an isolated VM runtime. Confirm the availability of a hypervisor and access to administer the guest.
+- Select a reproducible guest image and kernel with network namespaces, veth, the Open vSwitch datapath, HTB, and netem. Install the guest tools and verify the specified OpenFlow 1.3 session with OS-Ken.
+- Establish and lock the Python dependencies. Record the exact guest image, kernel, and package versions once the stack is verified together.
 
 ## Later milestones
 
