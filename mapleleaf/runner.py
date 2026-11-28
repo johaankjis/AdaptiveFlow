@@ -797,6 +797,23 @@ def run_experiment(
         "teardown_clean": bool(teardown_dict["clean"]),
     }
 
+    # M3.1: distinguish configured policy from observed execution.
+    decision_summary = None
+    if routing_policy == ROUTING_POLICY_REACTIVE:
+        decision_summary = _summarize_decision_log(decision_log_file)
+    policy_execution = {
+        "configured_policy": routing_policy,
+        "execution_verified": _policy_execution_verified(
+            routing_policy, decision_summary, controller_summary
+        ),
+        "route_change_count": (
+            decision_summary.route_change_count if decision_summary else 0
+        ),
+        "decision_record_count": (
+            decision_summary.decision_count if decision_summary else 0
+        ),
+    }
+
     summary = metrics.build_summary(
         execution_mode=execution_mode,
         experiment_id=experiment_id,
@@ -821,6 +838,8 @@ def run_experiment(
         teardown={k: teardown_dict[k] for k in ("clean", "leftover_bridges", "leftover_interfaces")},
         baseline_checks=baseline_checks,
     )
+    summary["policy_execution"] = policy_execution
+    metrics.validate_summary(summary)
     metrics.write_summary(output_dir / "summary.json", summary)
 
     commit, dirty = probe_git_state(_REPO_ROOT, commit=git_commit, dirty=git_dirty)
@@ -845,6 +864,8 @@ def run_experiment(
         workload_path=workload_path,
         policy_id=plan.policy_id,
         policy_version=plan.policy_version,
+        observed_route_changes=policy_execution["route_change_count"],
+        execution_verified=policy_execution["execution_verified"],
         runner=f"mapleleaf-runner:{execution_mode}",
         tools=probe_tool_versions(tools),
         config_paths=(route_plan_path,),
@@ -862,12 +883,38 @@ def run_experiment(
         "manifest": manifest,
         "teardown": teardown_dict,
         "observed_schedule": observed,
+        "policy_execution": policy_execution,
     }
 
 
 # ---------------------------------------------------------------------------
 # Canonical CLI
 # ---------------------------------------------------------------------------
+
+def _summarize_decision_log(decision_log_file: Path):
+    """Read and summarize the trial's decision log; None when absent/empty."""
+    if not decision_log_file.exists():
+        return None
+    from mapleleaf import decision_log
+
+    records = decision_log.read_decision_log(decision_log_file)
+    return decision_log.summarize_decisions(records) if records else None
+
+
+def _policy_execution_verified(
+    routing_policy: str, decision_summary, controller_summary: Mapping[str, Any]
+) -> bool:
+    """A reactive trial is *executed* only when decision records exist and
+    corroborating mid-trial rule changes were observed; the conventional
+    control group is verified by its static behaviour."""
+    if routing_policy != ROUTING_POLICY_REACTIVE:
+        return bool(
+            controller_summary["mid_trial_rule_changes"] == 0
+            and controller_summary["total_rule_changes"] > 0
+        )
+    if decision_summary is None or decision_summary.decision_count == 0:
+        return False
+    return controller_summary["mid_trial_rule_changes"] > 0
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -959,12 +1006,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         routing_policy=routing_policy,
         git_commit=args.git_commit,
     )
+    pe = result["policy_execution"]
+    if routing_policy == ROUTING_POLICY_REACTIVE and not pe["execution_verified"]:
+        print(
+            "ERROR: reactive trial UNVERIFIED: no corroborating decision-log "
+            f"rule changes were observed (route changes: {pe['route_change_count']}, "
+            f"decision records: {pe['decision_record_count']}). The trial is "
+            "marked execution_verified=false and must not be reported as a "
+            "successful reactive result.",
+            file=sys.stderr,
+        )
+        exit_code = 1
+    else:
+        exit_code = 0
     print(json.dumps({
         "output_dir": result["output_dir"],
         "summary_path": result["summary_path"],
         "manifest_path": result["manifest_path"],
     }, indent=2, sort_keys=True))
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":

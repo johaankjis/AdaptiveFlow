@@ -1,0 +1,223 @@
+"""M3.1 independent verification tests (Worker 2 / OpenCode GLM 5.3).
+
+These tests verify the M3.1 acceptance criteria independently of the
+implementation worker's own tests:
+- the controller consumes ENV_ROUTING_POLICY / ENV_DECISION_LOG,
+- integration-level execution with recorded utilization samples and a
+  mocked forwarding interface produces valid decision logs,
+- unverified reactive trials are marked and rejected,
+- decision-log completeness and consistency.
+"""
+
+from __future__ import annotations
+
+import itertools
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from mapleleaf import decision_log, metrics, runner
+from mapleleaf.controller import ControllerPlanError, read_routing_config
+from mapleleaf.emulation_contracts import (
+    ENV_DECISION_LOG,
+    ENV_ROUTING_POLICY,
+    ROUTING_POLICY_REACTIVE,
+)
+from mapleleaf.reactive_execution import (
+    LinkCounterDelta,
+    ReactiveExecutionEngine,
+    compute_utilization,
+    write_decision_log,
+)
+from mapleleaf.topology import load_topology
+
+TOPOLOGY_PATH = Path(__file__).resolve().parents[1] / "scenarios" / "diamond-v1.json"
+
+
+class ControllerConsumptionTest(unittest.TestCase):
+    """Priority 1: the controller must actually consume its configuration."""
+
+    def test_conventional_default(self):
+        self.assertEqual(read_routing_config({}), ("conventional-shortest-path", None))
+
+    def test_reactive_requires_decision_log_target(self):
+        with self.assertRaises(ControllerPlanError):
+            read_routing_config({ENV_ROUTING_POLICY: ROUTING_POLICY_REACTIVE})
+
+    def test_reactive_configuration_roundtrip(self):
+        policy, path = read_routing_config(
+            {ENV_ROUTING_POLICY: ROUTING_POLICY_REACTIVE,
+             ENV_DECISION_LOG: "/tmp/decisions.jsonl"}
+        )
+        self.assertEqual((policy, path), ("reactive-congestion-v1", "/tmp/decisions.jsonl"))
+
+
+class IntegrationExecutionTest(unittest.TestCase):
+    """Priority 2: recorded utilization samples drive the full pipeline."""
+
+    def test_recorded_samples_produce_consistent_log(self):
+        topology = load_topology(TOPOLOGY_PATH)
+
+        class Recorder:
+            def __init__(self):
+                self.calls = []
+
+            def install_route(self, route):
+                self.calls.append(("install", tuple(route)))
+
+            def remove_route(self, route):
+                self.calls.append(("remove", tuple(route)))
+
+        forwarding = Recorder()
+        engine = ReactiveExecutionEngine(topology, forwarding)
+        capacities = {
+            "s1-s2": 100_000_000, "s2-s4": 10_000_000,
+            "s1-s3": 100_000_000, "s3-s4": 100_000_000,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "decision_log.jsonl"
+            # deltas keyed by canonical link id (the controller maps its
+            # interface counters through the plan's port bindings).
+            deltas_bytes = [
+                ({"s1-s2": 0, "s2-s4": 0, "s1-s3": 0, "s3-s4": 0}, 10.0),
+                ({"s1-s2": 625_000, "s2-s4": 625_000,
+                  "s1-s3": 0, "s3-s4": 0}, 10.5),
+                ({"s1-s2": 0, "s2-s4": 0,
+                  "s1-s3": 625_000, "s3-s4": 625_000}, 11.0),
+            ]
+            records = []
+            for deltas_bytes, t in deltas_bytes:
+                deltas = [
+                    LinkCounterDelta(
+                        link_id=name, tx_bytes_delta=value, interval_s=0.5
+                    )
+                    for name, value in deltas_bytes.items()
+                ]
+                out = engine.observe(deltas, capacities, t, timestamp_s=t + 1_780_000)
+                records.extend(out)
+                if out:
+                    write_decision_log(log_path, out)
+            # Forwarding saw remove(old)->install(new) exactly once.
+            self.assertEqual(
+                forwarding.calls,
+                [("remove", ("h1", "s1", "s2", "s4", "h2")),
+                 ("install", ("h1", "s1", "s3", "s4", "h2"))],
+            )
+            # The written log validates and is internally consistent.
+            written = decision_log.read_decision_log(log_path)
+            self.assertEqual(len(written), 3)  # keep, switch, dwell-blocked keep
+            self.assertEqual(written[1]["action"], "switch-route")
+            summary = decision_log.summarize_decisions(written)
+            self.assertEqual(summary.route_change_count, 1)
+
+
+class UnverifiedTrialRejectionTest(unittest.TestCase):
+    """Priority 4: unverified reactive trials must be marked, not trusted."""
+
+    def _run(self, tmp, **kwargs):
+        counter = itertools.count()
+        return runner.run_experiment(
+            topology_path=str(TOPOLOGY_PATH),
+            seed=42,
+            experiment_id="m31-check",
+            run_id="m31-run",
+            trial_index=1,
+            output_dir=str(Path(tmp) / "run"),
+            backend=_FakeBackend(),
+            execution_mode="offline-dry-run",
+            git_commit="a" * 40,
+            clock=lambda: 0.01 * next(counter),
+            sleeper=lambda s: None,
+            **kwargs,
+        )
+
+    def test_reactive_trial_without_decisions_is_marked_unverified(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._run(tmp, routing_policy=ROUTING_POLICY_REACTIVE)
+            pe = result["summary"]["policy_execution"]
+            self.assertEqual(pe["configured_policy"], ROUTING_POLICY_REACTIVE)
+            self.assertFalse(pe["execution_verified"])
+            self.assertEqual(pe["decision_record_count"], 0)
+            self.assertFalse(result["manifest"]["policy"]["execution_verified"])
+
+    def test_conventional_control_group_is_verified_by_static_behavior(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._run(tmp)
+            self.assertTrue(result["manifest"]["policy"]["execution_verified"])
+
+    def test_summary_schema_accepts_policy_execution_block(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._run(tmp, routing_policy=ROUTING_POLICY_REACTIVE)
+            metrics.validate_summary(result["summary"])
+
+
+class _FakeBackend:
+    """Minimal backend matching the EmulationBackend protocol."""
+
+    def __init__(self):
+        self._procs = []
+
+    def start(self, plan, *, controller_events_path, controller_ready_path,
+              controller_host="127.0.0.1", controller_port=6653,
+              routing_policy="conventional-shortest-path", decision_log_path=None):
+        controller_events_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(controller_events_path, "w", encoding="utf-8") as fh:
+            for dpid in sorted(plan.switch_dpids.values()):
+                fh.write(json.dumps({
+                    "timestamp_s": 1.0, "monotonic_s": 0.0,
+                    "event_type": "switch_connected", "dpid": dpid,
+                    "switch_id": None, "detail": {},
+                }) + "\n")
+                for _ in range(3):
+                    fh.write(json.dumps({
+                        "timestamp_s": 1.0, "monotonic_s": 0.0,
+                        "event_type": "flow_mod_install", "dpid": dpid,
+                        "switch_id": None, "detail": {},
+                    }) + "\n")
+
+    def wait_for_switches(self, timeout_s=15.0):
+        return (1, 2, 3, 4)
+
+    def run_host_command(self, host_id, command, *, timeout_s=None):
+        class R:
+            returncode = 0
+            stdout = _FAKE_IPERF
+            stderr = ""
+        return R()
+
+    def start_host_process(self, host_id, command):
+        class P:
+            def wait(self, timeout_s=None):
+                class R:
+                    returncode = 0
+                    stdout = _FAKE_IPERF
+                    stderr = ""
+                return R()
+            def poll(self):
+                return None
+            def terminate(self):
+                pass
+        return P()
+
+    def read_link_counters(self, elapsed_s):
+        return []
+
+    def stop(self):
+        from mapleleaf.emulation_contracts import TeardownReport
+
+        return TeardownReport(
+            clean=True, leftover_bridges=(), leftover_interfaces=(), errors=()
+        )
+
+
+_FAKE_IPERF = (
+    "{\n"
+    '  "end": {"sum": {"sent": {"bits_per_second": 8000000, "bytes": 5000000}, '
+    '"received": {"bits_per_second": 7900000, "bytes": 4937500, "lost_percent": 0.4}}}\n'
+    "}"
+)
+
+
+if __name__ == "__main__":
+    unittest.main()

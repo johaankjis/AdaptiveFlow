@@ -26,6 +26,23 @@
     "baseline_checks"
   ],
   "properties": {
+    "policy_execution": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "configured_policy",
+        "execution_verified",
+        "route_change_count",
+        "decision_record_count"
+      ],
+      "properties": {
+        "configured_policy": { "type": "string", "minLength": 1 },
+        "execution_verified": { "type": "boolean" },
+        "route_change_count": { "type": "integer", "minimum": 0 },
+        "decision_record_count": { "type": "integer", "minimum": 0 }
+      },
+      "description": "Distinguishes the configured routing policy from observed execution: execution_verified is true only when observed rule changes and decision records corroborate the configured policy."
+    },
     "schema": {
       "const": "mapleleaf.summary-v1",
       "description": "Summary schema family."

@@ -620,7 +620,11 @@ class ManifestSchemaTests(ManifestTestCase):
             set(self.record["workload"]), set(properties["workload"]["properties"])
         )
         self.assertEqual(
-            set(self.record["policy"]), set(properties["policy"]["properties"])
+            set(self.record["policy"]),
+            set(properties["policy"]["properties"])
+            - {"observed_route_changes", "execution_verified"},
+            "the built record uses required policy keys only; observed/verified "
+            "keys are optional execution-evidence fields",
         )
         self.assertEqual(
             set(self.record["provenance"]), set(properties["provenance"]["properties"])

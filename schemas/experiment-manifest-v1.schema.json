@@ -131,6 +131,15 @@
           "type": "integer",
           "minimum": 1,
           "description": "Integer routing policy version."
+        },
+        "observed_route_changes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Observed route changes (decision-log switch actions) recorded during the run."
+        },
+        "execution_verified": {
+          "type": "boolean",
+          "description": "True only when observed rule changes and decision records corroborate the configured policy."
         }
       }
     },

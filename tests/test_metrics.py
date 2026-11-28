@@ -404,7 +404,7 @@ class SchemaSyncTest(unittest.TestCase):
                 metrics.validate_summary(broken)
         self.assertEqual(
             set(self.properties),
-            set(metrics._TOP_REQUIRED),
+            set(metrics._TOP_REQUIRED) | set(metrics._TOP_OPTIONAL),
             "schema properties and validator key set must match",
         )
         doc = sample_summary()

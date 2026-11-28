@@ -230,7 +230,16 @@ _WORKLOAD_REQUIRED = (
     "workload_schema",
     "seed",
 )
-_POLICY_KEYS = ("policy_id", "policy_version")
+_POLICY_KEYS = ("policy_id", "policy_version", "observed_route_changes", "execution_verified")
+
+
+def _policy_block(policy_id, policy_version, observed_route_changes, execution_verified):
+    block = {"policy_id": policy_id, "policy_version": policy_version}
+    if observed_route_changes is not None:
+        block["observed_route_changes"] = int(observed_route_changes)
+    if execution_verified is not None:
+        block["execution_verified"] = bool(execution_verified)
+    return block
 _PROVENANCE_KEYS = ("created_by", "created_at", "runner", "notes")
 _PROVENANCE_REQUIRED = ("created_by", "created_at", "runner")
 _ARTIFACT_KEYS = ("path", "media_type", "size_bytes", "sha256")
@@ -411,6 +420,8 @@ def build_manifest(
     workload: Mapping[str, Any],
     policy_id: str,
     policy_version: int,
+    observed_route_changes: int | None = None,
+    execution_verified: bool | None = None,
     runner: str,
     tools: Mapping[str, str] | None = None,
     git_dirty: bool = False,
@@ -564,7 +575,9 @@ def build_manifest(
         "git_dirty": git_dirty,
         "topology": topology_block,
         "workload": workload_block,
-        "policy": {"policy_id": policy_id, "policy_version": policy_version},
+        "policy": _policy_block(
+            policy_id, policy_version, observed_route_changes, execution_verified
+        ),
         "tools": tools_block,
         "config_fingerprints": config_fingerprints,
         "artifacts": artifacts,
@@ -636,9 +649,15 @@ def _validate_workload_block(block: Any) -> None:
 
 
 def _validate_policy_block(block: Any) -> None:
-    _require_block(block, "policy", required=_POLICY_KEYS, known=_POLICY_KEYS)
+    required = ("policy_id", "policy_version")
+    _require_block(block, "policy", required=required, known=_POLICY_KEYS)
     _require_str(block["policy_id"], "manifest policy.policy_id")
     _require_int(block["policy_version"], "manifest policy.policy_version", minimum=1)
+    if "observed_route_changes" in block:
+        _require_int(block["observed_route_changes"], "manifest policy.observed_route_changes", minimum=0)
+    if "execution_verified" in block:
+        if not isinstance(block["execution_verified"], bool):
+            _fail("manifest policy.execution_verified must be a boolean")
 
 
 def _validate_tools(tools: Any) -> None:

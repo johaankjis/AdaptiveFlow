@@ -50,6 +50,10 @@ from mapleleaf.emulation_contracts import (
     ENV_CONTROLLER_EVENTS,
     ENV_CONTROLLER_PLAN,
     ENV_CONTROLLER_READY,
+    ENV_DECISION_LOG,
+    ENV_ROUTING_POLICY,
+    ROUTING_POLICY_CONVENTIONAL,
+    ROUTING_POLICY_REACTIVE,
     ControllerEvent,
     RoutePlan,
     SwitchFlowRule,
@@ -84,6 +88,57 @@ def load_route_plan(path: "str | os.PathLike[str]") -> RoutePlan:
     with open(path, "r", encoding="utf-8") as fh:
         data = json.load(fh)
     return RoutePlan.from_dict(data)
+
+
+# ---------------------------------------------------------------------------
+# Reactive configuration consumption (M3.1)
+# ---------------------------------------------------------------------------
+
+
+def read_routing_config(environ: Mapping[str, str]) -> tuple[str, "str | None"]:
+    """Read the reactive-routing configuration from the environment.
+
+    Returns ``(routing_policy, decision_log_path)``.  A reactive controller
+    MUST have a decision-log path: refusing to start otherwise is the M3.1
+    fix for silently-unexecuted reactive trials.
+    """
+    policy = environ.get(ENV_ROUTING_POLICY, ROUTING_POLICY_CONVENTIONAL)
+    decision_log = environ.get(ENV_DECISION_LOG) or None
+    if policy == ROUTING_POLICY_REACTIVE and decision_log is None:
+        raise ControllerPlanError(
+            f"{ENV_DECISION_LOG} is not set; a reactive controller must "
+            "have a decision log target (M3.1 guard)"
+        )
+    return policy, decision_log
+
+
+def build_candidate_rule_table(
+    plan: RoutePlan, candidate_rules: Mapping[str, Sequence[SwitchFlowRule]]
+) -> dict[str, tuple[dict[str, Any], ...]]:
+    """Index precompiled per-candidate-route flow specs by route key.
+
+    ``candidate_rules`` maps a route key (e.g. ``"h1->h2|s1,s3,s4"``) to the
+    alternate-route rule set written into the extended plan by the runner.
+    """
+    table: dict[str, tuple[dict[str, Any], ...]] = {}
+    for key, rules in candidate_rules.items():
+        specs: list[dict[str, Any]] = []
+        for rule in rules:
+            specs.extend(flow_specs_for_rule(rule))
+        table[str(key)] = tuple(specs)
+    return table
+
+
+def _append_decision_record(path: "str | None", record: Mapping[str, Any]) -> None:
+    """Append one validated decision record to the decision-log JSONL file."""
+    if path is None:
+        return
+    from mapleleaf.decision_log import validate_decision_record
+
+    validate_decision_record(dict(record))
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(dict(record), sort_keys=True, separators=(",", ":")) + "\n")
+        fh.flush()
 
 
 class BaselineRuleEngine:
@@ -564,11 +619,141 @@ else:
             self.event_log = ControllerEventLog(os.environ.get(ENV_CONTROLLER_EVENTS))
             self.ready_path = os.environ.get(ENV_CONTROLLER_READY)
             self._installed: set[int] = set()
+            self._datapaths: dict[int, Any] = {}
+            self._candidate_rules: dict[tuple, tuple] = {}
+            self._engine_loop = None
 
         def start(self):  # type: ignore[override]
             result = super().start()
             _hub.spawn(self._announce_ready)
+            policy, decision_log_path = read_routing_config(os.environ)
+            if policy == ROUTING_POLICY_REACTIVE:
+                self._start_reactive_loop(decision_log_path)
             return result
+
+        #: Poll interval for the reactive utilization loop (seconds).
+        REACTIVE_POLL_S = 0.5
+
+        @staticmethod
+        def _counter_deltas(
+            prev: Mapping[str, int], cur: Mapping[str, int]
+        ) -> dict[str, int]:
+            """Pure helper: per-interface tx-byte deltas between snapshots."""
+            return {name: cur.get(name, 0) - prev.get(name, 0) for name in cur}
+
+        def _start_reactive_loop(self, decision_log_path: "str | None") -> None:
+            """M3.1: the reactive execution loop the M3 controller lacked.
+
+            Polls sysfs tx counters for the plan's bound interfaces, feeds
+            deltas to the ReactiveExecutionEngine, and installs/removes flow
+            mods through a datapath-backed forwarding interface.  Decision
+            records are appended to the decision log after every observation.
+            """
+            from mapleleaf.reactive_execution import (
+                LinkCounterDelta,
+                ReactiveExecutionEngine,
+                write_decision_log,
+            )
+
+            plan = self.engine.plan
+            # Link utilization is measured on the egress interface of each
+            # switch-to-switch link segment; host-facing segments aggregate.
+            interfaces = {b.interface_name: b for b in plan.port_bindings}
+            capacities = {
+                name: b.capacity_bps for name, b in interfaces.items()
+            }
+
+            class _Forwarding:
+                """Datapath-backed ForwardingInterface for the engine."""
+
+                def __init__(fs) -> None:
+                    fs.calls: list[tuple[str, tuple[str, ...]]] = []
+
+                def install_route(fs, route) -> None:  # pragma: no cover
+                    fs.calls.append(("install", tuple(route)))
+                    self._apply_candidate_rules(tuple(route), install=True)
+
+                def remove_route(fs, route) -> None:  # pragma: no cover
+                    fs.calls.append(("remove", tuple(route)))
+                    self._apply_candidate_rules(tuple(route), install=False)
+
+            self._engine_loop = ReactiveExecutionEngine(
+                self._topology_for_policy(), _Forwarding()
+            )
+            previous: dict[str, int] = {}
+
+            def _read_counters() -> dict[str, int]:
+                values: dict[str, int] = {}
+                for name in interfaces:
+                    try:
+                        with open(f"/sys/class/net/{name}/statistics/tx_bytes") as fh:
+                            values[name] = int(fh.read().strip())
+                    except OSError:
+                        values[name] = 0
+                return values
+
+            def _poll() -> None:  # pragma: no cover - live-only polling loop
+                nonlocal previous
+                while True:
+                    _hub.sleep(self.REACTIVE_POLL_S)
+                    current = _read_counters()
+                    if previous:
+                        deltas = self._counter_deltas(previous, current)
+                        records = self._engine_loop.observe(
+                            [
+                                LinkCounterDelta(
+                                    link_id=name,
+                                    tx_bytes_delta=delta,
+                                    interval_s=self.REACTIVE_POLL_S,
+                                )
+                                for name, delta in deltas.items()
+                            ],
+                            capacities,
+                            time.monotonic(),
+                            timestamp_s=time.time(),
+                        )
+                        if records and decision_log_path:
+                            write_decision_log(decision_log_path, records)
+                    previous = current
+
+            _hub.spawn(_poll)
+
+        def _topology_for_policy(self):
+            """Reconstruct a Topology from the plan for the policy engine."""
+            from mapleleaf.topology import parse_topology
+
+            plan = self.engine.plan
+            return parse_topology(
+                {
+                    "schema_version": 1,
+                    "topology_id": plan.topology_id,
+                    "nodes": [{"id": hid, "kind": "host"} for hid in plan.hosts]
+                    + [{"id": sid, "kind": "switch"} for sid in plan.switch_dpids],
+                    "links": [
+                        {
+                            "endpoints": list(b.link_endpoints),
+                            "capacity_bps": b.capacity_bps,
+                            "delay_ms": b.delay_ms,
+                        }
+                        for b in plan.port_bindings
+                        if b.peer_kind == "switch"
+                    ],
+                }
+            )
+
+        def _apply_candidate_rules(self, route, *, install: bool) -> None:  # pragma: no cover
+            """Install or remove one candidate route's precompiled rules."""
+            specs = self._candidate_rules.get(tuple(route))
+            if specs is None:
+                raise ControllerPlanError(
+                    f"no precompiled rules for candidate route {route}"
+                )
+            for dpid, datapath in self._datapaths.items():
+                for spec in specs:
+                    mod = self._flow_mod(datapath, spec)
+                    if not install:
+                        mod = self._flow_mod_removal(datapath, spec)
+                    datapath.send_msg(mod)
 
         def _announce_ready(self) -> None:
             host, port = _listen_address()
@@ -593,6 +778,7 @@ else:
         def switch_features_handler(self, ev: Any) -> None:
             datapath = ev.msg.datapath
             dpid = int(datapath.id)
+            self._datapaths[dpid] = datapath
             switch_id = self.engine.switch_id_for_dpid(dpid)
             known = switch_id is not None
             specs = self.engine.flow_specs_for_dpid(dpid)
@@ -648,6 +834,20 @@ else:
             )
 
         @staticmethod
+        def _flow_mod_removal(datapath: Any, spec: Mapping[str, Any]) -> Any:
+            """Strict flow removal for one spec (exact match, cookie-free)."""
+            ofp = datapath.ofproto
+            parser = datapath.ofproto_parser
+            match = parser.OFPMatch(**spec["match"])
+            return parser.OFPFlowMod(
+                datapath=datapath,
+                table_id=spec["table_id"],
+                command=ofp.OFPFC_DELETE_STRICT,
+                out_port=ofp.OFPP_ANY,
+                match=match,
+            )
+
+        @staticmethod
         def _flow_mod(datapath: Any, spec: Mapping[str, Any]) -> Any:
             ofp = datapath.ofproto
             parser = datapath.ofproto_parser
@@ -692,6 +892,7 @@ __all__ = [
     "READY_MARKER_SCHEMA",
     "TABLE_MISS_PRIORITY",
     "append_controller_event",
+    "build_candidate_rule_table",
     "build_ready_payload",
     "flow_specs_for_rule",
     "is_listening",
@@ -700,6 +901,7 @@ __all__ = [
     "parse_proc_net_tcp_listeners",
     "read_controller_events",
     "read_ready_marker",
+    "read_routing_config",
     "summarize_controller_events",
     "table_miss_drop_spec",
     "validate_route_plan",

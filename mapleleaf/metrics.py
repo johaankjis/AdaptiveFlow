@@ -47,8 +47,10 @@ __all__ = [
     "compute_link_utilization",
     "parse_controller_events_jsonl",
     "summarize_controller_events",
+    "summarize_controller_events",
     "build_summary",
     "validate_summary",
+    "PHASE_IDS",
     "summary_json_text",
     "write_summary",
     "read_summary",
@@ -524,6 +526,15 @@ _TOP_REQUIRED = (
     "teardown",
     "baseline_checks",
 )
+#: Optional top-level block distinguishing the *configured* policy from the
+#: *observed* policy execution (M3.1: prevents mislabeled reactive trials).
+_TOP_OPTIONAL = ("policy_execution",)
+_POLICY_EXECUTION_KEYS = (
+    "configured_policy",
+    "execution_verified",
+    "route_change_count",
+    "decision_record_count",
+)
 _CONTROLLER_KEYS = (
     "connected_switches",
     "initial_rules_installed",
@@ -627,11 +638,11 @@ def _require_summary_mapping(value: Any, label: str) -> None:
         raise SummaryValidationError(f"summary {label} must be a JSON object")
 
 
-def _check_keys(block: Mapping[str, Any], keys: tuple[str, ...], label: str) -> None:
+def _check_keys(block: Mapping[str, Any], keys: tuple[str, ...], label: str, optional: tuple[str, ...] = ()) -> None:
     missing = [key for key in keys if key not in block]
     if missing:
         raise SummaryValidationError(f"summary {label} is missing key(s): {', '.join(missing)}")
-    unknown = sorted(set(block) - set(keys))
+    unknown = sorted(set(block) - set(keys) - set(optional))
     if unknown:
         raise SummaryValidationError(f"summary {label} has unexpected key(s): {', '.join(unknown)}")
 
@@ -661,7 +672,21 @@ def validate_summary(document: Any) -> None:
     ``schemas/summary-v1.schema.json``)."""
     if not isinstance(document, Mapping):
         raise SummaryValidationError("summary must be a JSON object")
-    _check_keys(document, _TOP_REQUIRED, "document")
+    _check_keys(document, _TOP_REQUIRED, "document", optional=_TOP_OPTIONAL)
+
+    pe = document.get("policy_execution")
+    if pe is not None:
+        _check_keys(pe, _POLICY_EXECUTION_KEYS, "policy_execution")
+        _summary_str(pe["configured_policy"], "policy_execution.configured_policy")
+        if not isinstance(pe["execution_verified"], bool):
+            raise SummaryValidationError(
+                "summary policy_execution.execution_verified must be a boolean"
+            )
+        for key in ("route_change_count", "decision_record_count"):
+            if isinstance(pe[key], bool) or not isinstance(pe[key], int) or pe[key] < 0:
+                raise SummaryValidationError(
+                    f"summary policy_execution.{key} must be a non-negative integer"
+                )
 
     if document["schema"] != SCHEMA_NAME:
         raise SummaryValidationError(f"summary schema must be {SCHEMA_NAME!r}")
