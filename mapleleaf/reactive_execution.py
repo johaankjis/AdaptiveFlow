@@ -183,6 +183,13 @@ class ReactiveExecutionEngine:
         timestamps matter.  Raises :class:`ValueError` on non-monotonic
         or negative time, or when a delta references a link without a
         capacity; in that case no state changes.
+
+        Known limitation: on a ``switch-route`` decision the previous
+        route's rules are removed *before* the new route's rules are
+        installed (the safe ordering — installing first would create
+        conflicting exact-match rules on shared switches).  There is a
+        brief forwarding interruption while both rule sets are in
+        flux; matching traffic hits the table-miss drop during it.
         """
         now = _as_finite_float(monotonic_s, "monotonic_s")
         if now < 0:

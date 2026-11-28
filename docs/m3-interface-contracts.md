@@ -73,3 +73,9 @@ JSONL, one record per decision, validated by the `mapleleaf.decision-log-v1` JSO
 ## Visualization API (Worker 3)
 
 `figure_policy_comparison(baseline_vm, reactive_vm, ...)`, `figure_route_change_timeline(decision_records, ...)`, `figure_decision_flowchart()` — deterministic; footer annotations identical to M2C; exports pdf/svg/png via `generate_all_figures(..., policy='comparison' variants)`.
+
+## Known limitations
+
+- **Transient forwarding interruption during route swaps.** The reactive execution engine removes the previous route's rules before installing the new route's rules (the safe ordering: installing before removing would create conflicting exact-match rules on shared switches). During this brief window, matching traffic hits the table-miss drop. RTT probes spanning a switch event may show transient spikes; interpret probe latency around route changes accordingly.
+- **Live validation gate.** All controller execution prerequisites (candidate-rule completeness, telemetry identifiers, strict-delete symmetry, datapath readiness) are verified at startup and in simulated tests, but the OpenFlow round-trip itself requires live Mininet validation on the Ubuntu host before any reactive result is reported as measured data.
+- **Two trials only.** No statistical inference from N=2.

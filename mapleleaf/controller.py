@@ -950,8 +950,7 @@ else:
         def switch_features_handler(self, ev: Any) -> None:
             datapath = ev.msg.datapath
             dpid = int(datapath.id)
-            self._datapaths[dpid] = datapath
-            switch_id = self.engine.switch_id_for_dpid(dpid)
+            self._datapaths[dpid] = datapath            switch_id = self.engine.switch_id_for_dpid(dpid)
             known = switch_id is not None
             specs = self.engine.flow_specs_for_dpid(dpid)
             self.event_log.emit(
