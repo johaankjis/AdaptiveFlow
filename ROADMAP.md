@@ -36,6 +36,10 @@ Development and offline verification stay on the ZimaOS T3 container; live Minin
 - Verify readiness with `python3 scripts/verify_ubuntu_env.py --json`.
 - Execute the OpenFlow 1.3 smoke test, two repeated `diamond-v1` baseline trials (`seed=42`), variability comparison, and teardown hygiene check per [docs/ubuntu-m2b-runbook.md](docs/ubuntu-m2b-runbook.md).
 
+## M2C — Baseline visualization
+
+Publication-quality figures from the recorded M2B trial summaries (`m2b-run-001`, `m2b-run-002`, `seed=42`): annotated diamond topology diagram, goodput comparison, packet-loss comparison, mean/P95 RTT comparison, and bottleneck utilization comparison, exported as PDF, SVG, and high-resolution PNG. Generation runs on the Ubuntu host from summary JSON only (see [docs/figure-generation.md](docs/figure-generation.md)); measured data is never fabricated, synthetic fixtures are labeled as such, and no statistical significance is claimed from two trials.
+
 ## Later milestones
 
 | Milestone | Scope |

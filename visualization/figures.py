@@ -176,6 +176,8 @@ def figure_topology_diagram(
     positions = _topology_positions(topology)
 
     fig, ax = plt.subplots(figsize=style.FIGURE_SIZE)
+    # A topology diagram is not a chart: hide ticks, spines and the axes.
+    ax.set_axis_off()
     min_capacity = min((link["capacity_bps"] for link in links), default=None)
     for link in links:
         a, b = link["endpoints"]

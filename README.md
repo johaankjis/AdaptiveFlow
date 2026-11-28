@@ -51,6 +51,18 @@ Under `shortest_path(topology, "h1", "h2")`, both four-hop switch branches (`s2`
 | Experiment runner | [mapleleaf/runner.py](mapleleaf/runner.py) | Schedules phases against a monotonic clock, guarantees teardown via `try ... finally`, probes tool/Git provenance, writes `summary.json` and `manifest.json`, and provides the canonical CLI. |
 | Ubuntu setup & docs | [scripts/setup_ubuntu.sh](scripts/setup_ubuntu.sh), [scripts/verify_ubuntu_env.py](scripts/verify_ubuntu_env.py), [requirements-emulation.txt](requirements-emulation.txt), [docs/ubuntu-install.md](docs/ubuntu-install.md), [docs/ubuntu-m2b-runbook.md](docs/ubuntu-m2b-runbook.md) | Reproducible Ubuntu 24.04.5 provisioning, strictly read-only environment verification, transfer instructions, and live execution runbook. |
 
+## M2C baseline visualization
+
+Publication-quality figures from recorded trial summaries (never from the live network runtime): annotated diamond topology diagram, per-phase goodput, loss, mean/P95 RTT, and bottleneck utilization comparisons, exported as PDF, SVG, and high-resolution PNG.
+
+| Component | Path | Purpose |
+| --- | --- | --- |
+| Visualization package | [visualization/](visualization/) | Loads and validates `mapleleaf.summary-v1` inputs, builds pure-Python view models, and renders the five M2C figures with a consistent style (matplotlib/networkx are imported lazily). |
+| Figure generator CLI | [scripts/generate_figures.py](scripts/generate_figures.py) | `--summary` (repeatable) inputs, `--topology`, `--output-dir`, `--formats pdf,svg,png`. |
+| Figure generation guide | [docs/figure-generation.md](docs/figure-generation.md) | Ubuntu commands, input validation rules, reproducibility and limitations. |
+| Visualization dependencies | [requirements-visualization.txt](requirements-visualization.txt) | matplotlib + networkx, installed on the Ubuntu host only. |
+| Visualization tests | [tests/test_visualization.py](tests/test_visualization.py) | Input-validation and rendering tests; rendering tests skip where matplotlib is unavailable. |
+
 ## Offline tests vs. live emulation tests
 
 - **Offline tests (ZimaOS T3 or Ubuntu, no root or Mininet required):**
@@ -76,4 +88,4 @@ The M2B runner and OS-Ken controller adapter consume the offline M2A models thro
 
 ## Milestones
 
-M1 covers the environment audit and baseline design. M2A defines the approved offline routing baseline. M2B implements the isolated Ubuntu 24.04.5 LTS Mininet + OpenFlow 1.3 baseline and awaits live validation on the operator's Ubuntu PC. See the [milestone roadmap](ROADMAP.md) for the audit, prerequisites, and acceptance criteria.
+M1 covers the environment audit and baseline design. M2A defines the approved offline routing baseline. M2B implements the isolated Ubuntu 24.04.5 LTS Mininet + OpenFlow 1.3 baseline and awaits live validation on the operator's Ubuntu PC. M2C generates publication-quality figures from the recorded M2B trial summaries. See the [milestone roadmap](ROADMAP.md) for the audit, prerequisites, and acceptance criteria.

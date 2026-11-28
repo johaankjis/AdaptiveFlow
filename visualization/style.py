@@ -77,7 +77,7 @@ def apply_style() -> None:
             "ytick.labelsize": TICK_SIZE,
             "legend.fontsize": LEGEND_SIZE,
             "axes.grid": True,
-            "grid.axis": GRID_AXIS,
+            "axes.grid.axis": GRID_AXIS,
             "grid.alpha": 0.3,
             "grid.linestyle": "--",
             "axes.axisbelow": True,
