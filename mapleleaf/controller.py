@@ -95,6 +95,41 @@ def load_route_plan(path: "str | os.PathLike[str]") -> RoutePlan:
 # ---------------------------------------------------------------------------
 
 
+def topology_from_plan(plan: RoutePlan):
+    """Reconstruct a Topology from a plan for the reactive policy engine.
+
+    ``plan.port_bindings`` holds one entry per switch *interface*, so each
+    switch-to-switch link appears twice (once per direction).  Links are
+    deduplicated by canonical (lexically ordered) endpoint pair before
+    parsing; duplicate links would be rejected by ``parse_topology``.
+    """
+    from mapleleaf.topology import parse_topology
+
+    links: list[dict[str, Any]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for b in plan.port_bindings:
+        pair = (min(b.link_endpoints), max(b.link_endpoints))
+        if pair in seen_pairs:
+            continue
+        seen_pairs.add(pair)
+        links.append(
+            {
+                "endpoints": list(b.link_endpoints),
+                "capacity_bps": b.capacity_bps,
+                "delay_ms": b.delay_ms,
+            }
+        )
+    return parse_topology(
+        {
+            "schema_version": 1,
+            "topology_id": plan.topology_id,
+            "nodes": [{"id": hid, "kind": "host"} for hid in plan.hosts]
+            + [{"id": sid, "kind": "switch"} for sid in plan.switch_dpids],
+            "links": links,
+        }
+    )
+
+
 def read_routing_config(environ: Mapping[str, str]) -> tuple[str, "str | None"]:
     """Read the reactive-routing configuration from the environment.
 
@@ -720,26 +755,7 @@ else:
 
         def _topology_for_policy(self):
             """Reconstruct a Topology from the plan for the policy engine."""
-            from mapleleaf.topology import parse_topology
-
-            plan = self.engine.plan
-            return parse_topology(
-                {
-                    "schema_version": 1,
-                    "topology_id": plan.topology_id,
-                    "nodes": [{"id": hid, "kind": "host"} for hid in plan.hosts]
-                    + [{"id": sid, "kind": "switch"} for sid in plan.switch_dpids],
-                    "links": [
-                        {
-                            "endpoints": list(b.link_endpoints),
-                            "capacity_bps": b.capacity_bps,
-                            "delay_ms": b.delay_ms,
-                        }
-                        for b in plan.port_bindings
-                        if b.peer_kind == "switch"
-                    ],
-                }
-            )
+            return topology_from_plan(self.engine.plan)
 
         def _apply_candidate_rules(self, route, *, install: bool) -> None:  # pragma: no cover
             """Install or remove one candidate route's precompiled rules."""
@@ -904,6 +920,7 @@ __all__ = [
     "read_routing_config",
     "summarize_controller_events",
     "table_miss_drop_spec",
+    "topology_from_plan",
     "validate_route_plan",
     "write_ready_marker",
 ] + (["BaselineOpenFlow13Controller"] if OSKEN_AVAILABLE else [])

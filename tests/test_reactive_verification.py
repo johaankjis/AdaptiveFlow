@@ -38,6 +38,30 @@ TOPOLOGY_PATH = Path(__file__).resolve().parents[1] / "scenarios" / "diamond-v1.
 class ControllerConsumptionTest(unittest.TestCase):
     """Priority 1: the controller must actually consume its configuration."""
 
+    def test_topology_reconstruction_from_diamond_plan(self):
+        """Regression (M3.1 live failure): reconstructing a Topology from a
+        RoutePlan must deduplicate bidirectional port bindings, not feed
+        duplicate links to parse_topology."""
+        from mapleleaf.controller import topology_from_plan
+        from mapleleaf.mininet_adapter import build_route_plan
+        from mapleleaf.topology import load_topology
+
+        scenario = load_topology(TOPOLOGY_PATH)
+        plan = build_route_plan(scenario)
+        reconstructed = topology_from_plan(plan)
+        self.assertEqual(reconstructed.topology_id, scenario.topology_id)
+        self.assertEqual(
+            sorted(n.id for n in reconstructed.nodes),
+            sorted(n.id for n in scenario.nodes),
+        )
+        scenario_links = sorted(
+            (min(l.a, l.b), max(l.a, l.b)) for l in scenario.links
+        )
+        reconstructed_links = sorted(
+            (min(l.a, l.b), max(l.a, l.b)) for l in reconstructed.links
+        )
+        self.assertEqual(reconstructed_links, scenario_links)
+
     def test_conventional_default(self):
         self.assertEqual(read_routing_config({}), ("conventional-shortest-path", None))
 
