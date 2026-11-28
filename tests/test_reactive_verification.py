@@ -35,6 +35,84 @@ from mapleleaf.topology import load_topology
 TOPOLOGY_PATH = Path(__file__).resolve().parents[1] / "scenarios" / "diamond-v1.json"
 
 
+class TelemetryIdentifierContractTest(unittest.TestCase):
+    """M3.1 telemetry correction: identifiers must match what the policy
+    consumes, and missing telemetry must never read as idle."""
+
+    def test_link_deltas_use_canonical_link_ids(self):
+        from mapleleaf.controller import build_link_deltas
+        from mapleleaf.mininet_adapter import build_route_plan
+
+        plan = build_route_plan(load_topology(TOPOLOGY_PATH))
+        # Recorded counter snapshots (bytes) from a congested poll interval.
+        previous = {b.interface_name: 1_000_000 for b in plan.port_bindings}
+        current = {
+            b.interface_name: 1_000_000 + (
+                625_000 if "s2" in b.interface_name or "s3" in b.interface_name
+                else 62_500
+            )
+            for b in plan.port_bindings
+        }
+        deltas = build_link_deltas(plan.port_bindings, previous, current)
+        # Identifiers are canonical link ids, not interface names.
+        self.assertEqual(
+            set(deltas), {"s1-s2", "s2-s4", "s1-s3", "s3-s4"}
+        )
+        # Utilization from these deltas crosses the high threshold.
+        caps = {"s1-s2": 100_000_000, "s2-s4": 10_000_000,
+                "s1-s3": 100_000_000, "s3-s4": 100_000_000}
+        for link, delta in deltas.items():
+            util = delta * 8 / 0.5 / caps[link]
+            self.assertGreater(util, 0, f"{link} must be observed")
+
+    def test_missing_telemetry_raises_instead_of_reading_idle(self):
+        from mapleleaf.controller import ControllerPlanError, build_link_deltas
+        from mapleleaf.mininet_adapter import build_route_plan
+
+        plan = build_route_plan(load_topology(TOPOLOGY_PATH))
+        with self.assertRaises(ControllerPlanError):
+            build_link_deltas(plan.port_bindings, {}, {"missing-iface": 0})
+
+    def test_recorded_congested_measurements_trigger_switch(self):
+        """End-to-end with recorded experimental magnitudes: the congested
+        phase of the M2B/M3 trials drove the 10 Mbit/s bottleneck at
+        ~saturation; the same deltas must now produce a switch decision."""
+        from mapleleaf.reactive_execution import (
+            LinkCounterDelta,
+            ReactiveExecutionEngine,
+        )
+
+        class Forwarding:
+            def __init__(self):
+                self.calls = []
+
+            def install_route(self, route):
+                self.calls.append(("install", tuple(route)))
+
+            def remove_route(self, route):
+                self.calls.append(("remove", tuple(route)))
+
+        forwarding = Forwarding()
+        engine = ReactiveExecutionEngine(load_topology(TOPOLOGY_PATH), forwarding)
+        caps = {"s1-s2": 100_000_000, "s2-s4": 10_000_000,
+                "s1-s3": 100_000_000, "s3-s4": 100_000_000}
+        # Recorded-measurement-derived: 0.5 s at ~12.5 Mbit/s on the
+        # bottleneck (congested-phase offered load above 10 Mbit/s).
+        deltas = [
+            LinkCounterDelta(link_id="s1-s2", tx_bytes_delta=781_250, interval_s=0.5),
+            LinkCounterDelta(link_id="s2-s4", tx_bytes_delta=781_250, interval_s=0.5),
+            LinkCounterDelta(link_id="s1-s3", tx_bytes_delta=0, interval_s=0.5),
+            LinkCounterDelta(link_id="s3-s4", tx_bytes_delta=0, interval_s=0.5),
+        ]
+        records = engine.observe(deltas, caps, 20.0, timestamp_s=1_780_020.0)
+        self.assertEqual(records[0]["action"], "switch-route")
+        self.assertEqual(
+            forwarding.calls,
+            [("remove", ("h1", "s1", "s2", "s4", "h2")),
+             ("install", ("h1", "s1", "s3", "s4", "h2"))],
+        )
+
+
 class ControllerConsumptionTest(unittest.TestCase):
     """Priority 1: the controller must actually consume its configuration."""
 

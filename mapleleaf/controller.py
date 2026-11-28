@@ -176,6 +176,36 @@ def _append_decision_record(path: "str | None", record: Mapping[str, Any]) -> No
         fh.flush()
 
 
+def build_link_deltas(
+    bindings: Sequence[SwitchFlowRule] | Sequence[Any],
+    previous: Mapping[str, int],
+    current: Mapping[str, int],
+) -> dict[str, int]:
+    """Translate per-interface tx-byte deltas to canonical link-id deltas.
+
+    M3.1 telemetry fix: the policy consumes link ids like ``"s1-s2"`` while
+    counters are keyed by interface name.  A link's delta is the maximum of
+    its two endpoint deltas (the busier direction defines link load).
+    Missing or unreadable telemetry is an error, never "idle".
+    """
+    deltas: dict[str, list[int]] = {}
+    for b in bindings:
+        if b.peer_kind != "switch":
+            continue  # host-facing segments are not policy-relevant
+        link_id = f"{min(*b.link_endpoints)}-{max(*b.link_endpoints)}"
+        if b.interface_name not in current:
+            raise ControllerPlanError(
+                f"missing telemetry: no counter sample for interface "
+                f"{b.interface_name!r}; refusing to treat it as idle"
+            )
+        delta = max(
+            deltas.get(link_id, [0, 0])[0],
+            current[b.interface_name] - previous.get(b.interface_name, 0),
+        )
+        deltas[link_id] = [delta, 0]
+    return {link: d[0] for link, d in deltas.items()}
+
+
 class BaselineRuleEngine:
     """Validated, DPID-indexed view of a RoutePlan's static OpenFlow 1.3 rules."""
 
@@ -691,11 +721,12 @@ else:
             )
 
             plan = self.engine.plan
-            # Link utilization is measured on the egress interface of each
-            # switch-to-switch link segment; host-facing segments aggregate.
-            interfaces = {b.interface_name: b for b in plan.port_bindings}
+            switch_bindings = [
+                b for b in plan.port_bindings if b.peer_kind == "switch"
+            ]
             capacities = {
-                name: b.capacity_bps for name, b in interfaces.items()
+                f"{min(*b.link_endpoints)}-{max(*b.link_endpoints)}": b.capacity_bps
+                for b in switch_bindings
             }
 
             class _Forwarding:
@@ -719,12 +750,17 @@ else:
 
             def _read_counters() -> dict[str, int]:
                 values: dict[str, int] = {}
-                for name in interfaces:
+                for b in switch_bindings:
                     try:
-                        with open(f"/sys/class/net/{name}/statistics/tx_bytes") as fh:
-                            values[name] = int(fh.read().strip())
-                    except OSError:
-                        values[name] = 0
+                        with open(
+                            f"/sys/class/net/{b.interface_name}/statistics/tx_bytes"
+                        ) as fh:
+                            values[b.interface_name] = int(fh.read().strip())
+                    except OSError as exc:
+                        raise ControllerPlanError(
+                            "missing telemetry: cannot read counter for "
+                            f"interface {b.interface_name!r}: {exc}"
+                        ) from exc
                 return values
 
             def _poll() -> None:  # pragma: no cover - live-only polling loop
@@ -733,15 +769,18 @@ else:
                     _hub.sleep(self.REACTIVE_POLL_S)
                     current = _read_counters()
                     if previous:
-                        deltas = self._counter_deltas(previous, current)
+                        # canonical-link-id deltas; raises on missing telemetry
+                        link_deltas = build_link_deltas(
+                            switch_bindings, previous, current
+                        )
                         records = self._engine_loop.observe(
                             [
                                 LinkCounterDelta(
-                                    link_id=name,
+                                    link_id=link,
                                     tx_bytes_delta=delta,
                                     interval_s=self.REACTIVE_POLL_S,
                                 )
-                                for name, delta in deltas.items()
+                                for link, delta in link_deltas.items()
                             ],
                             capacities,
                             time.monotonic(),
@@ -909,6 +948,7 @@ __all__ = [
     "TABLE_MISS_PRIORITY",
     "append_controller_event",
     "build_candidate_rule_table",
+    "build_link_deltas",
     "build_ready_payload",
     "flow_specs_for_rule",
     "is_listening",
