@@ -14,6 +14,8 @@ __all__ = [
     "RTT_MEAN_COLOR",
     "RTT_P95_COLOR",
     "OFFERED_HATCH",
+    "CONVENTIONAL_COLOR",
+    "REACTIVE_COLOR",
     "FONT_FAMILY",
     "TITLE_SIZE",
     "LABEL_SIZE",
@@ -43,6 +45,12 @@ RTT_P95_COLOR = "#9467bd"
 #: Hatch pattern that distinguishes the offered-rate bars from measured
 #: goodput bars in the goodput comparison figure.
 OFFERED_HATCH = "//"
+
+#: Colours for the M3 policy comparison figures (conventional vs reactive
+#: routing policy).  The conventional colour matches the M2C baseline blue
+#: (:data:`PHASE_COLORS`); the reactive colour is the Matplotlib orange.
+CONVENTIONAL_COLOR = "#1f77b4"
+REACTIVE_COLOR = "#ff7f0e"
 
 FONT_FAMILY = "DejaVu Sans"
 TITLE_SIZE = 12

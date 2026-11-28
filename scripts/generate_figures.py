@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Generate the M2C baseline figures from MapleLeaf trial summaries.
+"""Generate the MapleLeaf baseline and M3 comparison figures.
 
 Reads one or more ``mapleleaf.summary-v1`` trial-summary JSON files plus the
 scenario topology file, and renders the five M2C figures (topology diagram,
 goodput, loss, RTT, bottleneck utilization) into the requested formats.
+With ``--decision-log`` and/or ``--compare-baseline``/``--compare-reactive``
+it additionally renders the three M3 figures (policy comparison,
+route-change timeline, decision flowchart).
 
 Example::
 
@@ -12,7 +15,10 @@ Example::
         --summary artifacts/m2b-run-002/summary.json \
         --topology scenarios/diamond-v1.json \
         --output-dir artifacts/figures \
-        --formats pdf,svg,png
+        --formats pdf,svg,png \
+        --decision-log artifacts/m3-run-001/decisions.jsonl \
+        --compare-baseline artifacts/m2b-run-001/summary.json \
+        --compare-reactive artifacts/m3-run-001/summary.json
 
 Exit status is 0 on success and 2 on invalid input.
 """
@@ -32,7 +38,9 @@ if str(_REPO_ROOT) not in sys.path:
 from visualization import (  # noqa: E402
     VisualizationInputError,
     generate_all_figures,
+    generate_m3_figures,
     load_trial_summary,
+    read_decision_log,
 )
 
 DEFAULT_TOPOLOGY = str(_REPO_ROOT / "scenarios" / "diamond-v1.json")
@@ -69,6 +77,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         metavar="FMTS",
         help=f"comma-separated output formats (default: {DEFAULT_FORMATS})",
     )
+    parser.add_argument(
+        "--decision-log",
+        default=None,
+        metavar="PATH",
+        help="path to a mapleleaf.decision-log-v1 JSONL decision log",
+    )
+    parser.add_argument(
+        "--compare-baseline",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="conventional-policy trial summary for the comparison figure (repeatable)",
+    )
+    parser.add_argument(
+        "--compare-reactive",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="reactive-policy trial summary for the comparison figure (repeatable)",
+    )
     return parser.parse_args(argv)
 
 
@@ -99,6 +127,31 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     for path in written:
         print(path)
+
+    if args.decision_log or args.compare_baseline or args.compare_reactive:
+        try:
+            baseline_summaries = [
+                load_trial_summary(path) for path in args.compare_baseline
+            ]
+            reactive_summaries = [
+                load_trial_summary(path) for path in args.compare_reactive
+            ]
+            decision_records = (
+                read_decision_log(args.decision_log) if args.decision_log else None
+            )
+            m3_written = generate_m3_figures(
+                baseline_summaries,
+                reactive_summaries,
+                decision_records,
+                args.output_dir,
+                formats,
+            )
+        except VisualizationInputError as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+        written.extend(m3_written)
+        for path in m3_written:
+            print(path)
     return 0
 
 

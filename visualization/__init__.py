@@ -8,10 +8,15 @@ Public API (shared contract with the M2C report/analysis worker):
   :class:`TrialViewModel` objects from summary documents.
 * :func:`validation_issues` — human-readable data-quality problems.
 * :func:`apply_style` — single source of visual style (rcParams).
-* Figure builders: :func:`figure_topology_diagram`,
-  :func:`figure_goodput_comparison`, :func:`figure_loss_comparison`,
-  :func:`figure_rtt_comparison`, :func:`figure_bottleneck_utilization`.
+* :func:`figure_topology_diagram`, :func:`figure_goodput_comparison`,
+  :func:`figure_loss_comparison`, :func:`figure_rtt_comparison`,
+  :func:`figure_bottleneck_utilization`.
 * :func:`generate_all_figures` — render and write every figure.
+* M3 additions: :func:`figure_policy_comparison`,
+  :func:`figure_route_change_timeline`, :func:`figure_decision_flowchart`,
+  :func:`generate_m3_figures`, and decision-record validation
+  (:func:`validate_decision_record`, :func:`build_decision_view_models`,
+  :func:`read_decision_log`).
 
 The package imports without matplotlib/networkx: matplotlib is imported
 lazily inside the figure-building functions only.
@@ -35,6 +40,16 @@ from .figures import (
     figure_rtt_comparison,
     figure_topology_diagram,
 )
+from .m3_figures import (
+    DecisionViewModel,
+    build_decision_view_models,
+    figure_decision_flowchart,
+    figure_policy_comparison,
+    figure_route_change_timeline,
+    generate_m3_figures,
+    read_decision_log,
+    validate_decision_record,
+)
 from .render import generate_all_figures
 from .style import apply_style
 
@@ -44,11 +59,19 @@ __all__ = [
     "load_trial_summary",
     "validation_issues",
     "generate_all_figures",
+    "generate_m3_figures",
     "figure_topology_diagram",
     "figure_goodput_comparison",
     "figure_loss_comparison",
     "figure_rtt_comparison",
     "figure_bottleneck_utilization",
+    "figure_policy_comparison",
+    "figure_route_change_timeline",
+    "figure_decision_flowchart",
+    "validate_decision_record",
+    "build_decision_view_models",
+    "read_decision_log",
+    "DecisionViewModel",
     "VisualizationInputError",
     "TrialViewModel",
     "PhaseViewModel",
