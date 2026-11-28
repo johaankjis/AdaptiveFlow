@@ -53,8 +53,11 @@ from mapleleaf.emulation_contracts import (
     ENV_CONTROLLER_EVENTS,
     ENV_CONTROLLER_PLAN,
     ENV_CONTROLLER_READY,
+    ENV_DECISION_LOG,
+    ENV_ROUTING_POLICY,
     POLICY_ID_BASELINE,
     POLICY_VERSION_BASELINE,
+    ROUTING_POLICY_CONVENTIONAL,
     HostAddressing,
     HostCommandResult,
     LinkCounterSample,
@@ -503,11 +506,16 @@ def build_controller_env(
     events_path: "str | os.PathLike[str]",
     ready_path: "str | os.PathLike[str]",
     repo_root: "str | os.PathLike[str]" = _REPO_ROOT,
+    routing_policy: str = ROUTING_POLICY_CONVENTIONAL,
+    decision_log_path: "str | os.PathLike[str] | None" = None,
 ) -> dict[str, str]:
     env = dict(base_env)
     env[ENV_CONTROLLER_PLAN] = os.fspath(plan_path)
     env[ENV_CONTROLLER_EVENTS] = os.fspath(events_path)
     env[ENV_CONTROLLER_READY] = os.fspath(ready_path)
+    env[ENV_ROUTING_POLICY] = routing_policy
+    if decision_log_path is not None:
+        env[ENV_DECISION_LOG] = os.fspath(decision_log_path)
     existing = env.get("PYTHONPATH")
     root = os.fspath(repo_root)
     env["PYTHONPATH"] = root if not existing else f"{root}{os.pathsep}{existing}"
@@ -661,6 +669,8 @@ class MininetBackend:
         controller_ready_path: Path,
         controller_host: str = DEFAULT_CONTROLLER_HOST,
         controller_port: int = DEFAULT_CONTROLLER_PORT,
+        routing_policy: str = ROUTING_POLICY_CONVENTIONAL,
+        decision_log_path: "str | os.PathLike[str] | None" = None,
     ) -> None:
         if self._active:
             raise RuntimeError("MininetBackend already started; call stop() first")
@@ -687,6 +697,8 @@ class MininetBackend:
                 Path(controller_ready_path).resolve(),
                 controller_host,
                 controller_port,
+                routing_policy=routing_policy,
+                decision_log_path=decision_log_path,
             )
             self._start_mininet(plan, controller_host, controller_port)
         except BaseException:
@@ -700,6 +712,9 @@ class MininetBackend:
         ready_path: Path,
         host: str,
         port: int,
+        *,
+        routing_policy: str = ROUTING_POLICY_CONVENTIONAL,
+        decision_log_path: "str | os.PathLike[str] | None" = None,
     ) -> None:
         events_path.parent.mkdir(parents=True, exist_ok=True)
         ready_path.parent.mkdir(parents=True, exist_ok=True)
@@ -718,7 +733,12 @@ class MininetBackend:
         launcher = resolve_controller_launcher(self.osken_bin)
         argv = build_controller_command(launcher, host, port)
         env = build_controller_env(
-            os.environ, plan_path=plan_path, events_path=events_path, ready_path=ready_path
+            os.environ,
+            plan_path=plan_path,
+            events_path=events_path,
+            ready_path=ready_path,
+            routing_policy=routing_policy,
+            decision_log_path=decision_log_path,
         )
         log_path = events_path.parent / "controller.log"
         self._controller_log = open(log_path, "ab")

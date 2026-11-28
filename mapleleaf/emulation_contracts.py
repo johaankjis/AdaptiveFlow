@@ -22,6 +22,10 @@ __all__ = [
     "ENV_CONTROLLER_EVENTS",
     "ENV_CONTROLLER_PLAN",
     "ENV_CONTROLLER_READY",
+    "ENV_DECISION_LOG",
+    "ENV_ROUTING_POLICY",
+    "ROUTING_POLICY_CONVENTIONAL",
+    "ROUTING_POLICY_REACTIVE",
     "EmulationBackend",
     "HostAddressing",
     "HostCommandResult",
@@ -51,6 +55,12 @@ DEFAULT_PROBE_INTERVAL_S = 0.5
 ENV_CONTROLLER_PLAN = "MAPLELEAF_CONTROLLER_PLAN"
 ENV_CONTROLLER_EVENTS = "MAPLELEAF_CONTROLLER_EVENTS"
 ENV_CONTROLLER_READY = "MAPLELEAF_CONTROLLER_READY"
+#: M3: routing policy selector ("conventional" | "reactive") exported to the
+#: controller process, and the decision-log JSONL path it appends to.
+ENV_ROUTING_POLICY = "MAPLELEAF_ROUTING_POLICY"
+ENV_DECISION_LOG = "MAPLELEAF_DECISION_LOG"
+ROUTING_POLICY_CONVENTIONAL = "conventional-shortest-path"
+ROUTING_POLICY_REACTIVE = "reactive-congestion-v1"
 
 UBUNTU_REFERENCE_ENV: Mapping[str, str] = {
     "os": "Ubuntu 24.04.5 LTS (amd64)",
@@ -410,6 +420,8 @@ class EmulationBackend(Protocol):
         controller_ready_path: Path,
         controller_host: str = DEFAULT_CONTROLLER_HOST,
         controller_port: int = DEFAULT_CONTROLLER_PORT,
+        routing_policy: str = ROUTING_POLICY_CONVENTIONAL,
+        decision_log_path: "str | None" = None,
     ) -> None: ...
 
     def wait_for_switches(self, timeout_s: float = 15.0) -> tuple[int, ...]: ...

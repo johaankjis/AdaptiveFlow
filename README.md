@@ -63,6 +63,15 @@ Publication-quality figures from recorded trial summaries (never from the live n
 | Visualization dependencies | [requirements-visualization.txt](requirements-visualization.txt) | matplotlib + networkx, installed on the Ubuntu host only. |
 | Visualization tests | [tests/test_visualization.py](tests/test_visualization.py) | Input-validation and rendering tests; rendering tests skip where matplotlib is unavailable. |
 
+## M3 reactive routing
+
+| Component | Path | Purpose |
+| --- | --- | --- |
+| Reactive policy | [mapleleaf/reactive.py](mapleleaf/reactive.py) | Deterministic congestion-aware path selection with hysteresis and minimum dwell (`ReactiveRoutingPolicy`, `candidate_routes`); standard library only. |
+| Decision log | [mapleleaf/decision_log.py](mapleleaf/decision_log.py), [schemas/decision-log-v1.schema.json](schemas/decision-log-v1.schema.json) | `mapleleaf.decision-log-v1` validation, summarization (route-change counts, decision latency), and conventional-vs-reactive comparison rows. |
+| Runner integration | [mapleleaf/runner.py](mapleleaf/runner.py) `--policy conventional\|reactive` | Selects the routing policy; reactive trials record `raw/decision_log.jsonl` and label summaries with the reactive policy id. |
+| M3 figures | [visualization/m3_figures.py](visualization/m3_figures.py) | Policy comparison, route-change timeline, and decision-flowchart figures (pdf/svg/png). |
+
 ## Offline tests vs. live emulation tests
 
 - **Offline tests (ZimaOS T3 or Ubuntu, no root or Mininet required):**
@@ -88,4 +97,4 @@ The M2B runner and OS-Ken controller adapter consume the offline M2A models thro
 
 ## Milestones
 
-M1 covers the environment audit and baseline design. M2A defines the approved offline routing baseline. M2B implements the isolated Ubuntu 24.04.5 LTS Mininet + OpenFlow 1.3 baseline and awaits live validation on the operator's Ubuntu PC. M2C generates publication-quality figures from the recorded M2B trial summaries. See the [milestone roadmap](ROADMAP.md) for the audit, prerequisites, and acceptance criteria.
+M1 covers the environment audit and baseline design. M2A defines the approved offline routing baseline. M2B implements the isolated Ubuntu 24.04.5 LTS Mininet + OpenFlow 1.3 baseline and awaits live validation on the operator's Ubuntu PC. M2C generates publication-quality figures from the recorded M2B trial summaries. M3 adds a reactive congestion-aware routing policy with decision logging and comparison figures. See the [milestone roadmap](ROADMAP.md) for the audit, prerequisites, and acceptance criteria.

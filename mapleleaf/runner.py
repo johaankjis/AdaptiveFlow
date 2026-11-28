@@ -30,6 +30,8 @@ from mapleleaf.emulation_contracts import (
     DEFAULT_PROBE_INTERVAL_S,
     POLICY_ID_BASELINE,
     POLICY_VERSION_BASELINE,
+    ROUTING_POLICY_CONVENTIONAL,
+    ROUTING_POLICY_REACTIVE,
     ControllerEvent,
     HostAddressing,
     HostCommandResult,
@@ -554,6 +556,7 @@ def run_experiment(
     execution_mode: str = "live-mininet",
     poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
     probe_interval_s: float = DEFAULT_PROBE_INTERVAL_S,
+    routing_policy: str = ROUTING_POLICY_CONVENTIONAL,
     git_commit: str | None = None,
     git_dirty: bool | None = None,
     tools: Mapping[str, str] | None = None,
@@ -564,8 +567,12 @@ def run_experiment(
 
     Teardown (``backend.stop()``) is guaranteed via ``try ... finally`` on
     success, exception, or KeyboardInterrupt.  ``clock``/``sleeper`` are
-    injectable for deterministic zero-sleep tests.
+    injectable for deterministic zero-sleep tests.  ``routing_policy``
+    selects the conventional (control group) or reactive policy; reactive
+    trials additionally record a decision log at ``raw/decision_log.jsonl``.
     """
+    if routing_policy not in (ROUTING_POLICY_CONVENTIONAL, ROUTING_POLICY_REACTIVE):
+        raise ValueError(f"unknown routing policy: {routing_policy!r}")
     if execution_mode not in metrics.EXECUTION_MODES:
         raise ValueError(f"execution_mode must be one of {metrics.EXECUTION_MODES}")
     output_dir = Path(output_dir)
@@ -602,12 +609,24 @@ def run_experiment(
     ready_file = raw_dir / "controller_ready.json"
     ping_log_path = raw_dir / "ping.log"
     counters_path = raw_dir / "link_counters.jsonl"
+    decision_log_file = raw_dir / "decision_log.jsonl"
 
     teardown_report: TeardownReport | None = None
     observed: list[dict[str, Any]] = []
     t0 = clock()
     try:
-        backend.start(plan, controller_events_path=events_file, controller_ready_path=ready_file)
+        start_kwargs = {}
+        if routing_policy == ROUTING_POLICY_REACTIVE:
+            start_kwargs = {
+                "routing_policy": ROUTING_POLICY_REACTIVE,
+                "decision_log_path": decision_log_file,
+            }
+        backend.start(
+            plan,
+            controller_events_path=events_file,
+            controller_ready_path=ready_file,
+            **start_kwargs,
+        )
         backend.wait_for_switches()
         t0 = clock()
         t0_epoch = time.time()
@@ -786,7 +805,11 @@ def run_experiment(
         topology_id=topology.topology_id,
         workload_id=workload["workload_id"],
         seed=seed,
-        policy_id=plan.policy_id,
+        policy_id=(
+            ROUTING_POLICY_REACTIVE
+            if routing_policy == ROUTING_POLICY_REACTIVE
+            else plan.policy_id
+        ),
         policy_version=plan.policy_version,
         expected_route=expected_route,
         bottleneck_link_id=bottleneck_link_id,
@@ -857,6 +880,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--smoke-test", action="store_true",
                         help="run the backend smoke test instead of a full trial")
     parser.add_argument("--topology", help="path to the topology JSON file")
+    parser.add_argument("--policy", choices=("conventional", "reactive"), default="conventional",
+                        help="routing policy: conventional (control group) or reactive (M3)")
     parser.add_argument("--seed", type=int, help="workload seed")
     parser.add_argument("--experiment-id", default="m2b-baseline")
     parser.add_argument("--run-id", default=None)
@@ -916,6 +941,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     _require(args.topology is not None, "--topology is required for a trial")
     _require(args.seed is not None, "--seed is required for a trial")
     run_id = args.run_id or f"m2b-run-{args.trial_index:03d}"
+    routing_policy = (
+        ROUTING_POLICY_REACTIVE if args.policy == "reactive"
+        else ROUTING_POLICY_CONVENTIONAL
+    )
     result = run_experiment(
         topology_path=args.topology,
         seed=args.seed,
@@ -927,6 +956,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         execution_mode=execution_mode,
         poll_interval_s=args.poll_interval,
         probe_interval_s=args.probe_interval,
+        routing_policy=routing_policy,
         git_commit=args.git_commit,
     )
     print(json.dumps({

@@ -40,6 +40,10 @@ Development and offline verification stay on the ZimaOS T3 container; live Minin
 
 Publication-quality figures from the recorded M2B trial summaries (`m2b-run-001`, `m2b-run-002`, `seed=42`): annotated diamond topology diagram, goodput comparison, packet-loss comparison, mean/P95 RTT comparison, and bottleneck utilization comparison, exported as PDF, SVG, and high-resolution PNG. Generation runs on the Ubuntu host from summary JSON only (see [docs/figure-generation.md](docs/figure-generation.md)); measured data is never fabricated, synthetic fixtures are labeled as such, and no statistical significance is claimed from two trials.
 
+## M3 — Reactive congestion-aware routing
+
+Implement a reactive routing policy that reroutes in response to *observed* link utilization (no forecasting — predictive work is reserved for M4). Thresholds: switch away from the active route when its max link utilization exceeds `high_threshold` (default 0.8); switch back only when utilization falls below `low_threshold` (default 0.5) and at least `min_dwell_s` (default 2 s) has passed since the last change. The conventional shortest-path policy remains the control group.
+
 ## Later milestones
 
 | Milestone | Scope |

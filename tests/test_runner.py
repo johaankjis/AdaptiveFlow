@@ -81,9 +81,12 @@ class FakeBackend:
         self._event_clock = 0.0
 
     def start(self, plan, *, controller_events_path, controller_ready_path,
-              controller_host="127.0.0.1", controller_port=6653):
+              controller_host="127.0.0.1", controller_port=6653,
+              routing_policy="conventional-shortest-path", decision_log_path=None):
         if "start" in self.fail_at:
             raise RuntimeError("injected start failure")
+        self.routing_policy = routing_policy
+        self.decision_log_path = decision_log_path
         self.plan = plan
         import time as _time
         lines = []
@@ -200,7 +203,10 @@ class FakeBackend:
 
 
 class RunnerEndToEndTest(unittest.TestCase):
-    def run_trial(self, output_dir, backend=None, fail_at=()):
+    def run_trial(self, output_dir, backend=None, fail_at=(), routing_policy=None):
+        kwargs = {}
+        if routing_policy is not None:
+            kwargs["routing_policy"] = routing_policy
         return runner.run_experiment(
             topology_path=str(DIAMOND_PATH),
             seed=42,
@@ -214,7 +220,22 @@ class RunnerEndToEndTest(unittest.TestCase):
             git_dirty=False,
             clock=self.clock,
             sleeper=self.sleeper,
+            **kwargs,
         )
+
+    def test_reactive_policy_passed_to_backend_and_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "run"
+            backend = FakeBackend()
+            result = self.run_trial(out, backend=backend, routing_policy="reactive-congestion-v1")
+            summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(backend.routing_policy, "reactive-congestion-v1")
+            self.assertTrue(str(backend.decision_log_path).endswith("decision_log.jsonl"))
+            self.assertEqual(summary["policy_id"], "reactive-congestion-v1")
+            # The control group must be untouched by the reactive option.
+            result_baseline = self.run_trial(Path(tmp) / "run2")
+            summary2 = json.loads((Path(tmp) / "run2" / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary2["policy_id"], "conventional-shortest-path")
 
     def setUp(self):
         self.clock = FakeClock()
