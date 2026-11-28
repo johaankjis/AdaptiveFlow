@@ -68,6 +68,7 @@ EVENT_CONTROLLER_READY = "controller_ready"
 EVENT_SWITCH_CONNECTED = "switch_connected"
 EVENT_SWITCH_UNKNOWN = "switch_unknown"
 EVENT_FLOW_MOD_INSTALL = "flow_mod_install"
+EVENT_FLOW_MOD_REMOVE = "flow_mod_remove"
 EVENT_BARRIER_REPLY = "barrier_reply"
 EVENT_SWITCH_DISCONNECTED = "switch_disconnected"
 
@@ -895,6 +896,13 @@ else:
                             "reactive_loop_error", 0, None, {"error": str(exc)}
                         )
                         raise
+                    except Exception as exc:  # noqa: BLE001 - audit H2: any loop
+                        # failure must be observable, never a silent greenlet death
+                        self.event_log.emit(
+                            "reactive_loop_error", 0, None,
+                            {"error": f"{type(exc).__name__}: {exc}"},
+                        )
+                        raise
 
             _hub.spawn(_poll)
 
@@ -931,6 +939,14 @@ else:
                 if not install:
                     mod = build_strict_delete_mod(datapath, spec)
                 datapath.send_msg(mod)
+                # Audit H1: rule swaps must be observable as flow_mod events
+                # or the runner can never verify a reactive trial.
+                self.event_log.emit(
+                    EVENT_FLOW_MOD_INSTALL if install else EVENT_FLOW_MOD_REMOVE,
+                    dpid,
+                    self.engine.switch_id_for_dpid(dpid),
+                    {"route": list(route), "kind": spec["kind"]},
+                )
 
         def _announce_ready(self) -> None:
             host, port = _listen_address()

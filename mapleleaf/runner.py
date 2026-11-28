@@ -1007,13 +1007,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         git_commit=args.git_commit,
     )
     pe = result["policy_execution"]
-    if routing_policy == ROUTING_POLICY_REACTIVE and not pe["execution_verified"]:
+    if not pe["execution_verified"]:
+        target = "reactive" if routing_policy == ROUTING_POLICY_REACTIVE else "conventional"
         print(
-            "ERROR: reactive trial UNVERIFIED: no corroborating decision-log "
-            f"rule changes were observed (route changes: {pe['route_change_count']}, "
-            f"decision records: {pe['decision_record_count']}). The trial is "
-            "marked execution_verified=false and must not be reported as a "
-            "successful reactive result.",
+            f"ERROR: {target} trial UNVERIFIED: observed execution does not "
+            f"corroborate the configured policy (route changes: "
+            f"{pe['route_change_count']}, decision records: "
+            f"{pe['decision_record_count']}). The trial is marked "
+            "execution_verified=false and must not be reported as a "
+            "successful result.",
             file=sys.stderr,
         )
         exit_code = 1

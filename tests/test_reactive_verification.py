@@ -191,6 +191,28 @@ class M32StartupValidationTest(unittest.TestCase):
         self.assertEqual(removal["match"], {"match": {"in_port": 2}})
 
 
+    def test_rule_swap_events_are_countable(self):
+        """Audit H1 regression: rule swaps must emit flow_mod-prefixed events
+        so summarize_controller_events can observe mid-trial rule changes."""
+        from mapleleaf.metrics import summarize_controller_events, parse_controller_events_jsonl
+        import tempfile, os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "ev.jsonl"
+            records = [
+                {"timestamp_s": 1000.0, "monotonic_s": 50.0, "event_type": "flow_mod_remove", "dpid": 1, "switch_id": "s1", "detail": {}},
+                {"timestamp_s": 1000.0, "monotonic_s": 50.1, "event_type": "flow_mod_install", "dpid": 1, "switch_id": "s1", "detail": {}},
+            ]
+            path.write_text(
+                "\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8"
+            )
+            summary = summarize_controller_events(
+                parse_controller_events_jsonl(path), 10.0
+            )
+            self.assertEqual(summary["mid_trial_rule_changes"], 2)
+            self.assertEqual(summary["total_rule_changes"], 2)
+
+
 class ControllerConsumptionTest(unittest.TestCase):
     """Priority 1: the controller must actually consume its configuration."""
 
