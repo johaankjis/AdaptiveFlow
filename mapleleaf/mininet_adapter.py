@@ -80,6 +80,7 @@ __all__ = [
     "build_controller_command",
     "build_controller_env",
     "build_route_plan",
+    "candidate_route_plans",
     "canonical_link_interfaces",
     "check_teardown_hygiene",
     "find_name_conflicts",
@@ -484,6 +485,76 @@ def resolve_controller_launcher(
     return [python_bin or sys.executable, os.fspath(launcher_path)]
 
 
+def compile_route_rules(
+    topology: Topology,
+    route: Sequence[str],
+    *,
+    hosts: Mapping[str, HostAddressing],
+    switch_dpids: Mapping[str, int],
+    port_of: Mapping[tuple[str, str], int],
+) -> tuple[SwitchFlowRule, ...]:
+    """Compile exact-match flow rules for one arbitrary host-to-host route.
+
+    M3.2: generalizes the M2B rule compilation so every candidate route can
+    be precompiled, enabling the controller's reactive rule swaps.
+    """
+    src, dst = route[0], route[-1]
+    target = hosts[dst]
+    rules: list[SwitchFlowRule] = []
+    for i in range(1, len(route) - 1):
+        sid = route[i]
+        if sid not in switch_dpids:
+            raise ValueError(f"route {src}->{dst} transits non-switch {sid}")
+        try:
+            in_port = port_of[(sid, route[i - 1])]
+            out_port = port_of[(sid, route[i + 1])]
+        except KeyError as exc:
+            raise ValueError(
+                f"route {src}->{dst} has no port binding for {sid} "
+                f"({route[i - 1]}->{sid}->{route[i + 1]})"
+            ) from exc
+        rules.append(
+            SwitchFlowRule(
+                switch_id=sid,
+                dpid=switch_dpids[sid],
+                priority=FLOW_PRIORITY,
+                in_port=in_port,
+                eth_dst=target.mac,
+                ipv4_dst=target.ip,
+                out_port=out_port,
+                path_src=src,
+                path_dst=dst,
+            )
+        )
+    return tuple(rules)
+
+
+def candidate_route_plans(topology: Topology, route_plan: RoutePlan) -> dict[str, list[SwitchFlowRule]]:
+    """Precompile rules for every candidate route of the endpoint pair.
+
+    Returns a mapping from a canonical route key (``h1->h2|s1,s3,s4``) to
+    the ordered rule list for that route.  Raises when a route cannot be
+    compiled.
+    """
+    from mapleleaf.reactive import candidate_routes
+
+    host_ids = sorted(n.id for n in topology.nodes if n.kind == "host")
+    src, dst = host_ids[0], host_ids[-1]
+    # Rebuild port_of/switch_dpids/hosts from the compiled plan.
+    switch_dpids = dict(route_plan.switch_dpids)
+    port_of: dict[tuple[str, str], int] = {}
+    for b in route_plan.port_bindings:
+        port_of[(b.switch_id, b.peer_id)] = b.port_no
+    rules_by_key: dict[str, list[SwitchFlowRule]] = {}
+    for route in candidate_routes(topology, src, dst):
+        key = f"{src}->{dst}|" + ",".join(route[1:-1])
+        rules_by_key[key] = list(
+            compile_route_rules(topology, route, hosts=route_plan.hosts,
+                                switch_dpids=switch_dpids, port_of=port_of)
+        )
+    return rules_by_key
+
+
 def build_controller_command(
     launcher: Sequence[str],
     controller_host: str = DEFAULT_CONTROLLER_HOST,
@@ -727,8 +798,21 @@ class MininetBackend:
 
         self._tmpdir = tempfile.mkdtemp(prefix="mapleleaf-m2b-")
         plan_path = Path(self._tmpdir) / "controller_route_plan.json"
+        plan_doc: dict[str, Any] = plan.to_dict()
+        if routing_policy == ROUTING_POLICY_REACTIVE:
+            from mapleleaf.controller import topology_from_plan
+
+            plan_doc = {
+                "plan": plan.to_dict(),
+                "candidate_routes": {
+                    key: [r.to_dict() for r in rules]
+                    for key, rules in candidate_route_plans(
+                        topology_from_plan(plan), plan
+                    ).items()
+                },
+            }
         plan_path.write_text(
-            json.dumps(plan.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            json.dumps(plan_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
         launcher = resolve_controller_launcher(self.osken_bin)
         argv = build_controller_command(launcher, host, port)

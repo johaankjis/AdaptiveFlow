@@ -206,6 +206,87 @@ def build_link_deltas(
     return {link: d[0] for link, d in deltas.items()}
 
 
+def load_controller_configuration(
+    plan_path: "str | os.PathLike[str]",
+) -> tuple[RoutePlan, "dict[tuple[str, ...], tuple] | None"]:
+    """Load the plan JSON and (optionally) precompiled candidate routes.
+
+    The runner may write ``{"plan": {...}, "candidate_routes":
+    {"<route-key>": [rule, ...]}}``.  A bare RoutePlan document is also
+    accepted (conventional mode).  Returns the plan and a route-tuple ->
+    flow-spec-tuple mapping (None when absent).
+    """
+    with open(plan_path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if "plan" in data:
+        plan = RoutePlan.from_dict(data["plan"])
+        candidate_rules: dict[tuple[str, ...], tuple] | None = None
+        rules_by_key = data.get("candidate_routes")
+        if rules_by_key is not None:
+            candidate_rules = {}
+            for key, rules in rules_by_key.items():
+                route = _route_from_key(key)
+                parsed = [SwitchFlowRule.from_dict(r) for r in rules]
+                candidate_rules[route] = tuple(
+                    spec for rule in parsed for spec in flow_specs_for_rule(rule)
+                )
+        return plan, candidate_rules
+    return RoutePlan.from_dict(data), None
+
+
+def _route_from_key(key: str) -> tuple[str, ...]:
+    """'h1->h2|s1,s2,s4' -> ('h1','s1','s2','s4','h2')."""
+    head, _, mid = key.partition("|")
+    src, dst = head.split("->")
+    return (src, *(n for n in mid.split(",") if n), dst)
+
+
+def validate_candidate_rules(
+    topology, candidate_rules: "Mapping[tuple[str, ...], tuple] | None"
+) -> None:
+    """Startup preflight: every candidate route must have precompiled rules.
+
+    M3.2: prevents the attempt-003 failure mode (decision to switch with no
+    rules to install) from reaching runtime.
+    """
+    if candidate_rules is None:
+        raise ControllerPlanError(
+            "reactive controller started without candidate route rules; "
+            "the runner must write candidate_routes into the plan document"
+        )
+    from mapleleaf.reactive import candidate_routes
+
+    host_ids = sorted(n.id for n in topology.nodes if n.kind == "host")
+    missing = []
+    for route in candidate_routes(topology, host_ids[0], host_ids[-1]):
+        if route not in candidate_rules or not candidate_rules[route]:
+            missing.append(route)
+    if missing:
+        raise ControllerPlanError(
+            "candidate route rules incomplete; missing: "
+            + "; ".join("->".join(r) for r in missing)
+        )
+
+
+def build_strict_delete_mod(datapath: Any, spec: Mapping[str, Any]) -> Any:
+    """Strict flow removal whose priority and match mirror the install.
+
+    OFPFC_DELETE_STRICT requires the deletion request to match the
+    installed flow exactly, including its priority.
+    """
+    ofp = datapath.ofproto
+    parser = datapath.ofproto_parser
+    match = parser.OFPMatch(**spec["match"])
+    return parser.OFPFlowMod(
+        datapath=datapath,
+        table_id=spec["table_id"],
+        command=ofp.OFPFC_DELETE_STRICT,
+        priority=spec["priority"],
+        out_port=ofp.OFPP_ANY,
+        match=match,
+    )
+
+
 class BaselineRuleEngine:
     """Validated, DPID-indexed view of a RoutePlan's static OpenFlow 1.3 rules."""
 
@@ -707,12 +788,11 @@ else:
             return {name: cur.get(name, 0) - prev.get(name, 0) for name in cur}
 
         def _start_reactive_loop(self, decision_log_path: "str | None") -> None:
-            """M3.1: the reactive execution loop the M3 controller lacked.
+            """M3.1/M3.2: the reactive execution loop.
 
-            Polls sysfs tx counters for the plan's bound interfaces, feeds
-            deltas to the ReactiveExecutionEngine, and installs/removes flow
-            mods through a datapath-backed forwarding interface.  Decision
-            records are appended to the decision log after every observation.
+            Startup preflight validates candidate-rule completeness before
+            accepting any traffic; the poll loop is wrapped so failures are
+            reported through controller events instead of dying silently.
             """
             from mapleleaf.reactive_execution import (
                 LinkCounterDelta,
@@ -721,6 +801,16 @@ else:
             )
 
             plan = self.engine.plan
+            plan_path = os.environ.get(ENV_CONTROLLER_PLAN)
+            try:
+                _, candidate_rules = load_controller_configuration(plan_path)
+                validate_candidate_rules(self._topology_for_policy(), candidate_rules)
+                self._candidate_rules = dict(candidate_rules)
+            except (OSError, ControllerPlanError) as exc:
+                raise ControllerPlanError(
+                    f"reactive preflight failed: {exc}"
+                ) from exc
+
             switch_bindings = [
                 b for b in plan.port_bindings if b.peer_kind == "switch"
             ]
@@ -767,28 +857,35 @@ else:
                 nonlocal previous
                 while True:
                     _hub.sleep(self.REACTIVE_POLL_S)
-                    current = _read_counters()
-                    if previous:
-                        # canonical-link-id deltas; raises on missing telemetry
-                        link_deltas = build_link_deltas(
-                            switch_bindings, previous, current
+                    try:
+                        current = _read_counters()
+                        if previous:
+                            # canonical-link-id deltas; raises on missing telemetry
+                            link_deltas = build_link_deltas(
+                                switch_bindings, previous, current
+                            )
+                            records = self._engine_loop.observe(
+                                [
+                                    LinkCounterDelta(
+                                        link_id=link,
+                                        tx_bytes_delta=delta,
+                                        interval_s=self.REACTIVE_POLL_S,
+                                    )
+                                    for link, delta in link_deltas.items()
+                                ],
+                                capacities,
+                                time.monotonic(),
+                                timestamp_s=time.time(),
+                            )
+                            if records and decision_log_path:
+                                write_decision_log(decision_log_path, records)
+                        previous = current
+                    except ControllerPlanError as exc:
+                        # Explicit error reporting: never die silently.
+                        self.event_log.emit(
+                            "reactive_loop_error", 0, None, {"error": str(exc)}
                         )
-                        records = self._engine_loop.observe(
-                            [
-                                LinkCounterDelta(
-                                    link_id=link,
-                                    tx_bytes_delta=delta,
-                                    interval_s=self.REACTIVE_POLL_S,
-                                )
-                                for link, delta in link_deltas.items()
-                            ],
-                            capacities,
-                            time.monotonic(),
-                            timestamp_s=time.time(),
-                        )
-                        if records and decision_log_path:
-                            write_decision_log(decision_log_path, records)
-                    previous = current
+                        raise
 
             _hub.spawn(_poll)
 
@@ -802,6 +899,13 @@ else:
             if specs is None:
                 raise ControllerPlanError(
                     f"no precompiled rules for candidate route {route}"
+                )
+            expected = set(self.engine.dpids())
+            missing = expected - set(self._datapaths)
+            if missing:
+                raise ControllerPlanError(
+                    "cannot apply route rules: switches not connected: "
+                    + ", ".join(sorted(self.engine.switch_id_for_dpid(d) or str(d) for d in missing))
                 )
             for dpid, datapath in self._datapaths.items():
                 for spec in specs:
@@ -890,17 +994,8 @@ else:
 
         @staticmethod
         def _flow_mod_removal(datapath: Any, spec: Mapping[str, Any]) -> Any:
-            """Strict flow removal for one spec (exact match, cookie-free)."""
-            ofp = datapath.ofproto
-            parser = datapath.ofproto_parser
-            match = parser.OFPMatch(**spec["match"])
-            return parser.OFPFlowMod(
-                datapath=datapath,
-                table_id=spec["table_id"],
-                command=ofp.OFPFC_DELETE_STRICT,
-                out_port=ofp.OFPP_ANY,
-                match=match,
-            )
+            """Strict flow removal; priority and match must match exactly."""
+            return build_strict_delete_mod(datapath, spec)
 
         @staticmethod
         def _flow_mod(datapath: Any, spec: Mapping[str, Any]) -> Any:
@@ -949,6 +1044,9 @@ __all__ = [
     "append_controller_event",
     "build_candidate_rule_table",
     "build_link_deltas",
+    "build_strict_delete_mod",
+    "load_controller_configuration",
+    "validate_candidate_rules",
     "build_ready_payload",
     "flow_specs_for_rule",
     "is_listening",

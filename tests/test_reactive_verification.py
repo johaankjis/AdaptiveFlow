@@ -113,6 +113,84 @@ class TelemetryIdentifierContractTest(unittest.TestCase):
         )
 
 
+class M32StartupValidationTest(unittest.TestCase):
+    """M3.2: startup preflight and execution-prerequisite verification."""
+
+    def _plan_doc(self, with_candidates: bool):
+        from mapleleaf.mininet_adapter import build_route_plan, candidate_route_plans
+        from mapleleaf.controller import topology_from_plan
+
+        plan = build_route_plan(load_topology(TOPOLOGY_PATH))
+        if not with_candidates:
+            return {"plan": plan.to_dict()}
+        return {
+            "plan": plan.to_dict(),
+            "candidate_routes": {
+                key: [r.to_dict() for r in rules]
+                for key, rules in candidate_route_plans(
+                    topology_from_plan(plan), plan
+                ).items()
+            },
+        }
+
+    def test_controller_configuration_roundtrip(self):
+        from mapleleaf.controller import load_controller_configuration
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "plan.json"
+            path.write_text(json.dumps(self._plan_doc(True)), encoding="utf-8")
+            plan, candidates = load_controller_configuration(path)
+            self.assertEqual(len(candidates), 2)
+            self.assertIn(("h1", "s1", "s2", "s4", "h2"), candidates)
+            self.assertIn(("h1", "s1", "s3", "s4", "h2"), candidates)
+
+    def test_preflight_rejects_missing_candidate_rules(self):
+        from mapleleaf.controller import (
+            ControllerPlanError,
+            load_controller_configuration,
+            topology_from_plan,
+            validate_candidate_rules,
+        )
+        from mapleleaf.mininet_adapter import build_route_plan
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Case 1: no candidate routes at all (the attempt-003 failure).
+            bare = Path(tmp) / "bare.json"
+            bare.write_text(json.dumps({"plan": build_route_plan(
+                load_topology(TOPOLOGY_PATH)).to_dict()}), encoding="utf-8")
+            plan, candidates = load_controller_configuration(bare)
+            with self.assertRaises(ControllerPlanError):
+                validate_candidate_rules(topology_from_plan(plan), candidates)
+            # Case 2: complete coverage validates cleanly.
+            full = Path(tmp) / "full.json"
+            full.write_text(json.dumps(self._plan_doc(True)), encoding="utf-8")
+            plan2, candidates2 = load_controller_configuration(full)
+            self.assertEqual(len(candidates2), 2)
+            validate_candidate_rules(topology_from_plan(plan2), candidates2)
+
+    def test_strict_delete_matches_install_priority_and_match(self):
+        """The strict-delete fix: removal must carry priority and match."""
+
+        class FakeParser:
+            OFPMatch = staticmethod(lambda **kw: {"match": kw})
+            OFPFlowMod = staticmethod(lambda **kw: kw)
+
+        class FakeDatapath:
+            ofproto = type("OFP", (), {"OFPFC_DELETE_STRICT": 3, "OFPP_ANY": 0})
+            ofproto_parser = FakeParser
+
+        spec = {
+            "kind": "ipv4_unicast", "table_id": 0, "priority": 100,
+            "match": {"in_port": 2}, "actions": [],
+        }
+        from mapleleaf.controller import build_strict_delete_mod
+
+        removal = build_strict_delete_mod(FakeDatapath(), spec)
+        self.assertEqual(removal["command"], 3)
+        self.assertEqual(removal["priority"], 100)
+        self.assertEqual(removal["match"], {"match": {"in_port": 2}})
+
+
 class ControllerConsumptionTest(unittest.TestCase):
     """Priority 1: the controller must actually consume its configuration."""
 
