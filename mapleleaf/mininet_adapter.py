@@ -58,6 +58,7 @@ from mapleleaf.emulation_contracts import (
     POLICY_ID_BASELINE,
     POLICY_VERSION_BASELINE,
     ROUTING_POLICY_CONVENTIONAL,
+    ROUTING_POLICY_REACTIVE,
     HostAddressing,
     HostCommandResult,
     LinkCounterSample,

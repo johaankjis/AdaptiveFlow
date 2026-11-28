@@ -921,6 +921,11 @@ else:
                     + ", ".join(sorted(self.engine.switch_id_for_dpid(d) or str(d) for d in missing))
                 )
             for dpid, spec in specs:
+                if dpid not in self._datapaths:
+                    # Malformed plan JSON could carry a foreign DPID.
+                    raise ControllerPlanError(
+                        f"candidate rule references unknown DPID {dpid}"
+                    )
                 datapath = self._datapaths[dpid]
                 mod = self._flow_mod(datapath, spec)
                 if not install:
