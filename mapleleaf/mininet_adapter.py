@@ -539,8 +539,7 @@ def candidate_route_plans(topology: Topology, route_plan: RoutePlan) -> dict[str
     from mapleleaf.reactive import candidate_routes
 
     host_ids = sorted(n.id for n in topology.nodes if n.kind == "host")
-    src, dst = host_ids[0], host_ids[-1]
-    # Rebuild port_of/switch_dpids/hosts from the compiled plan.
+    src, dst = host_ids[0], host_ids[1]  # matches ReactiveRoutingPolicy endpoints
     switch_dpids = dict(route_plan.switch_dpids)
     port_of: dict[tuple[str, str], int] = {}
     for b in route_plan.port_bindings:

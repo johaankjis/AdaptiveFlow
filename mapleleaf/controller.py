@@ -220,16 +220,18 @@ def load_controller_configuration(
         data = json.load(fh)
     if "plan" in data:
         plan = RoutePlan.from_dict(data["plan"])
-        candidate_rules: dict[tuple[str, ...], tuple] | None = None
+        candidate_rules: "dict[tuple[str, ...], tuple] | None" = None
         rules_by_key = data.get("candidate_routes")
         if rules_by_key is not None:
             candidate_rules = {}
             for key, rules in rules_by_key.items():
                 route = _route_from_key(key)
-                parsed = [SwitchFlowRule.from_dict(r) for r in rules]
-                candidate_rules[route] = tuple(
-                    spec for rule in parsed for spec in flow_specs_for_rule(rule)
-                )
+                dpid = [SwitchFlowRule.from_dict(r) for r in rules]
+                specs: list[tuple[int, dict[str, Any]]] = []
+                for rule in dpid:
+                    for spec in flow_specs_for_rule(rule):
+                        specs.append((rule.dpid, spec))
+                candidate_rules[route] = tuple(specs)
         return plan, candidate_rules
     return RoutePlan.from_dict(data), None
 
@@ -257,8 +259,11 @@ def validate_candidate_rules(
     from mapleleaf.reactive import candidate_routes
 
     host_ids = sorted(n.id for n in topology.nodes if n.kind == "host")
+    # Review finding 2: the policy endpoints are hosts[0] -> hosts[1]; the
+    # precompiled set must cover exactly that pair for any host count.
+    src, dst = host_ids[0], host_ids[1]
     missing = []
-    for route in candidate_routes(topology, host_ids[0], host_ids[-1]):
+    for route in candidate_routes(topology, src, dst):
         if route not in candidate_rules or not candidate_rules[route]:
             missing.append(route)
     if missing:
@@ -770,12 +775,25 @@ else:
             self._engine_loop = None
 
         def start(self):  # type: ignore[override]
+            policy, decision_log_path = read_routing_config(os.environ)
+            if policy == ROUTING_POLICY_REACTIVE:
+                # Run the preflight BEFORE announcing readiness (review
+                # finding 3): a bad configuration must never look "ready".
+                self._run_reactive_preflight()
             result = super().start()
             _hub.spawn(self._announce_ready)
-            policy, decision_log_path = read_routing_config(os.environ)
             if policy == ROUTING_POLICY_REACTIVE:
                 self._start_reactive_loop(decision_log_path)
             return result
+
+        def _run_reactive_preflight(self) -> None:
+            """M3.2: candidate-rule completeness must hold before start."""
+            plan_path = os.environ.get(ENV_CONTROLLER_PLAN)
+            _, candidate_rules = load_controller_configuration(plan_path)
+            validate_candidate_rules(self._topology_for_policy(), candidate_rules)
+            self._candidate_rules = {
+                route: list(specs) for route, specs in candidate_rules.items()
+            }
 
         #: Poll interval for the reactive utilization loop (seconds).
         REACTIVE_POLL_S = 0.5
@@ -790,9 +808,10 @@ else:
         def _start_reactive_loop(self, decision_log_path: "str | None") -> None:
             """M3.1/M3.2: the reactive execution loop.
 
-            Startup preflight validates candidate-rule completeness before
-            accepting any traffic; the poll loop is wrapped so failures are
-            reported through controller events instead of dying silently.
+            Candidate-rule completeness was validated by
+            :meth:`_run_reactive_preflight` before start; the poll loop is
+            wrapped so failures are reported through controller events
+            instead of dying silently.
             """
             from mapleleaf.reactive_execution import (
                 LinkCounterDelta,
@@ -801,16 +820,6 @@ else:
             )
 
             plan = self.engine.plan
-            plan_path = os.environ.get(ENV_CONTROLLER_PLAN)
-            try:
-                _, candidate_rules = load_controller_configuration(plan_path)
-                validate_candidate_rules(self._topology_for_policy(), candidate_rules)
-                self._candidate_rules = dict(candidate_rules)
-            except (OSError, ControllerPlanError) as exc:
-                raise ControllerPlanError(
-                    f"reactive preflight failed: {exc}"
-                ) from exc
-
             switch_bindings = [
                 b for b in plan.port_bindings if b.peer_kind == "switch"
             ]
@@ -894,7 +903,11 @@ else:
             return topology_from_plan(self.engine.plan)
 
         def _apply_candidate_rules(self, route, *, install: bool) -> None:  # pragma: no cover
-            """Install or remove one candidate route's precompiled rules."""
+            """Install or remove one candidate route's precompiled rules.
+
+            Rules are grouped by their intended DPID (review finding 1):
+            each spec is sent only to the switch it was compiled for.
+            """
             specs = self._candidate_rules.get(tuple(route))
             if specs is None:
                 raise ControllerPlanError(
@@ -907,12 +920,12 @@ else:
                     "cannot apply route rules: switches not connected: "
                     + ", ".join(sorted(self.engine.switch_id_for_dpid(d) or str(d) for d in missing))
                 )
-            for dpid, datapath in self._datapaths.items():
-                for spec in specs:
-                    mod = self._flow_mod(datapath, spec)
-                    if not install:
-                        mod = self._flow_mod_removal(datapath, spec)
-                    datapath.send_msg(mod)
+            for dpid, spec in specs:
+                datapath = self._datapaths[dpid]
+                mod = self._flow_mod(datapath, spec)
+                if not install:
+                    mod = build_strict_delete_mod(datapath, spec)
+                datapath.send_msg(mod)
 
         def _announce_ready(self) -> None:
             host, port = _listen_address()
