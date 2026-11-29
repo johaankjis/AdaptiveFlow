@@ -17,7 +17,11 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from mapleleaf.emulation_contracts import ROUTING_POLICY_REACTIVE
-from mapleleaf.mininet_adapter import MininetBackend, build_route_plan, candidate_route_plans
+from mapleleaf.mininet_adapter import (
+    MininetBackend,
+    build_controller_plan_document,
+    build_route_plan,
+)
 from mapleleaf.controller import (
     load_controller_configuration,
     topology_from_plan,
@@ -34,15 +38,7 @@ class PlanDocumentContractTest(unittest.TestCase):
 
     def test_runner_produced_document_round_trips(self):
         plan = build_route_plan(load_topology(TOPOLOGY_PATH))
-        doc = {
-            "plan": plan.to_dict(),
-            "candidate_routes": {
-                key: [r.to_dict() for r in rules]
-                for key, rules in candidate_route_plans(
-                    topology_from_plan(plan), plan
-                ).items()
-            },
-        }
+        doc = build_controller_plan_document(plan, ROUTING_POLICY_REACTIVE)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "controller_route_plan.json"
             path.write_text(json.dumps(doc, sort_keys=True), encoding="utf-8")
@@ -62,15 +58,7 @@ class ProductionPathReactiveTest(unittest.TestCase):
     def test_candidate_rules_apply_and_remove_symmetrically(self):
         plan = build_route_plan(load_topology(TOPOLOGY_PATH))
         _, candidates = None, None
-        doc = {
-            "plan": plan.to_dict(),
-            "candidate_routes": {
-                key: [r.to_dict() for r in rules]
-                for key, rules in candidate_route_plans(
-                    topology_from_plan(plan), plan
-                ).items()
-            },
-        }
+        doc = build_controller_plan_document(plan, ROUTING_POLICY_REACTIVE)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "plan.json"
             path.write_text(json.dumps(doc), encoding="utf-8")

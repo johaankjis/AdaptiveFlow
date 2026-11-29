@@ -117,21 +117,15 @@ class M32StartupValidationTest(unittest.TestCase):
     """M3.2: startup preflight and execution-prerequisite verification."""
 
     def _plan_doc(self, with_candidates: bool):
-        from mapleleaf.mininet_adapter import build_route_plan, candidate_route_plans
-        from mapleleaf.controller import topology_from_plan
+        from mapleleaf.mininet_adapter import (
+            build_controller_plan_document,
+            build_route_plan,
+        )
 
         plan = build_route_plan(load_topology(TOPOLOGY_PATH))
         if not with_candidates:
             return {"plan": plan.to_dict()}
-        return {
-            "plan": plan.to_dict(),
-            "candidate_routes": {
-                key: [r.to_dict() for r in rules]
-                for key, rules in candidate_route_plans(
-                    topology_from_plan(plan), plan
-                ).items()
-            },
-        }
+        return build_controller_plan_document(plan, ROUTING_POLICY_REACTIVE)
 
     def test_controller_configuration_roundtrip(self):
         from mapleleaf.controller import load_controller_configuration

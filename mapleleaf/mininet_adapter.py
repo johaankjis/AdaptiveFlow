@@ -34,7 +34,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -72,6 +71,7 @@ from mapleleaf.routing import shortest_path
 from mapleleaf.topology import Topology, parse_topology
 
 __all__ = [
+    "CONTROLLER_PLAN_FILENAME",
     "FLOW_PRIORITY",
     "HOST_PREFIXLEN",
     "IFNAMSIZ_MAX",
@@ -80,6 +80,7 @@ __all__ = [
     "SYSFS_COUNTER_FIELDS",
     "build_controller_command",
     "build_controller_env",
+    "build_controller_plan_document",
     "build_route_plan",
     "candidate_route_plans",
     "canonical_link_interfaces",
@@ -100,6 +101,7 @@ __all__ = [
     "route_key",
     "smoke_test_topology",
     "validate_plan_isolation",
+    "write_controller_plan_document",
 ]
 
 FLOW_PRIORITY = 100
@@ -555,6 +557,54 @@ def candidate_route_plans(topology: Topology, route_plan: RoutePlan) -> dict[str
     return rules_by_key
 
 
+#: File name of the exact document the controller consumes; written into the
+#: trial's raw-artifact directory and preserved as an experimental artifact.
+CONTROLLER_PLAN_FILENAME = "controller_route_plan.json"
+
+
+def build_controller_plan_document(
+    plan: RoutePlan, routing_policy: str = ROUTING_POLICY_CONVENTIONAL
+) -> dict[str, Any]:
+    """Build the JSON document the controller consumes for ``routing_policy``.
+
+    This is the single writer of the controller input contract:
+
+    * conventional: the bare ``RoutePlan`` document;
+    * reactive: ``{"plan": <RoutePlan>, "candidate_routes": {...}}`` with the
+      precompiled rules of every candidate route.
+
+    Both shapes are read by ``controller.load_controller_configuration``.
+    """
+    if routing_policy != ROUTING_POLICY_REACTIVE:
+        return plan.to_dict()
+    from mapleleaf.controller import topology_from_plan
+
+    return {
+        "plan": plan.to_dict(),
+        "candidate_routes": {
+            key: [r.to_dict() for r in rules]
+            for key, rules in candidate_route_plans(
+                topology_from_plan(plan), plan
+            ).items()
+        },
+    }
+
+
+def write_controller_plan_document(
+    path: "str | os.PathLike[str]",
+    plan: RoutePlan,
+    routing_policy: str = ROUTING_POLICY_CONVENTIONAL,
+) -> dict[str, Any]:
+    """Write the controller input document to ``path`` and return it."""
+    document = build_controller_plan_document(plan, routing_policy)
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    return document
+
+
 def build_controller_command(
     launcher: Sequence[str],
     controller_host: str = DEFAULT_CONTROLLER_HOST,
@@ -710,7 +760,6 @@ class MininetBackend:
         self._controller_log: Any = None
         self._events_path: Path | None = None
         self._events_offset = 0
-        self._tmpdir: str | None = None
         self._owned_bridges: tuple[str, ...] = ()
         self._owned_interfaces: tuple[str, ...] = ()
         self._host_processes: list[PopenManagedProcess] = []
@@ -796,24 +845,11 @@ class MininetBackend:
         self._events_path = events_path
         self._events_offset = events_path.stat().st_size if events_path.exists() else 0
 
-        self._tmpdir = tempfile.mkdtemp(prefix="mapleleaf-m2b-")
-        plan_path = Path(self._tmpdir) / "controller_route_plan.json"
-        plan_doc: dict[str, Any] = plan.to_dict()
-        if routing_policy == ROUTING_POLICY_REACTIVE:
-            from mapleleaf.controller import topology_from_plan
-
-            plan_doc = {
-                "plan": plan.to_dict(),
-                "candidate_routes": {
-                    key: [r.to_dict() for r in rules]
-                    for key, rules in candidate_route_plans(
-                        topology_from_plan(plan), plan
-                    ).items()
-                },
-            }
-        plan_path.write_text(
-            json.dumps(plan_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-        )
+        # The controller reads its input document straight from the trial's
+        # raw-artifact directory (next to the events log), so the archived
+        # file IS the consumed file, including when startup fails.
+        plan_path = events_path.parent / CONTROLLER_PLAN_FILENAME
+        write_controller_plan_document(plan_path, plan, routing_policy)
         launcher = resolve_controller_launcher(self.osken_bin)
         argv = build_controller_command(launcher, host, port)
         env = build_controller_env(
@@ -1086,8 +1122,6 @@ class MininetBackend:
             errors,
         )
 
-        if self._tmpdir is not None:
-            shutil.rmtree(self._tmpdir, ignore_errors=True)
         self._reset_state()
         self._last_report = report
         return report

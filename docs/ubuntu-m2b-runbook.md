@@ -198,3 +198,137 @@ validation sign-off:
 - [ ] `artifacts/m2b-run-002/raw/` (`iperf3` per-flow JSON files, `ping.log`, `link_counters.jsonl`, `controller_events.jsonl`)
 - [ ] `artifacts/m2b-variability-report.json` (output of `--compare` from Step 5)
 - [ ] `.venv/emulation-versions.txt` (frozen package lock produced by [scripts/setup_ubuntu.sh](../scripts/setup_ubuntu.sh))
+
+---
+
+# M3.2 Addendum — Reactive Trial Gate Sequence
+
+> **Status:** live validation of the reactive policy is **PENDING**. Attempts
+> 001–005 did not produce a verified reactive trial. Keep every earlier
+> `artifacts/m3.2-run-00N/` directory exactly as it is; each new attempt uses
+> a new run id and a new output directory.
+
+The reactive trial has three gates. Each gate proves something different, and
+a later gate is never implied by an earlier one:
+
+| Gate | Command | Root | Proves | Does **not** prove |
+|---|---|---|---|---|
+| R1 offline suite | `unittest discover` | no | Repository logic, against stub/fake `os_ken` | Anything about the installed OS-Ken |
+| R2 **startup verification** | `scripts/verify_controller_startup.py` | no | The installed OS-Ken application starts from the exact input document for both policies and announces readiness | Reactive execution: no switch connects, no telemetry, no decision, no rule swap |
+| R3 **reactive execution verification** | `mapleleaf.runner --mode live --policy reactive` | yes | Telemetry-driven route change with rule swaps on real OVS (`execution_verified: true`) | — |
+
+## Step R0: Check Out the Approved Commit
+
+```sh
+cd ~/mapleleaf
+git fetch origin
+git checkout <approved-sha>
+git status --porcelain        # must print nothing
+git rev-parse HEAD            # must equal <approved-sha>
+```
+
+## Step R1: Offline Test Suite
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests
+```
+
+**Expected result:** `OK` (some tests are skipped where optional
+visualization packages are absent).
+
+## Step R2: Controller Startup Verification (no sudo, about 10 seconds)
+
+[scripts/verify_controller_startup.py](../scripts/verify_controller_startup.py)
+launches the real `mapleleaf.controller` OS-Ken application the same way the
+live backend does (same launcher, command line, environment contract and
+input-document writer), on `127.0.0.1` and a free TCP port, once per policy.
+It does not use Mininet, Open vSwitch, root, or traffic. Run it with the
+virtualenv Python, **without** `sudo`:
+
+```sh
+.venv/bin/python3 scripts/verify_controller_startup.py \
+  --output-dir artifacts/m3.2-startup-check-001
+echo "exit=$?"
+```
+
+The output directory must not already contain files (the script exits `2`
+rather than overwrite anything); use `-002`, `-003`, … for repeat runs.
+
+**Expected result:**
+- `exit=0`.
+- `artifacts/m3.2-startup-check-001/startup_check.json` contains
+  `"scope": "startup-only"` and `"startup_verified": true`.
+- For `conventional`: `reactive_loop.status` is `not-applicable`.
+- For `reactive`: `reactive_loop.status` is `halted-missing-telemetry`.
+
+**How to read the reactive result.** With no emulated switches on the machine
+the reactive poll loop stops at its first counter read and logs one
+`reactive_loop_error` event beginning with `missing telemetry`. That is the
+expected outcome of this step. It shows that startup reached the poll loop;
+it is **not** a successful reactive execution. The report says so in every
+run: `"reactive_execution_verified": false` at the top level and for each
+policy. Only Step R3 can verify reactive execution.
+
+**Stop and do not run Step R3 if:**
+- `exit=1` — read `failures` and `controller_log_tail` in the JSON output;
+- `reactive_loop.status` is `failed` (any `reactive_loop_error` other than
+  missing telemetry);
+- `reactive_loop.status` is `no-error-observed` — the plan's switch interfaces
+  already exist, which means an earlier emulation was not torn down. Run
+  Step 6 (teardown hygiene) first.
+
+Each `artifacts/m3.2-startup-check-001/<policy>/` directory keeps
+`controller_route_plan.json` (the exact document the controller read),
+`controller_events.jsonl`, `controller_ready.json` and `controller.log`.
+
+## Step R3: Reactive Trial (reactive execution verification)
+
+```sh
+sudo -E .venv/bin/python3 -m mapleleaf.runner --mode live --policy reactive \
+  --topology scenarios/diamond-v1.json --seed 42 \
+  --experiment-id m3.2-reactive --run-id m3.2-run-006 --trial-index 1 \
+  --output-dir artifacts/m3.2-run-006
+echo "exit=$?"
+```
+
+**Expected result:**
+- `exit=0`.
+- `artifacts/m3.2-run-006/summary.json`:
+  `policy_execution.execution_verified` is `true` and
+  `policy_execution.route_change_count` is at least `1`.
+- `artifacts/m3.2-run-006/raw/decision_log.jsonl` contains at least one
+  `"action": "switch-route"` record.
+- `artifacts/m3.2-run-006/raw/controller_events.jsonl` contains
+  `flow_mod_remove` and `flow_mod_install` events carrying a `route`, and no
+  `reactive_loop_error` event.
+
+Quick checks:
+
+```sh
+python3 -c "import json; s=json.load(open('artifacts/m3.2-run-006/summary.json')); print(s['policy_execution'])"
+grep -c '"switch-route"' artifacts/m3.2-run-006/raw/decision_log.jsonl
+grep -c 'reactive_loop_error' artifacts/m3.2-run-006/raw/controller_events.jsonl   # must print 0
+```
+
+If the trial fails, keep the whole output directory and use `m3.2-run-007`
+for the next attempt.
+
+## Step R4: Teardown Hygiene
+
+Repeat Step 6 (`sudo ovs-vsctl show`, `ip -br link`,
+`python3 scripts/verify_ubuntu_env.py`).
+
+## Step R5: Artifacts to Return
+
+- [ ] `artifacts/m3.2-startup-check-001/` (whole directory)
+- [ ] `artifacts/m3.2-run-006/manifest.json`, `summary.json`, `workload.json`, `route_plan.json`
+- [ ] `artifacts/m3.2-run-006/raw/controller_route_plan.json` — the **exact
+      controller input document**. `route_plan.json` one level up is the bare
+      plan; in reactive mode the controller reads the wrapped document in
+      `raw/`, which also carries the precompiled candidate-route rules. It is
+      written before the controller is launched, so it is present even when
+      startup fails, and it is listed in `manifest.json`.
+- [ ] `artifacts/m3.2-run-006/raw/` remaining files (`controller_events.jsonl`,
+      `controller_ready.json`, `controller.log`, `decision_log.jsonl`,
+      `link_counters.jsonl`, `ping.log`, `iperf3` JSON files)
+- [ ] All earlier `artifacts/m3.2-run-00N/` directories, unmodified

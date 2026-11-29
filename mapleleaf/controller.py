@@ -71,6 +71,12 @@ EVENT_FLOW_MOD_INSTALL = "flow_mod_install"
 EVENT_FLOW_MOD_REMOVE = "flow_mod_remove"
 EVENT_BARRIER_REPLY = "barrier_reply"
 EVENT_SWITCH_DISCONNECTED = "switch_disconnected"
+EVENT_REACTIVE_LOOP_ERROR = "reactive_loop_error"
+
+#: Every missing/unreadable-telemetry error message starts with this prefix.
+#: ``scripts/verify_controller_startup.py`` relies on it to recognise the one
+#: reactive-loop error that is expected when no switch interfaces exist.
+MISSING_TELEMETRY_PREFIX = "missing telemetry"
 
 _MAC_RE = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
 
@@ -85,10 +91,17 @@ class ControllerPlanError(ValueError):
 
 
 def load_route_plan(path: "str | os.PathLike[str]") -> RoutePlan:
-    """Load a RoutePlan JSON document from ``path``."""
-    with open(path, "r", encoding="utf-8") as fh:
-        data = json.load(fh)
-    return RoutePlan.from_dict(data)
+    """Load the RoutePlan from a controller plan document at ``path``.
+
+    Accepts both document shapes the runner writes: a bare RoutePlan
+    (conventional) and the ``{"plan": ..., "candidate_routes": ...}``
+    envelope (reactive).  There is deliberately a single reader
+    (:func:`load_controller_configuration`): attempt 005 failed because
+    this function only understood the bare shape while the OS-Ken app's
+    ``__init__`` used it on the reactive envelope.
+    """
+    plan, _ = load_controller_configuration(path)
+    return plan
 
 
 # ---------------------------------------------------------------------------
@@ -196,7 +209,7 @@ def build_link_deltas(
         link_id = f"{min(*b.link_endpoints)}-{max(*b.link_endpoints)}"
         if b.interface_name not in current:
             raise ControllerPlanError(
-                f"missing telemetry: no counter sample for interface "
+                f"{MISSING_TELEMETRY_PREFIX}: no counter sample for interface "
                 f"{b.interface_name!r}; refusing to treat it as idle"
             )
         delta = max(
@@ -858,7 +871,7 @@ else:
                             values[b.interface_name] = int(fh.read().strip())
                     except OSError as exc:
                         raise ControllerPlanError(
-                            "missing telemetry: cannot read counter for "
+                            f"{MISSING_TELEMETRY_PREFIX}: cannot read counter for "
                             f"interface {b.interface_name!r}: {exc}"
                         ) from exc
                 return values
@@ -893,13 +906,13 @@ else:
                     except ControllerPlanError as exc:
                         # Explicit error reporting: never die silently.
                         self.event_log.emit(
-                            "reactive_loop_error", 0, None, {"error": str(exc)}
+                            EVENT_REACTIVE_LOOP_ERROR, 0, None, {"error": str(exc)}
                         )
                         raise
                     except Exception as exc:  # noqa: BLE001 - audit H2: any loop
                         # failure must be observable, never a silent greenlet death
                         self.event_log.emit(
-                            "reactive_loop_error", 0, None,
+                            EVENT_REACTIVE_LOOP_ERROR, 0, None,
                             {"error": f"{type(exc).__name__}: {exc}"},
                         )
                         raise
@@ -1068,9 +1081,11 @@ __all__ = [
     "EVENT_BARRIER_REPLY",
     "EVENT_CONTROLLER_READY",
     "EVENT_FLOW_MOD_INSTALL",
+    "EVENT_REACTIVE_LOOP_ERROR",
     "EVENT_SWITCH_CONNECTED",
     "EVENT_SWITCH_DISCONNECTED",
     "EVENT_SWITCH_UNKNOWN",
+    "MISSING_TELEMETRY_PREFIX",
     "OSKEN_AVAILABLE",
     "OSKEN_IMPORT_ERROR",
     "READY_MARKER_SCHEMA",
