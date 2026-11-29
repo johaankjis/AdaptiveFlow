@@ -299,15 +299,36 @@ echo "exit=$?"
 - `artifacts/m3.2-run-006/raw/decision_log.jsonl` contains at least one
   `"action": "switch-route"` record.
 - `artifacts/m3.2-run-006/raw/controller_events.jsonl` contains
-  `flow_mod_remove` and `flow_mod_install` events carrying a `route`, and no
-  `reactive_loop_error` event.
+  `flow_mod_remove` and `flow_mod_install` events carrying a `route`; **no
+  `reactive_loop_error` before the end of the workload**; and exactly **one**
+  `reactive_loop_error` beginning with `missing telemetry` **after the
+  workload has finished** — the expected teardown telemetry exception
+  ([docs/m3.3-comparative-figures.md](m3.3-comparative-figures.md#the-teardown-telemetry-exception)).
 
 Quick checks:
 
 ```sh
 python3 -c "import json; s=json.load(open('artifacts/m3.2-run-006/summary.json')); print(s['policy_execution'])"
 grep -c '"switch-route"' artifacts/m3.2-run-006/raw/decision_log.jsonl
-grep -c 'reactive_loop_error' artifacts/m3.2-run-006/raw/controller_events.jsonl   # must print 0
+python3 - <<'EOF'
+import json
+t0 = None
+with open('artifacts/m3.2-run-006/raw/ping.log') as fh:
+    for line in fh:
+        if line.startswith('['):
+            t0 = float(line.split(']', 1)[0][1:])
+            break
+duration = json.load(open('artifacts/m3.2-run-006/workload.json'))['trial_duration_s']
+with open('artifacts/m3.2-run-006/raw/controller_events.jsonl') as fh:
+    errors = [json.loads(l) for l in fh if l.strip()]
+errors = [e for e in errors if e['event_type'] == 'reactive_loop_error']
+before = [e for e in errors if e['timestamp_s'] - t0 < duration]
+after = [e for e in errors if e['timestamp_s'] - t0 >= duration]
+assert not before, before                    # none before the workload ends
+assert len(after) == 1, after                # exactly one teardown error
+assert after[0]['detail']['error'].startswith('missing telemetry'), after
+print('teardown telemetry exception OK:', after[0]['detail']['error'])
+EOF
 ```
 
 If the trial fails, keep the whole output directory and use `m3.2-run-007`
@@ -332,3 +353,38 @@ Repeat Step 6 (`sudo ovs-vsctl show`, `ip -br link`,
       `controller_ready.json`, `controller.log`, `decision_log.jsonl`,
       `link_counters.jsonl`, `ping.log`, `iperf3` JSON files)
 - [ ] All earlier `artifacts/m3.2-run-00N/` directories, unmodified
+
+## Step R6: Generate the M3.3 Comparative Figures
+
+After Step R3 succeeds (and with the two M2B conventional trials present),
+render the conventional-vs-reactive comparative figures with the
+visualization virtualenv (environment setup:
+[docs/figure-generation.md](figure-generation.md); full procedure,
+pre-checks and a reading guide for the seven figures:
+[docs/m3.3-comparative-figures.md](m3.3-comparative-figures.md)):
+
+```sh
+.venv/bin/pip install -r requirements-visualization.txt
+
+.venv/bin/python3 scripts/generate_comparative_figures.py \
+  --conventional artifacts/m2b-run-001 --conventional artifacts/m2b-run-002 \
+  --reactive artifacts/m3.2-run-006 --reactive artifacts/m3.2-run-007 \
+  --output-dir artifacts/figures-m3.3 \
+  --formats pdf,svg,png
+echo "exit=$?"
+```
+
+**Expected result:**
+- `exit=0`; the command prints a JSON object with `output_dir`, `files`,
+  `synthetic`, `issues`, `notes`.
+- `artifacts/figures-m3.3/` receives the seven figures (`cmp-goodput`,
+  `cmp-packet-loss`, `cmp-rtt`, `cmp-bottleneck-utilization`,
+  `cmp-route-timeline`, `cmp-rule-overhead`,
+  `cmp-combined-four-panel`) each as `.pdf`, `.svg` and `.png` (>= 300 dpi),
+  plus `captions.md` and `comparison_data.json`.
+- `issues` is empty. The one `missing telemetry` teardown error after the
+  workload end (Step R3) is *expected* and appears in `notes`, not `issues`.
+- The input run directories are never modified.
+
+Return `artifacts/figures-m3.3/` (the whole directory) together with the
+other artifacts.

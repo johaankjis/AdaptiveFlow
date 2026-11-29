@@ -113,3 +113,14 @@ Every figure annotates: routing method (`policy_id`), phases
   at 10 Mbit/s scale.
 - Synthetic fixtures (used by `tests/test_visualization.py`) use
   `execution_mode: "offline-dry-run"` and are auto-labeled synthetic.
+
+## M3.3 comparative figures
+
+The figures above render one policy's trial summaries. The **M3.3
+comparative figures** render *both* routing policies (conventional M2B
+trials vs reactive M3.2 trials) from four whole run directories, with
+`scripts/generate_comparative_figures.py`. Use the same `.venv` and
+`requirements-visualization.txt` setup as above; the input run directories
+are never modified. Inputs, exact commands, the output file list, and a
+reading guide for the seven figures are documented in
+[docs/m3.3-comparative-figures.md](m3.3-comparative-figures.md).
