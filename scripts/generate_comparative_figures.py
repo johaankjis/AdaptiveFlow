@@ -30,7 +30,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from visualization import ComparativeInputError  # noqa: E402
+from visualization import VisualizationInputError  # noqa: E402
 from visualization import comparative  # noqa: E402
 
 DEFAULT_FORMATS = "pdf,svg,png"
@@ -85,7 +85,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         dataset = comparative.load_comparison(args.conventional, args.reactive)
-    except ComparativeInputError as error:
+    except VisualizationInputError as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
 
@@ -93,8 +93,16 @@ def main(argv: list[str] | None = None) -> int:
         written = comparative.generate_comparative_figures(
             dataset, args.output_dir, formats, allow_issues=args.allow_issues
         )
-    except ComparativeInputError as error:
+    except VisualizationInputError as error:
         print(f"error: {error}", file=sys.stderr)
+        return 2
+
+    except ImportError as error:
+        print(
+            f"error: figure rendering needs matplotlib ({error}); install it with "
+            "'pip install -r requirements-visualization.txt'",
+            file=sys.stderr,
+        )
         return 2
 
     payload = {

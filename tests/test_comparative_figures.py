@@ -601,9 +601,12 @@ class ComparativeDataLayerTest(unittest.TestCase):
                 record["timestamp_s"] - artifacts.run_start_epoch_s,
                 "elapsed_s = timestamp_s - run_start_epoch_s",
             )
-            _assert_close(
-                self, change.elapsed_s, 45.0, "first fixture route change time"
-            )
+        _assert_close(
+            self,
+            artifacts.route_changes[0].elapsed_s,
+            45.0,
+            "first fixture route change time",
+        )
 
     def test_route_segments_cover_trial_contiguously(self):
         run = self.reactive_dirs[0]
@@ -1477,7 +1480,7 @@ class ComparativeCommandLineTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        spec = importlib.util.spec_from_location(
+        spec = importlib.util.spec_from_file_location(
             "m33_generate_comparative_figures", CLI_SCRIPT
         )
         module = importlib.util.module_from_spec(spec)
@@ -1490,7 +1493,7 @@ class ComparativeCommandLineTest(unittest.TestCase):
         self.root = Path(tmp.name)
 
     def _argv(self, conventional, reactive, output_dir, extra=()):
-        argv = ["generate_comparative_figures.py"]
+        argv = []
         for run in conventional:
             argv += ["--conventional", str(run)]
         for run in reactive:
