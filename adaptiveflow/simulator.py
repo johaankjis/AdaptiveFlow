@@ -30,12 +30,16 @@ class StepRecord:
     offered_utilization: float  # worst (background + arriving) / capacity on the route
     overloaded: bool            # demand exceeded the route's residual capacity
     switched: bool              # route changed at the start of this interval
+    dropped_bps: float = 0.0    # managed traffic lost in this interval
+    queue_bits: float = 0.0     # total backlog at the end (queue model only)
+    queue_delay_s: float = 0.0  # queueing delay on the active route at the end (queue model)
 
 
 @dataclass
 class SimulationResult:
     policy: str
     dt_s: float
+    model: str = "fluid"        # "fluid" (M4A) or "queue" (M4C)
     steps: list[StepRecord] = field(default_factory=list)
     changes: list[dict[str, Any]] = field(default_factory=list)
 
@@ -64,14 +68,53 @@ def simulate(
     if not 0.0 <= switch_outage_s:
         raise ValueError("switch_outage_s must be non-negative")
     rng = random.Random(seed)
-    result = SimulationResult(policy=policy.name, dt_s=dt_s)
+    queueing = getattr(network, "model", "fluid") == "queue"
+    if queueing:
+        network.reset()
+    result = SimulationResult(policy=policy.name, dt_s=dt_s,
+                              model="queue" if queueing else "fluid")
     route = tuple(policy.current_route)
     switched = False
     for k, demand in enumerate(demand_bps):
         demand = max(0.0, float(demand))
         background = background_bps[k] if background_bps is not None else {}
-        loads, delivered = network.propagate(route, demand, background)
         up = 1.0 - min(1.0, switch_outage_s / dt_s) if switched else 1.0
+        if queueing:
+            outcome = network.step(route, demand, background, dt_s, forwarding_up=up)
+            result.steps.append(
+                StepRecord(
+                    time_s=k * dt_s,
+                    demand_bps=demand,
+                    route=route,
+                    delivered_bps=outcome.delivered_bps,
+                    offered_utilization=outcome.offered_utilization,
+                    overloaded=outcome.dropped_bps > 1e-9,
+                    switched=switched,
+                    dropped_bps=outcome.dropped_bps,
+                    queue_bits=sum(outcome.queue_bits.values()),
+                    queue_delay_s=outcome.route_delay_s,
+                )
+            )
+            rates = dict(outcome.link_tx_bps)
+            if measurement_noise > 0.0:
+                rates = {lid: max(0.0, r * (1.0 + rng.gauss(0.0, measurement_noise)))
+                         for lid, r in rates.items()}
+            observation = Observation(
+                now_s=(k + 1) * dt_s,
+                link_rates_bps=rates,
+                ingress_rate_bps=rates[network.ingress_link],
+                egress_rate_bps=rates[network.egress_link],
+            )
+            new_route = tuple(policy.decide(observation))
+            switched = new_route != route
+            if switched:
+                result.changes.append(
+                    {"time_s": (k + 1) * dt_s, "previous_route": route, "route": new_route,
+                     "stranded_bits": network.managed_backlog_bits(route)}
+                )
+            route = new_route
+            continue
+        loads, delivered = network.propagate(route, demand, background)
         on_route = network.route_links(route)
         offered_util = max(
             (loads[lid].background_bps + loads[lid].arriving_bps) / network.capacity_bps[lid]
@@ -86,6 +129,7 @@ def simulate(
                 offered_utilization=offered_util,
                 overloaded=delivered < demand - 1e-9,
                 switched=switched,
+                dropped_bps=demand - delivered * up,
             )
         )
 
@@ -143,10 +187,15 @@ def summarize(
     offered = sum(s.demand_bps for s in steps) * dt
     delivered = sum(s.delivered_bps for s in steps) * dt
 
+    queueing = result.model == "queue"
+
     def loss_pct(subset: Sequence[StepRecord]) -> float | None:
         sent = sum(s.demand_bps for s in subset)
         if sent <= 0.0:
             return None
+        if queueing:
+            # Delivery lags arrival by the queueing delay; count what was lost.
+            return 100.0 * sum(s.dropped_bps for s in subset) / sent
         return 100.0 * (1.0 - sum(s.delivered_bps for s in subset) / sent)
 
     changes = result.changes
@@ -170,7 +219,8 @@ def summarize(
         "duration_s": duration,
         "offered_mbit": offered / 1e6,
         "delivered_mbit": delivered / 1e6,
-        "loss_pct": 100.0 * (1.0 - delivered / offered) if offered > 0 else None,
+        "loss_pct": loss_pct(steps) if queueing else (
+            100.0 * (1.0 - delivered / offered) if offered > 0 else None),
         "overload_time_s": sum(1 for s in steps if s.overloaded) * dt,
         "time_above_high_s": sum(1 for s in steps if s.offered_utilization >= high) * dt,
         "overload_episodes": len(episodes),
@@ -186,6 +236,19 @@ def summarize(
         "flow_mods": flow_mods,
         "time_off_default_s": sum(1 for s in steps if s.route != network.default_route) * dt,
     }
+    if queueing:
+        # Queueing delay seen by the managed traffic, weighted by demand.
+        weighted = [(s.queue_delay_s, s.demand_bps) for s in steps if s.demand_bps > 0]
+        total = sum(w for _d, w in weighted)
+        delays = sorted(d for d, _w in weighted)
+        stranded = sum(c.get("stranded_bits", 0.0) for c in changes)
+        summary.update({
+            "mean_queue_delay_ms": (1e3 * sum(d * w for d, w in weighted) / total
+                                    if total > 0 else 0.0),
+            "p95_queue_delay_ms": (1e3 * delays[int(round(0.95 * (len(delays) - 1)))]
+                                   if delays else 0.0),
+            "reorder_exposed_pct": 100.0 * stranded / offered if offered > 0 else 0.0,
+        })
     for name, start, end in phases:
         subset = [s for s in steps if start <= s.time_s < end]
         summary[f"loss_pct_{name}"] = loss_pct(subset)

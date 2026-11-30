@@ -50,6 +50,8 @@ EVALUATION_SEEDS = tuple(range(1000, 1030))
 SWAP_OUTAGE_S = 0.1
 METRICS = ("loss_pct", "route_changes", "flaps", "flow_mods", "overload_time_s",
            "time_off_default_s")
+#: Extra metrics the queue model provides (M4C).
+QUEUE_METRICS = ("mean_queue_delay_ms", "p95_queue_delay_ms", "reorder_exposed_pct")
 
 _NO_STABILITY = dict(leave_hold_s=0.0, return_hold_s=0.0, min_dwell_s=0.0, gain_margin=0.0,
                      switch_budget=10 ** 9)
@@ -83,6 +85,7 @@ ABLATIONS: dict[str, Callable] = {
     "no-loss-evidence": _adaptive(HoltPredictor, use_loss_evidence=False),
     # Post-hoc revision, NOT part of the frozen comparison.
     "adaptiveflow-r1": _adaptive(HoltPredictor, fresh_loss_evidence=True),
+    "adaptiveflow-r1-no-forecast": _adaptive(LastValuePredictor, fresh_loss_evidence=True),
 }
 
 VARIANT_LABELS = {
@@ -98,6 +101,7 @@ VARIANT_LABELS = {
     "no-counterfactual-return": "No counterfactual return",
     "no-loss-evidence": "No loss evidence",
     "adaptiveflow-r1": "AdaptiveFlow r1 (post-hoc)",
+    "adaptiveflow-r1-no-forecast": "AdaptiveFlow r1, no forecast",
     "oracle-static": "Best static route (hindsight)",
     "oracle-dynamic": "Per-interval best route (clairvoyant)",
 }
@@ -136,9 +140,14 @@ def _oracles(case: Case, network: FluidNetwork) -> dict[str, dict[str, float]]:
 
 def _run_case(job: tuple) -> list[dict[str, Any]]:
     """All requested variants on one (topology, workload, seed)."""
-    topology_name, workload_name, seed, variant_keys, overrides, outage, noise, oracles = job
+    topology_name, workload_name, seed, variant_keys, overrides, outage, noise, oracles = job[:8]
+    model = job[8] if len(job) > 8 else "fluid"
     case = build_case(topology_name, workload_name, seed)
-    network = FluidNetwork(case.topology)
+    if model == "queue":
+        from .queueing import QueueingNetwork
+        network = QueueingNetwork(case.topology)
+    else:
+        network = FluidNetwork(case.topology)
     rows = []
     results: dict[str, Mapping[str, Any]] = {}
     for key in variant_keys:
@@ -154,7 +163,12 @@ def _run_case(job: tuple) -> list[dict[str, Any]]:
         results.update(_oracles(case, network))
     for key, summary in results.items():
         row = {"topology": topology_name, "workload": workload_name, "seed": seed, "variant": key}
+        if model != "fluid":
+            row["model"] = model
         row.update({metric: float(summary[metric] or 0.0) for metric in METRICS})
+        for metric in QUEUE_METRICS:
+            if metric in summary:
+                row[metric] = float(summary[metric])
         rows.append(row)
     return rows
 
@@ -168,11 +182,21 @@ def run_variants(
     measurement_noise: float = 0.0,
     oracles: bool = False,
     jobs: int = 1,
+    model: str = "fluid",
 ) -> list[dict[str, Any]]:
-    """Run variants over the whole suite; rows are in a deterministic order."""
+    """Run variants over the whole suite; rows are in a deterministic order.
+
+    ``model`` is ``"fluid"`` (M4A/M4B) or ``"queue"`` (M4C).  The hindsight
+    and clairvoyant bounds are computed with the fluid model only.
+    """
+    if model not in ("fluid", "queue"):
+        raise ValueError(f"unknown model {model!r}")
+    if oracles and model != "fluid":
+        raise ValueError("the oracle bounds are defined for the fluid model only")
     work = [
         (t, w, seed, tuple(variant_keys), dict(overrides) if overrides else None,
          switch_outage_s, measurement_noise, oracles)
+        + ((model,) if model != "fluid" else ())
         for (t, w) in case_ids() for seed in seeds
     ]
     if jobs > 1:
@@ -219,7 +243,8 @@ def _per_seed_mean(rows: Sequence[Mapping[str, Any]], variant: str, metric: str,
 def summarize_variant(rows: Sequence[Mapping[str, Any]], variant: str,
                       where: Callable[[Mapping[str, Any]], bool] | None = None) -> dict[str, Any]:
     out = {}
-    for metric in METRICS:
+    present = [m for m in QUEUE_METRICS if any(m in r for r in rows)]
+    for metric in (*METRICS, *present):
         per_seed = list(_per_seed_mean(rows, variant, metric, where).values())
         low, high = bootstrap_ci(per_seed)
         out[metric] = {"mean": _mean(per_seed), "ci95": [low, high]}
