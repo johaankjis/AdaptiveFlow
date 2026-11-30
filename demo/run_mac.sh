@@ -2,7 +2,8 @@
 # MapleLeaf M-Demo — one-command macOS launcher.
 #
 #   bash demo/run_mac.sh                         # replay demo/data/replay.json
-#   bash demo/run_mac.sh ~/Downloads/artifacts.tar.gz [more archives...]
+#   bash demo/run_mac.sh ~/Downloads/m3.2-run-006.tar.gz ~/Downloads/m3.2-run-007.tar.gz \
+#       ~/Downloads/mapleleaf-m33-figures.tar.gz ~/Downloads/mapleleaf-m4b-study.tar.gz
 #                                                # import archives first, then replay
 #
 # Environment: MDEMO_BROWSER=chrome (default if installed) | safari
@@ -21,7 +22,8 @@ if [ "$#" -gt 0 ]; then
 fi
 if [ ! -f "$DEMO_DIR/data/replay.json" ]; then
   echo "demo/data/replay.json is missing: pass the artifact archive(s), e.g."
-  echo "  bash demo/run_mac.sh ~/Downloads/mapleleaf-artifacts.tar.gz"
+  echo "  bash demo/run_mac.sh ~/Downloads/m3.2-run-006.tar.gz ~/Downloads/m3.2-run-007.tar.gz \\"
+  echo "       ~/Downloads/mapleleaf-m33-figures.tar.gz ~/Downloads/mapleleaf-m4b-study.tar.gz"
   exit 1
 fi
 if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then

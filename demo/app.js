@@ -98,7 +98,11 @@ const D = () => state.data;
 const trialsOf = (policy) => D().trials.filter((t) => t.policy_id === policy);
 const convTrials = () => trialsOf(POLICY_CONV);
 const reactTrials = () => trialsOf(POLICY_REACTIVE);
-const allRunIds = () => D().trials.map((t) => t.run_id);
+const allRunIds = () => {
+  const cs = D().conventional_summary;
+  const replayed = D().trials.map((t) => t.run_id);
+  return cs ? [...cs.run_ids, ...replayed.filter((id) => !cs.run_ids.includes(id))] : replayed;
+};
 function phaseAt(trial, time) {
   for (const w of trial.phase_windows) {
     if (time >= w.start_s && time < w.end_s) return w;
@@ -509,7 +513,183 @@ BUILDERS.topology = function buildTopologyScene(root) {
 
 /* -- Scene 2: conventional replay ------------------------------------------ */
 
+/* Scene 2, summary variant: used when the bundle carries the conventional
+   results from comparison_data.json instead of conventional run directories.
+   Shows only what was recorded: per-phase aggregates per trial, per-trial
+   route/decision/flow-mod counts, and the measured M3.3 figure.  There is no
+   conventional time series in that source, so none is drawn or invented. */
+function buildConventionalSummaryScene(root) {
+  const cs = D().conventional_summary;
+  const ref = reactTrials()[0];  // same workload: phase windows for labels only
+  const windows = Object.fromEntries(ref.phase_windows.map((w) => [w.phase_id, w]));
+  const runIds = cs.run_ids;
+
+  const inner = el("div", "scene-inner");
+  const head = sceneHead(
+    "Scene 2 · Conventional routing — recorded results",
+    "Static shortest path never moves",
+    `Recorded Mininet trials ${runIds.join(" and ")} — per-phase results from comparison_data.json ` +
+      "(conventional time series not in the supplied archives)",
+    [{ text: `RECORDED MININET RESULTS — ${runIds.join(", ")}`, cls: "recorded" }],
+  );
+  inner.append(head);
+
+  const body = el("div");
+  body.style.cssText = "display:flex; gap:34px; margin-top:22px;";
+  const left = el("div");
+  left.style.cssText = "flex: 0 0 520px; display:flex; flex-direction:column; gap:20px;";
+
+  const topoPanel = el("div", "panel");
+  topoPanel.style.cssText = "padding:18px;";
+  const topoLabel = el("div", "panel-label", "Active path (never changes)");
+  topoLabel.style.cssText = "margin: 2px 4px 10px;";
+  const topoSvg = svgEl("svg", { width: "484", height: "245" });
+  topoPanel.append(topoLabel, topoSvg);
+  left.append(topoPanel);
+
+  const phasePanel = el("div", "panel");
+  phasePanel.style.cssText = "padding:24px 28px;";
+  const phaseLabel = el("div", "panel-label", "Workload phase");
+  const phaseValue = el("div");
+  phaseValue.style.cssText = "font-size:42px; font-weight:800; margin-top:8px;";
+  const offered = el("div");
+  offered.style.cssText = "font-size:23px; color:var(--muted); margin-top:6px;";
+  phasePanel.append(phaseLabel, phaseValue, offered);
+  left.append(phasePanel);
+
+  const countPanel = el("div", "panel");
+  countPanel.style.cssText = "padding:20px 28px;";
+  countPanel.dataset.role = "conventional-counts";
+  const perTrial = (key) => cs.trials.map((t) => key(t)).join(" · ");
+  countPanel.append(
+    el("div", "panel-label", "Per trial (recorded)"),
+    (() => {
+      const v = el("div");
+      v.style.cssText = "font-size:26px; font-weight:700; margin-top:8px; color:var(--conv); line-height:1.45;";
+      v.innerHTML =
+        `route changes ${perTrial((t) => t.route_change_count)}<br>` +
+        `decisions ${perTrial((t) => t.decision_count)}<br>` +
+        `mid-trial flow mods ${perTrial((t) => t.rule_overhead.mid_trial_installs + t.rule_overhead.mid_trial_removes)}`;
+      return v;
+    })(),
+  );
+  left.append(countPanel);
+
+  const right = el("div");
+  right.style.cssText = "flex: 1 1 auto; display:flex; flex-direction:column; gap:20px;";
+  const chartPanel = el("div", "panel");
+  chartPanel.style.cssText = "padding:20px 26px 14px;";
+  const fig = cs.figure;
+  const chartLabel = el("div", "chart-caption", fig
+    ? `Measured figure (M3.3): ${fig.name} — blue: conventional, orange: reactive`
+    : "Bottleneck utilization per phase — conventional trials (comparison_data.json)");
+  chartLabel.style.cssText = "margin-bottom:10px;";
+  chartPanel.append(chartLabel);
+  let chartArt = null;
+  if (fig) {
+    const frame = el("div");
+    frame.style.cssText = "height:452px; background:#ffffff; border-radius:10px; display:flex; align-items:center; justify-content:center; overflow:hidden;";
+    const img = document.createElement("img");
+    img.src = fig.src;
+    img.alt = fig.caption || fig.name;
+    img.dataset.role = "conventional-figure";
+    img.style.cssText = "max-width:100%; max-height:100%; display:block;";
+    frame.append(img);
+    chartPanel.append(frame);
+    chartArt = frame;
+  } else {
+    const svg = svgEl("svg", { width: "1216", height: "452" });
+    chartPanel.append(svg);
+    chartArt = svg;
+    const util = (pid) => cs.phases[pid] && cs.phases[pid].bottleneck_utilization_ratio;
+    const ymax = 1.2;
+    const H = 380, top = 30, x0 = 120;
+    const Y = (v) => top + H - (v / ymax) * H;
+    for (const v of [0, 0.5, 1.0]) {
+      svg.append(svgEl("line", { x1: x0, x2: 1190, y1: Y(v), y2: Y(v), stroke: v === 1 ? C.dim : "rgba(255,255,255,0.08)", "stroke-dasharray": v === 1 ? "6 6" : "" }));
+      const t = svgEl("text", { x: x0 - 14, y: Y(v) + 7, "text-anchor": "end", fill: C.dim, "font-size": 20 });
+      t.textContent = v.toFixed(1);
+      svg.append(t);
+    }
+    ["uncongested", "congested"].forEach((pid, i) => {
+      const u = util(pid);
+      if (!u || u.mean === null) return;
+      const bx = x0 + 160 + i * 520;
+      svg.append(svgEl("rect", { x: bx, y: Y(u.mean), width: 260, height: Y(0) - Y(u.mean), fill: C.conv, rx: 8 }));
+      u.values.forEach((v, k) => { if (v !== null) svg.append(svgEl("circle", { cx: bx + 90 + k * 80, cy: Y(v), r: 9, fill: "#fff", stroke: C.conv, "stroke-width": 3 })); });
+      const t = svgEl("text", { x: bx + 130, y: Y(0) + 34, "text-anchor": "middle", fill: C.muted, "font-size": 22 });
+      t.textContent = `${PHASE_LABEL[pid]} — mean ${fmt(u.mean, 2)}`;
+      svg.append(t);
+    });
+  }
+  right.append(chartPanel);
+
+  const tiles = el("div", "tiles");
+  const tileDefs = [
+    { key: "goodput_mbit_s", label: "Goodput (Mbit/s)", digits: 2, color: C.conv },
+    { key: "loss_pct", label: "Packet loss (%)", digits: 2, color: C.bad },
+    { key: "rtt_mean_ms", label: "Mean RTT (ms)", digits: 2, color: C.amber },
+  ];
+  const tileEls = tileDefs.map((def) => {
+    const tile = el("div", "panel tile dimmed");
+    tile.append(el("div", "tile-label", def.label));
+    const value = el("div", "tile-value", "—");
+    value.style.color = def.color;
+    value.dataset.role = "conventional-value";
+    value.dataset.metric = def.key;
+    const note = el("div", "tile-note", "");
+    tile.append(value, note);
+    tiles.append(tile);
+    return { tile, value, note, def };
+  });
+  right.append(tiles);
+
+  body.append(left, right);
+  inner.append(body);
+  root.append(inner);
+
+  const topoArt = buildTopology(topoSvg, { mini: true });
+  // Two reveal steps (no time axis is implied): uncongested, then congested.
+  const steps = [{ pid: "uncongested", t0: 1.2 }, { pid: "congested", t0: 7.0 }];
+
+  return function render(lt) {
+    topoArt.showRoute("default", true, true);
+    topoArt.tick(lt);
+    fade(chartArt, lt, 0.4, 0.6);
+    fade(countPanel, lt, 0.8, 0.5);
+    const step = [...steps].reverse().find((s) => lt >= s.t0);
+    if (!step) {
+      phaseValue.textContent = "Recorded per-phase results";
+      phaseValue.style.color = C.dim;
+      offered.textContent = "comparison_data.json";
+      for (const { tile, value, note } of tileEls) {
+        tile.className = "panel tile dimmed"; value.textContent = "—"; note.textContent = "";
+      }
+      return;
+    }
+    const phase = cs.phases[step.pid] || {};
+    const w = windows[step.pid];
+    phaseValue.textContent = w ? `${PHASE_LABEL[step.pid]} (${Math.round(w.start_s)}–${Math.round(w.end_s)} s)` : PHASE_LABEL[step.pid];
+    phaseValue.style.color = step.pid === "congested" ? C.amber : C.text;
+    const off = phase.offered_rate_mbit_s;
+    offered.textContent = off && off.mean !== null
+      ? `offered load ${fmt(off.mean, 1)} Mbit/s (recorded mean)` : "offered load not recorded";
+    const e = easeOut((lt - step.t0) / 0.9);
+    for (const { tile, value, note, def } of tileEls) {
+      const m = phase[def.key];
+      tile.className = "panel tile live";
+      if (!m || m.mean === null || m.mean === undefined) {
+        value.textContent = "—"; note.textContent = "not recorded";
+        continue;
+      }
+      value.textContent = e >= 1 ? fmt(m.mean, def.digits) : fmt(m.mean * e, def.digits);
+      note.textContent = `mean of ${m.n} trials: ${m.values.map((v) => fmt(v, def.digits)).join(" · ")}`;
+    }
+  };
+}
+
 BUILDERS.conventional = function buildConventionalScene(root) {
+  if (!convTrials().length && D().conventional_summary) return buildConventionalSummaryScene(root);
   const trials = convTrials();
   const focus = trials[0];
   const dim = trials[1];
@@ -822,7 +1002,7 @@ BUILDERS.comparison = function buildComparisonScene(root) {
     "Scene 4 \u00b7 Measured performance \u2014 published values",
     "Congested phase: conventional vs reactive",
     `Published measured values \u2014 congested phase (40\u201360 s), ${pub.n_by_policy[POLICY_CONV]} trials per policy, ${pub.seed_text}`,
-    [{ text: `RECORDED MININET REPLAY \u2014 ${allRunIds().join(", ")}`, cls: "recorded" }],
+    [{ text: `RECORDED MININET TRIALS \u2014 ${allRunIds().join(", ")}`, cls: "recorded" }],
   );
   inner.append(head);
 
@@ -898,6 +1078,9 @@ BUILDERS.comparison = function buildComparisonScene(root) {
   const nPass = cells.filter((c) => c.status === "PASS").length;
   if (verif.comparison_all_pass) {
     chip.textContent = `Verified: all ${cells.length} export-time checks PASS against these artifacts`;
+  } else if (verif.consistency && verif.consistency_all_pass === false) {
+    chip.className = "verify-chip fail";
+    chip.textContent = "Check: reactive raw logs disagree with comparison_data.json \u2014 see export_replay.py output";
   } else {
     chip.className = "verify-chip fail";
     chip.textContent = `Check: ${nPass}/${cells.length} export-time checks PASS for this dataset \u2014 see export_replay.py output`;
@@ -1243,8 +1426,11 @@ function validateData(data) {
     throw new Error("the file is not a mapleleaf.demo-replay-v1 replay bundle");
   }
   if (!Array.isArray(data.trials) || !data.trials.length) throw new Error("no trials in bundle");
-  for (const policy of [POLICY_CONV, POLICY_REACTIVE]) {
-    if (!data.trials.some((t) => t.policy_id === policy)) throw new Error(`no ${policy} trial in bundle`);
+  if (!data.trials.some((t) => t.policy_id === POLICY_REACTIVE)) throw new Error(`no ${POLICY_REACTIVE} trial in bundle`);
+  const cs = data.conventional_summary;
+  if (!data.trials.some((t) => t.policy_id === POLICY_CONV)
+      && !(cs && Array.isArray(cs.run_ids) && cs.run_ids.length && cs.phases)) {
+    throw new Error(`no ${POLICY_CONV} trial or conventional summary in bundle`);
   }
   if (!data.published || !data.published.comparison || !data.published.simulation) {
     throw new Error("published comparison/simulation block missing");
@@ -1252,9 +1438,13 @@ function validateData(data) {
 }
 
 function buildStartScreen() {
-  const n = D().trials.length;
+  const cs = D().conventional_summary;
+  const nReact = reactTrials().length;
+  const what = cs && !convTrials().length
+    ? `${cs.run_ids.length} recorded conventional Mininet trials (per-phase results) and ${nReact} recorded reactive trials (replayed from their logs)`
+    : `${D().trials.length} recorded Mininet trials of conventional and reactive routing`;
   document.getElementById("start-sub").textContent =
-    `A replay of completed research: ${n} recorded Mininet trials of conventional and reactive routing, ` +
+    `A replay of completed research: ${what}, ` +
     `then the offline AdaptiveFlow simulation \u2014 six scripted scenes, ${Math.round(TOTAL)} seconds.`;
   const meta = document.getElementById("start-meta");
   meta.textContent = `data: ${allRunIds().join(" \u00b7 ")} \u2014 ${D().dataset.seed_text} \u2014 exported ${D().exported_at}`;

@@ -457,3 +457,117 @@ class TestDemoInBrowser(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+SYNTH_FIGS = Path(os.environ.get("MDEMO_FIXTURE_FIGS", "/tmp/m33-impl/out"))
+
+
+@unittest.skipUnless(FIXTURES.is_dir() and (SYNTH_FIGS / "comparison_data.json").is_file(),
+                     "synthetic fixtures / figures not found")
+@unittest.skipIf(playwright is None, "playwright not installed")
+class TestFourArchiveModeInBrowser(unittest.TestCase):
+    """Reactive raw runs + comparison_data.json (no conventional run dirs)."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import shutil
+        cls.tmp = tempfile.TemporaryDirectory(prefix="mdemo-browser4-")
+        cls.fixture_dir = Path(cls.tmp.name)
+        runs = cls.fixture_dir / "runs"
+        for name in ("m3.2-run-006", "m3.2-run-007"):
+            shutil.copytree(FIXTURES / name, runs / name)
+        # the figure must be served from inside demo/: a unique, git-ignored folder
+        cls.fig_dir = DEMO_DIR / "data" / f"_mdemo_test_{os.getpid()}"
+        cls.fig_dir.mkdir(parents=True, exist_ok=True)
+        for name in ("cmp-bottleneck-utilization.png", "captions.md", "comparison_data.json"):
+            shutil.copy2(SYNTH_FIGS / name, cls.fig_dir / name)
+        cls.bundle_path = cls.fixture_dir / "replay.json"
+        import export_replay
+        with contextlib.redirect_stdout(io.StringIO()):
+            export_replay.main([
+                "--artifacts", str(runs), "--out", str(cls.bundle_path),
+                "--comparison-data", str(cls.fig_dir / "comparison_data.json"),
+                "--conventional-figure", str(cls.fig_dir / "cmp-bottleneck-utilization.png")])
+        cls.bundle = json.loads(cls.bundle_path.read_text(encoding="utf-8"))
+        cls.cdata = json.loads((SYNTH_FIGS / "comparison_data.json").read_text(encoding="utf-8"))
+        cls.server = make_server(cls.fixture_dir)
+        cls.base = f"http://127.0.0.1:{cls.server.port}"
+        cls.pw = playwright().start()
+        cls.engine = os.environ.get("MDEMO_BROWSER", "chromium")
+        cls.browser = getattr(cls.pw, cls.engine).launch()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        import shutil
+        cls.browser.close()
+        cls.pw.stop()
+        cls.server.stop()
+        shutil.rmtree(cls.fig_dir, ignore_errors=True)
+        cls.tmp.cleanup()
+
+    def open_page(self, query: str):
+        context = self.browser.new_context(viewport=VIEWPORT, device_scale_factor=1)
+        page = context.new_page()
+        errors: list[str] = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.goto(f"{self.base}/{query}", wait_until="load")
+        page.wait_for_function("window.__demoState && window.__demoState.data", timeout=15000)
+        page.wait_for_timeout(1200)
+        self.assertEqual(errors, [])
+        return context, page
+
+    def conv_mean(self, metric: str, phase: str) -> float:
+        return next(r["mean"] for r in self.cdata["metrics"]
+                    if r["metric"] == metric and r["phase_id"] == phase
+                    and r["policy_id"] == "conventional-shortest-path")
+
+    def test_bundle_mode(self) -> None:
+        self.assertEqual(self.bundle["dataset"]["mode"], "reactive-raw+conventional-summary")
+        self.assertEqual({t["policy_id"] for t in self.bundle["trials"]}, {"reactive-congestion-v1"})
+        self.assertIsNone(self.bundle["conventional_summary"]["time_series"])
+        self.assertTrue(self.bundle["fixture"])  # synthetic comparison data is watermarked
+
+    def test_scene2_shows_recorded_phase_values_and_figure(self) -> None:
+        for t, phase in ((13, "uncongested"), (24, "congested")):
+            context, page = self.open_page(f"?data=fixture-data/replay.json&t={t}&record=1")
+            try:
+                shown = json.loads(page.evaluate(
+                    "JSON.stringify(Object.fromEntries([...document.querySelectorAll("
+                    "'[data-role=conventional-value]')].map(n => [n.dataset.metric, n.textContent])))"))
+                # displayed to 2 decimals (JS toFixed): within half a unit of the recorded mean
+                for key, metric in (("goodput_mbit_s", "goodput"), ("loss_pct", "packet_loss"),
+                                    ("rtt_mean_ms", "rtt_mean")):
+                    self.assertAlmostEqual(float(shown[key]), self.conv_mean(metric, phase),
+                                           delta=0.005 + 1e-9, msg=f"{key} {phase}")
+                self.assertGreater(page.evaluate(
+                    "document.querySelector('[data-role=conventional-figure]').naturalWidth"), 0)
+                scene = page.locator("#scene-conventional")
+                self.assertNotIn("replayed at", scene.inner_text())
+                self.assertIn("time series not in the supplied archives", scene.inner_text())
+            finally:
+                context.close()
+
+    def test_reactive_replay_and_published_values_unchanged(self) -> None:
+        context, page = self.open_page("?data=fixture-data/replay.json&t=44.9&record=1")
+        try:
+            counts = json.loads(page.evaluate(
+                "JSON.stringify([...document.querySelectorAll('[data-role=route-change-count]')]"
+                ".map(n => [n.dataset.runId, n.textContent]))"))
+            self.assertEqual({k: int(v) for k, v in counts},
+                             {t["run_id"]: t["route_change_count"] for t in self.bundle["trials"]})
+        finally:
+            context.close()
+        context, page = self.open_page("?data=fixture-data/replay.json&t=59.9&record=1")
+        try:
+            shown = json.loads(page.evaluate(
+                "JSON.stringify([...document.querySelectorAll('[data-role=published-value]')]"
+                ".map(n => n.dataset.metric + ':' + n.dataset.policy + '=' + n.textContent))"))
+            self.assertIn("route_changes:reactive-congestion-v1=15", shown)
+            self.assertIn("flow_mods_mid_trial:reactive-congestion-v1=180", shown)
+            self.assertIn("goodput_mbit_s:conventional-shortest-path=9.59", shown)
+            totals = page.locator("[data-role=published-totals]").inner_text()
+            self.assertIn("30 route changes", totals)
+            self.assertIn("360 flow mods", totals)
+            self.assertTrue(page.locator("#wm-tile").is_visible())
+        finally:
+            context.close()

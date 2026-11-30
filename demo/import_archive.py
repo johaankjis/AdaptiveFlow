@@ -7,7 +7,13 @@ the archives copied off the Ubuntu host, in any of these forms:
     .zip  .tar  .tar.gz  .tgz  .tar.bz2  .tar.xz   (or an already-unpacked folder)
 
     python3 demo/import_archive.py ~/Downloads/mapleleaf-artifacts.tar.gz
-    python3 demo/import_archive.py runs.zip figures-m3.3.zip m4b-study-001.zip
+    python3 demo/import_archive.py m3.2-run-006.tar.gz m3.2-run-007.tar.gz \
+        mapleleaf-m33-figures.tar.gz mapleleaf-m4b-study.tar.gz
+
+The conventional run directories are optional: without them the conventional
+results come from ``comparison_data.json`` in the M3.3 figures archive (and
+scene 2 shows the measured ``cmp-bottleneck-utilization.png``); the reactive
+replay always comes from the recorded reactive run logs.
 
 What it does, read-only with respect to the archives and the research code:
 
@@ -15,14 +21,16 @@ What it does, read-only with respect to the archives and the research code:
    absolute paths, ``..`` components, links and device files, and skipping
    macOS ``__MACOSX/`` and ``._*`` resource-fork entries.
 2. Finds the recorded run directories (any folder holding ``summary.json``
-   plus ``raw/``), the M4B study (``study.json``) and the measured
-   ``figures-m3.3`` folder (``captions.md`` + ``cmp-route-timeline.png``).
-3. Runs ``demo/export_replay.py`` on exactly those runs, so the replay bundle,
-   the VERIFICATION table, and every number on screen come from the same code
-   path as on Ubuntu.  Non-live runs are watermarked automatically.
-4. Copies the measured route-timeline figure to
-   ``demo/data/figures/cmp-route-timeline.png`` if, and only if, its
-   ``captions.md`` does NOT carry the synthetic-data CAVEAT line.
+   plus ``raw/``), the M4B study (``study.json``) and the M3.3 figures folder
+   (``comparison_data.json``, ``captions.md``, ``cmp-*.png``).
+3. Copies ``comparison_data.json``, ``captions.md`` and the two figures the
+   demo and deck use into ``demo/data/figures/`` (git-ignored).
+4. Runs ``demo/export_replay.py`` on exactly those runs (plus
+   ``--comparison-data``), so the replay bundle, the VERIFICATION table and
+   every number on screen come from the same code path as on Ubuntu.
+   Non-live runs or a synthetic comparison_data.json are watermarked
+   automatically.  The slide-3 insertion script separately refuses a figure
+   whose ``captions.md`` carries the synthetic-data CAVEAT line.
 
 Standard library only; works with the macOS system ``python3`` (3.9+).
 """
@@ -43,8 +51,11 @@ REPO_ROOT = DEMO_DIR.parent
 DEFAULT_WORK = DEMO_DIR / "data" / "imported"
 DEFAULT_OUT = DEMO_DIR / "data" / "replay.json"
 DEFAULT_FIG_DIR = DEMO_DIR / "data" / "figures"
-EXPECTED_RUNS = ("m2b-run-001", "m2b-run-002", "m3.2-run-006", "m3.2-run-007")
+CONVENTIONAL_RUNS = ("m2b-run-001", "m2b-run-002")
+REACTIVE_RUNS = ("m3.2-run-006", "m3.2-run-007")
 FIGURE_NAME = "cmp-route-timeline.png"
+CONV_FIGURE_NAME = "cmp-bottleneck-utilization.png"
+COMPARISON_DATA = "comparison_data.json"
 CAVEAT_MARK = "CAVEAT"
 TAR_SUFFIXES = (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")
 
@@ -160,6 +171,16 @@ def find_study_dir(root: Path) -> Optional[Path]:
     return (preferred or hits or [None])[0]
 
 
+def find_figures_dir(root: Path) -> Optional[Path]:
+    """The M3.3 figures folder: the one holding comparison_data.json."""
+    hits = sorted(p.parent for p in root.rglob(COMPARISON_DATA))
+    preferred = [h for h in hits if (h / "captions.md").is_file()]
+    if preferred or hits:
+        return (preferred or hits)[0]
+    timeline = find_route_timeline(root)  # figures without comparison_data.json
+    return timeline.parent if timeline is not None else None
+
+
 def find_route_timeline(root: Path) -> Optional[Path]:
     hits = sorted(root.rglob(FIGURE_NAME))
     preferred = [h for h in hits if h.parent.name == "figures-m3.3"]
@@ -209,16 +230,44 @@ def main(argv: Optional[List[str]] = None) -> int:
         raise SystemExit(f"error: {error}")
 
     runs = find_run_dirs(work)
-    if not runs:
-        raise SystemExit(f"error: no run directories (summary.json + raw/) found in {args.archives}")
     names = [r.name for r in runs]
     dupes = sorted({n for n in names if names.count(n) > 1})
     if dupes:
         raise SystemExit(f"error: the same run appears more than once: {dupes}; pass each archive once")
-    print(f"runs found     {', '.join(names)}")
-    missing = [r for r in EXPECTED_RUNS if r not in names]
-    if missing:
-        print(f"WARNING        expected runs not in the archives: {', '.join(missing)}")
+    print(f"runs found     {', '.join(names) if names else 'none'}")
+
+    figures_dir = find_figures_dir(work)
+    print(f"M3.3 figures   {figures_dir if figures_dir else 'not found'}")
+    missing_reactive = [r for r in REACTIVE_RUNS if r not in names]
+    if missing_reactive:
+        print(f"WARNING        reactive runs not in the archives: {', '.join(missing_reactive)}")
+    has_conventional_runs = any(r in names for r in CONVENTIONAL_RUNS)
+    if not has_conventional_runs:
+        if figures_dir is None or not (figures_dir / COMPARISON_DATA).is_file():
+            raise SystemExit("error: no conventional run directories and no "
+                             f"{COMPARISON_DATA} (M3.3 figures archive) in {args.archives}")
+        print(f"conventional   from {COMPARISON_DATA} (run directories not supplied; "
+              "no conventional time series will be shown)")
+
+    # Copy the M3.3 files the demo and the deck use (all, CAVEAT or not:
+    # a synthetic set is watermarked by the export and refused by the deck tool).
+    fig_out = Path(args.figures_out)
+    conv_figure: Optional[Path] = None
+    comparison_data: Optional[Path] = None
+    if figures_dir is not None:
+        if fig_out.exists():
+            shutil.rmtree(fig_out)
+        fig_out.mkdir(parents=True)
+        for name in (COMPARISON_DATA, "captions.md", CONV_FIGURE_NAME, FIGURE_NAME):
+            if (figures_dir / name).is_file():
+                shutil.copy2(figures_dir / name, fig_out / name)
+        if (fig_out / COMPARISON_DATA).is_file():
+            comparison_data = fig_out / COMPARISON_DATA
+        if (fig_out / CONV_FIGURE_NAME).is_file():
+            conv_figure = fig_out / CONV_FIGURE_NAME
+        ok, reason = figure_is_measured(fig_out / FIGURE_NAME) if (fig_out / FIGURE_NAME).is_file() \
+            else (False, f"{FIGURE_NAME} not in the figures archive")
+        print(f"figures        copied to {fig_out} ({'measured' if ok else reason})")
 
     # Stage exactly the discovered runs side by side for export_replay.py.
     stage = work / "_runs"
@@ -233,28 +282,26 @@ def main(argv: Optional[List[str]] = None) -> int:
     import export_replay  # noqa: E402  (same exporter as on Ubuntu)
 
     export_argv = ["--artifacts", str(stage), "--out", str(Path(args.out).resolve())]
+    if comparison_data is not None:
+        export_argv += ["--comparison-data", str(comparison_data)]
+    if conv_figure is not None and not has_conventional_runs:
+        export_argv += ["--conventional-figure", str(conv_figure)]
     if study is not None:
         export_argv += ["--study", str(study)]
     if args.fixture:
         export_argv.append("--fixture")
     status = export_replay.main(export_argv)
 
-    figure = find_route_timeline(work)
-    fig_out = Path(args.figures_out)
     print("=" * 100)
-    if figure is None:
-        print(f"route timeline {FIGURE_NAME} not in the archives (slide 3 stays a placeholder)")
-    else:
-        ok, reason = figure_is_measured(figure)
+    timeline = fig_out / FIGURE_NAME
+    if timeline.is_file():
+        ok, reason = figure_is_measured(timeline)
         if ok:
-            fig_out.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(figure, fig_out / FIGURE_NAME)
-            shutil.copy2(figure.parent / "captions.md", fig_out / "captions.md")
-            print(f"route timeline copied to {fig_out / FIGURE_NAME}  [{reason}]")
-            print("next (slide 3): python3 presentation/assets/insert_route_timeline.py "
-                  f"{fig_out / FIGURE_NAME}")
+            print(f"slide 3 next:  python3 presentation/assets/insert_route_timeline.py {timeline}")
         else:
-            print(f"route timeline NOT used: {reason}")
+            print(f"slide 3:       {FIGURE_NAME} NOT usable for the deck: {reason}")
+    else:
+        print(f"slide 3:       {FIGURE_NAME} not in the archives (slide 3 stays a placeholder)")
     return status
 
 

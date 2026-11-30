@@ -33,6 +33,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -56,6 +57,7 @@ from visualization.data import VisualizationInputError  # noqa: E402
 SCHEMA = "mapleleaf.demo-replay-v1"
 DEFAULT_TOPOLOGY = REPO_ROOT / "scenarios" / "diamond-v1.json"
 DEFAULT_STUDY_SUBDIR = "m4b-study-001"
+DEMO_DIR = Path(__file__).resolve().parent
 
 # ---------------------------------------------------------------------------
 # Published presentation values (screen 4 = measured, screen 5 = simulated).
@@ -302,65 +304,132 @@ def _cell(policy_id: str, metric: str, computed: float | None,
     }
 
 
-def verification_cells(dataset: ComparisonDataset) -> list[dict[str, Any]]:
-    """Congested-phase means vs the published measured presentation values."""
-    rows = {(r["metric"], r["phase_id"], r["policy_id"]): r
-            for r in metric_rows(dataset)}
+def _counts_from_trials(trials: Any) -> dict[str, list[float]]:
+    """Per-trial counts from recorded raw run directories."""
+    return {
+        "route_changes": [float(len(t.route_changes)) for t in trials],
+        "decisions": [float(t.decision_count) for t in trials],
+        "flow_mods_events": [float(t.rule_overhead.mid_trial_installs
+                                   + t.rule_overhead.mid_trial_removes) for t in trials],
+        "flow_mods_counter": [float(t.rule_overhead.mid_trial_rule_changes) for t in trials],
+    }
+
+
+def _counts_from_comparison_data(trials_json: list[dict[str, Any]]) -> dict[str, list[float]]:
+    """Per-trial counts from comparison_data.json (M3.3 figure layer output)."""
+    return {
+        "route_changes": [float(t["route_change_count"]) for t in trials_json],
+        "decisions": [float(t["decision_count"]) for t in trials_json],
+        "flow_mods_events": [float(t["rule_overhead"]["mid_trial_installs"]
+                                   + t["rule_overhead"]["mid_trial_removes"])
+                             for t in trials_json],
+        "flow_mods_counter": [float(t["rule_overhead"]["mid_trial_rule_changes"])
+                              for t in trials_json],
+    }
+
+
+def verification_cells(rows_list: list[dict[str, Any]],
+                       counts_by_policy: dict[str, dict[str, list[float]]],
+                       source_by_policy: dict[str, str] | None = None) -> list[dict[str, Any]]:
+    """Congested-phase means and per-trial/combined counts vs published values.
+
+    ``rows_list`` uses the metric_rows() format; ``counts_by_policy`` holds the
+    per-trial counts of each policy (from raw runs or comparison_data.json).
+    """
+    rows = {(r["metric"], r["phase_id"], r["policy_id"]): r for r in rows_list}
+    source_by_policy = source_by_policy or {}
     cells: list[dict[str, Any]] = []
     for policy_id in POLICY_ORDER:
         published = PUBLISHED_MEASURED[policy_id]
+        source = source_by_policy.get(policy_id, "raw run directories")
         for metric, key, unit in (
             ("goodput", "goodput_mbit_s", "Mbit/s"),
             ("packet_loss", "loss_pct", "%"),
             ("rtt_mean", "rtt_mean_ms", "ms"),
         ):
             row = rows[(metric, "congested", policy_id)]
-            computed = row["mean"]
             cells.append(_cell(
                 policy_id, f"{metric} ({unit}), congested mean",
-                computed, published[key], TOL_ROUNDED,
-                f"n={row['n']} trial values {row['values']}"))
-        trials = dataset.trials[policy_id]
+                row["mean"], published[key], TOL_ROUNDED,
+                f"n={row['n']} trial values {row['values']} [{source}]"))
         # Published counts are PER TRIAL (15 route changes, 180 mid-trial
         # flow mods per reactive trial); combined totals over the two trials
         # (30 and 360) are checked as separate cells.
-        n = len(trials)
-        rc_counts = [float(len(t.route_changes)) for t in trials]
-        rc_mean = _mean(rc_counts)
-        rc_total = sum(rc_counts) if trials else None
+        counts = counts_by_policy[policy_id]
+        rc = counts["route_changes"]
+        n = len(rc)
         cells.append(_cell(
             policy_id, "route changes per trial",
-            rc_mean, float(published["route_changes"]), TOL_COUNT,
-            f"decision_log.jsonl switch-route records per trial={rc_counts}"))
+            _mean(rc), float(published["route_changes"]), TOL_COUNT,
+            f"switch-route records per trial={rc} [{source}]"))
         cells.append(_cell(
             policy_id, "route changes, total over trials",
-            rc_total, float(published["route_changes_total"]), TOL_COUNT,
+            sum(rc) if n else None, float(published["route_changes_total"]), TOL_COUNT,
             f"sum over n={n} trials"))
-        ev_counts = [float(t.rule_overhead.mid_trial_installs
-                           + t.rule_overhead.mid_trial_removes) for t in trials]
-        sm_counts = [float(t.rule_overhead.mid_trial_rule_changes) for t in trials]
-        ev = _mean(ev_counts)
-        sm = _mean(sm_counts)
+        ev, sm = counts["flow_mods_events"], counts["flow_mods_counter"]
         fm_cell = _cell(
             policy_id, "mid-trial flow mods per trial",
-            ev, float(published["flow_mods_mid_trial"]), TOL_COUNT,
-            f"controller_events installs+removes per trial={ev_counts}; "
-            f"summary mid_trial_rule_changes per trial={sm_counts}")
+            _mean(ev), float(published["flow_mods_mid_trial"]), TOL_COUNT,
+            f"installs+removes per trial={ev}; mid_trial_rule_changes per trial={sm} [{source}]")
         fm_total = _cell(
             policy_id, "mid-trial flow mods, total over trials",
-            sum(ev_counts) if trials else None,
+            sum(ev) if n else None,
             float(published["flow_mods_mid_trial_total"]), TOL_COUNT,
-            f"sum over n={n} trials of controller_events installs+removes")
-        # Fall back to the summary.json counter if the event count differs.
-        if fm_cell["status"] == "MISMATCH" and sm is not None and \
-                abs(sm - published["flow_mods_mid_trial"]) <= TOL_COUNT:
-            fm_cell.update(status="PASS", computed=sm)
-            fm_cell["detail"] += "; PASS via summary counter"
-        if fm_total["status"] == "MISMATCH" and trials and \
-                abs(sum(sm_counts) - published["flow_mods_mid_trial_total"]) <= TOL_COUNT:
-            fm_total.update(status="PASS", computed=sum(sm_counts))
-            fm_total["detail"] += "; PASS via summary counter"
+            f"sum over n={n} trials of installs+removes")
+        # Fall back to the rule-change counter if the event count differs.
+        if fm_cell["status"] == "MISMATCH" and sm and \
+                abs(_mean(sm) - published["flow_mods_mid_trial"]) <= TOL_COUNT:
+            fm_cell.update(status="PASS", computed=_mean(sm))
+            fm_cell["detail"] += "; PASS via mid_trial_rule_changes counter"
+        if fm_total["status"] == "MISMATCH" and sm and \
+                abs(sum(sm) - published["flow_mods_mid_trial_total"]) <= TOL_COUNT:
+            fm_total.update(status="PASS", computed=sum(sm))
+            fm_total["detail"] += "; PASS via mid_trial_rule_changes counter"
         cells.extend([fm_cell, fm_total])
+    return cells
+
+
+TOL_CONSISTENCY = 1e-6
+
+
+def consistency_cells(cdata: dict[str, Any], raw_rows: list[dict[str, Any]],
+                      react_trials: Any) -> list[dict[str, Any]]:
+    """Reactive raw logs vs the reactive entries of comparison_data.json.
+
+    Both come from the same loaders, so they must agree exactly; a mismatch
+    means the raw logs are not the ones the measured figures were made from.
+    """
+    cells: list[dict[str, Any]] = []
+    raw = {(r["metric"], r["phase_id"]): r for r in raw_rows
+           if r["policy_id"] == POLICY_REACTIVE}
+    for row in cdata.get("metrics", []):
+        if row.get("policy_id") != POLICY_REACTIVE:
+            continue
+        mine = raw.get((row["metric"], row["phase_id"]))
+        published = row.get("mean")
+        if published is None:
+            continue
+        computed = mine["mean"] if mine else None
+        cells.append(_cell(POLICY_REACTIVE, f"{row['metric']} ({row['unit']}), {row['phase_id']} mean",
+                           computed, float(published), TOL_CONSISTENCY,
+                           "raw logs vs comparison_data.json"))
+    by_run = {t["run_id"]: t for t in cdata.get("trials", [])
+              if t.get("policy_id") == POLICY_REACTIVE}
+    for trial in react_trials:
+        ref = by_run.get(trial.run_id)
+        if ref is None:
+            cells.append(_cell(POLICY_REACTIVE, f"{trial.run_id} present in comparison_data.json",
+                               None, 1.0, 0.0, "run id missing from comparison_data.json"))
+            continue
+        for label, mine, theirs in (
+            ("route changes", len(trial.route_changes), ref["route_change_count"]),
+            ("decisions", trial.decision_count, ref["decision_count"]),
+            ("mid-trial rule changes", trial.rule_overhead.mid_trial_rule_changes,
+             ref["rule_overhead"]["mid_trial_rule_changes"]),
+        ):
+            cells.append(_cell(POLICY_REACTIVE, f"{trial.run_id} {label}",
+                               float(mine), float(theirs), TOL_CONSISTENCY,
+                               "raw logs vs comparison_data.json"))
     return cells
 
 
@@ -416,6 +485,19 @@ def print_verification(cells: list[dict[str, Any]], n_by_policy: dict[str, int],
         print("      cells are expected (the published values describe the real trials).")
 
 
+def print_consistency(cells: list[dict[str, Any]] | None) -> None:
+    if cells is None:
+        return
+    print("-" * 100)
+    print("CONSISTENCY: reactive raw logs vs comparison_data.json (must agree exactly)")
+    for cell in cells:
+        if cell["status"] != "PASS":
+            print(f"  MISMATCH  {cell['metric']}: raw={_fmt(cell['computed'])} "
+                  f"comparison_data={_fmt(float(cell['published']))}")
+    n_pass = sum(1 for c in cells if c["status"] == "PASS")
+    print(f"{n_pass}/{len(cells)} consistency cells PASS")
+
+
 def print_study_verification(cells: list[dict[str, Any]] | None,
                              study_dir: Path | None,
                              suite: dict[str, Any] | None) -> None:
@@ -447,8 +529,88 @@ def print_study_verification(cells: list[dict[str, Any]] | None,
 # ---------------------------------------------------------------------------
 
 
+CONV_FIGURE_NAME = "cmp-bottleneck-utilization.png"
+
+
+def _caption_for(captions: Path, figure_stem: str) -> str | None:
+    """The paragraph under '## <figure_stem>' in an M3.3 captions.md."""
+    if not captions.is_file():
+        return None
+    lines = captions.read_text(encoding="utf-8", errors="replace").splitlines()
+    out: list[str] = []
+    inside = False
+    for line in lines:
+        if line.startswith("## "):
+            if inside:
+                break
+            inside = line[3:].strip() == figure_stem
+            continue
+        if inside and line.strip():
+            out.append(line.strip())
+    return " ".join(out) or None
+
+
+def _figure_is_measured(figure: Path) -> bool:
+    captions = figure.parent / "captions.md"
+    if not captions.is_file():
+        return False
+    head = captions.read_text(encoding="utf-8", errors="replace").splitlines()[:5]
+    return not any("CAVEAT" in line for line in head)
+
+
+def _conventional_summary(cdata: dict[str, Any], cdata_path: Path,
+                          figure: Path | None) -> dict[str, Any]:
+    """Conventional results exactly as recorded in comparison_data.json."""
+    trials_json = [t for t in cdata["trials"] if t["policy_id"] == POLICY_CONVENTIONAL]
+    phases: dict[str, dict[str, Any]] = {}
+    key_by_metric = {
+        "goodput": "goodput_mbit_s", "offered_rate": "offered_rate_mbit_s",
+        "packet_loss": "loss_pct", "rtt_mean": "rtt_mean_ms",
+        "rtt_p95": "rtt_p95_ms", "bottleneck_utilization": "bottleneck_utilization_ratio",
+    }
+    for row in cdata["metrics"]:
+        if row["policy_id"] != POLICY_CONVENTIONAL or row["metric"] not in key_by_metric:
+            continue
+        phases.setdefault(row["phase_id"], {})[key_by_metric[row["metric"]]] = {
+            "mean": row["mean"], "values": row["values"], "run_ids": row["run_ids"],
+            "n": row["n"], "unit": row["unit"],
+        }
+    summary: dict[str, Any] = {
+        "source": "comparison_data.json (M3.3 figure layer, computed on the Ubuntu host "
+                  "from the recorded conventional run directories)",
+        "file": _file_record(cdata_path, "comparison_data.json"),
+        "run_ids": [t["run_id"] for t in trials_json],
+        "trials": [
+            {k: t.get(k) for k in ("run_id", "seed", "execution_mode", "execution_verified",
+                                   "route_change_count", "decision_count", "rule_overhead")}
+            for t in trials_json
+        ],
+        "phases": phases,
+        "time_series": None,  # not contained in comparison_data.json; never synthesised
+        "figure": None,
+    }
+    if figure is not None and figure.is_file():
+        try:
+            src = Path(figure.resolve()).relative_to(DEMO_DIR).as_posix()
+        except ValueError:
+            src = None
+            print(f"note: {figure} is outside demo/; scene 2 draws the phase bars "
+                  "from comparison_data.json instead of showing the figure")
+        if src is not None:
+            summary["figure"] = {
+                "src": src,
+                "name": figure.name,
+                "sha256": _sha256(figure),
+                "measured": _figure_is_measured(figure),
+                "caption": _caption_for(figure.parent / "captions.md", figure.stem),
+            }
+    return summary
+
+
 def build_bundle(artifacts_root: Path, topology_path: Path,
-                 study_dir: Path | None, fixture: bool) -> dict[str, Any]:
+                 study_dir: Path | None, fixture: bool,
+                 comparison_data: Path | None = None,
+                 conventional_figure: Path | None = None) -> tuple:
     run_dirs = discover_run_dirs(artifacts_root)
     if not run_dirs:
         raise SystemExit(f"error: no run directories (with summary.json) under {artifacts_root}")
@@ -462,31 +624,81 @@ def build_bundle(artifacts_root: Path, topology_path: Path,
                 f"error: {run_dir} has policy_id {trial.policy_id!r}; this demo "
                 f"replays {POLICY_CONVENTIONAL} and {POLICY_REACTIVE}")
         trials_by_policy[trial.policy_id].append(trial)
-    for policy_id, group in trials_by_policy.items():
-        if not group:
-            raise SystemExit(f"error: no {POLICY_LABELS[policy_id]} trials under {artifacts_root}")
+    if not trials_by_policy[POLICY_REACTIVE]:
+        raise SystemExit(f"error: no {POLICY_LABELS[POLICY_REACTIVE]} trials under {artifacts_root}")
 
-    try:
-        dataset = load_comparison(
-            [t.run_dir for t in trials_by_policy[POLICY_CONVENTIONAL]],
-            [t.run_dir for t in trials_by_policy[POLICY_REACTIVE]],
-        )
-    except (ComparativeInputError, VisualizationInputError) as error:
-        raise SystemExit(f"error: {error}") from error
+    cdata: dict[str, Any] | None = None
+    if comparison_data is not None:
+        cdata = json.loads(comparison_data.read_text(encoding="utf-8"))
+        if cdata.get("schema") != "mapleleaf.comparison-data-v1":
+            raise SystemExit(f"error: {comparison_data} is not a mapleleaf.comparison-data-v1 file")
+
+    summary_mode = not trials_by_policy[POLICY_CONVENTIONAL]
+    if summary_mode and cdata is None:
+        raise SystemExit(
+            f"error: no {POLICY_LABELS[POLICY_CONVENTIONAL]} run directories under "
+            f"{artifacts_root}; pass --comparison-data <figures-m3.3>/comparison_data.json "
+            "to use the recorded conventional results")
+
+    if summary_mode:
+        react_trials = tuple(trials_by_policy[POLICY_REACTIVE])
+        ids = [t.run_id for t in react_trials]
+        if len(set(ids)) != len(ids):
+            raise SystemExit(f"error: duplicate reactive run ids {ids}")
+        conv_json = [t for t in cdata["trials"] if t["policy_id"] == POLICY_CONVENTIONAL]
+        if not conv_json:
+            raise SystemExit(f"error: {comparison_data} has no conventional trials")
+        # metric_rows() over the reactive raw runs only; conventional rows
+        # are taken verbatim from comparison_data.json.
+        raw_rows = metric_rows(SimpleNamespace(trials={
+            POLICY_CONVENTIONAL: (), POLICY_REACTIVE: react_trials}))
+        rows_list = ([r for r in cdata["metrics"] if r["policy_id"] == POLICY_CONVENTIONAL]
+                     + [r for r in raw_rows if r["policy_id"] == POLICY_REACTIVE])
+        counts = {POLICY_CONVENTIONAL: _counts_from_comparison_data(conv_json),
+                  POLICY_REACTIVE: _counts_from_trials(react_trials)}
+        sources = {POLICY_CONVENTIONAL: "comparison_data.json",
+                   POLICY_REACTIVE: "recorded reactive raw logs"}
+        synthetic = bool(cdata.get("synthetic")) or any(
+            t.execution_mode != "live-mininet" for t in react_trials) or any(
+            t.get("execution_mode") != "live-mininet" for t in conv_json)
+        replay_trials = list(react_trials)
+        n_by_policy = {POLICY_CONVENTIONAL: len(conv_json), POLICY_REACTIVE: len(react_trials)}
+        seeds = sorted({t.seed for t in react_trials} | {t.get("seed") for t in conv_json})
+        issues = list(cdata.get("issues", []))
+        notes = list(cdata.get("notes", []))
+        first = react_trials[0]
+    else:
+        try:
+            dataset = load_comparison(
+                [t.run_dir for t in trials_by_policy[POLICY_CONVENTIONAL]],
+                [t.run_dir for t in trials_by_policy[POLICY_REACTIVE]],
+            )
+        except (ComparativeInputError, VisualizationInputError) as error:
+            raise SystemExit(f"error: {error}") from error
+        react_trials = dataset.trials[POLICY_REACTIVE]
+        raw_rows = metric_rows(dataset)
+        rows_list = raw_rows
+        counts = {pid: _counts_from_trials(dataset.trials[pid]) for pid in POLICY_ORDER}
+        sources = {}
+        synthetic = dataset.synthetic or bool(cdata and cdata.get("synthetic"))
+        replay_trials = [t for pid in POLICY_ORDER for t in dataset.trials[pid]]
+        n_by_policy = {pid: len(dataset.trials[pid]) for pid in POLICY_ORDER}
+        seeds = sorted({t.seed for t in replay_trials})
+        issues, notes = list(dataset.issues), list(dataset.notes)
+        first = dataset.trials[POLICY_ORDER[0]][0]
 
     # Safety net: runs that were not executed live (e.g. offline-dry-run
     # fixtures) are always watermarked, even without --fixture.
-    if dataset.synthetic and not fixture:
+    if synthetic and not fixture:
         print("note: non-live runs detected (execution_mode != live); the bundle is "
               "marked fixture=true and the demo will show the TEST FIXTURE watermark")
         fixture = True
 
     # Topology (read-only copy embedded for scene 1).
     topology = json.loads(topology_path.read_text(encoding="utf-8"))
-    default_route = list(dataset.trials[POLICY_ORDER[0]][0].expected_route)
-    alternate_route = _alternate_route(
-        topology, default_route, dataset.trials[POLICY_REACTIVE])
-    bottleneck_link_id = dataset.trials[POLICY_ORDER[0]][0].bottleneck_link_id
+    default_route = list(first.expected_route)
+    alternate_route = _alternate_route(topology, default_route, list(react_trials))
+    bottleneck_link_id = first.bottleneck_link_id
 
     # M4B study (optional).
     study_data: dict[str, Any] | None = None
@@ -502,12 +714,10 @@ def build_bundle(artifacts_root: Path, topology_path: Path,
             "seeds": len(config.get("evaluation_seeds") or []),
         }
 
-    all_trials = [t for pid in POLICY_ORDER for t in dataset.trials[pid]]
-    seeds = sorted({t.seed for t in all_trials})
     seed_text = f"seed {seeds[0]}" if len(seeds) == 1 else f"seeds {seeds}"
-
-    cells = verification_cells(dataset)
-    n_by_policy = {pid: len(dataset.trials[pid]) for pid in POLICY_ORDER}
+    cells = verification_cells(rows_list, counts, sources)
+    consistency = consistency_cells(cdata, raw_rows, react_trials) if cdata is not None else None
+    consistency_ok = consistency is None or all(c["status"] == "PASS" for c in consistency)
 
     bundle: dict[str, Any] = {
         "schema": SCHEMA,
@@ -535,17 +745,14 @@ def build_bundle(artifacts_root: Path, topology_path: Path,
             "bottleneck_link_id": bottleneck_link_id,
         },
         "dataset": {
-            "synthetic": dataset.synthetic,
-            "issues": list(dataset.issues),
-            "notes": list(dataset.notes),
+            "mode": "reactive-raw+conventional-summary" if summary_mode else "all-raw",
+            "synthetic": synthetic,
+            "issues": issues,
+            "notes": notes,
             "n_by_policy": n_by_policy,
             "seed_text": seed_text,
         },
-        "trials": [
-            export_trial(dataset.trials[pid][i])
-            for pid in POLICY_ORDER
-            for i in range(len(dataset.trials[pid]))
-        ],
+        "trials": [export_trial(t) for t in replay_trials],
         "published": {
             "comparison": {
                 "phase_id": "congested",
@@ -560,7 +767,9 @@ def build_bundle(artifacts_root: Path, topology_path: Path,
         },
         "verification": {
             "comparison": cells,
-            "comparison_all_pass": all(c["status"] == "PASS" for c in cells),
+            "comparison_all_pass": all(c["status"] == "PASS" for c in cells) and consistency_ok,
+            "consistency": consistency,
+            "consistency_all_pass": None if consistency is None else consistency_ok,
             "study_checked": study_cells is not None,
             "study": study_cells,
             "study_all_pass": (all(c["status"] == "PASS" for c in study_cells)
@@ -568,16 +777,19 @@ def build_bundle(artifacts_root: Path, topology_path: Path,
             "study_suite": study_suite,
         },
     }
+    if summary_mode:
+        bundle["conventional_summary"] = _conventional_summary(
+            cdata, comparison_data, conventional_figure)
     if study_data is not None:
         bundle["study"] = {
             "source_dir": str(study_dir.resolve()),
             "files": [
-                _file_record(study_dir / "study.json", "study.json"),
-                _file_record(study_dir / "report.md", "report.md"),
+                _file_record(study_dir / name, name)
+                for name in ("study.json", "report.md") if (study_dir / name).is_file()
             ],
             "suite": study_suite,
         }
-    return bundle, cells, n_by_policy, seed_text, study_cells, study_suite
+    return bundle, cells, n_by_policy, seed_text, study_cells, study_suite, consistency
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -591,6 +803,14 @@ def main(argv: list[str] | None = None) -> int:
                         help="mark the bundle as synthetic TEST FIXTURE data")
     parser.add_argument("--topology", default=str(DEFAULT_TOPOLOGY),
                         help=f"topology scenario (default: {DEFAULT_TOPOLOGY})")
+    parser.add_argument("--comparison-data", default=None,
+                        help="figures-m3.3/comparison_data.json: source of the conventional "
+                             "results when the conventional run directories are not available "
+                             "(also cross-checks the reactive raw logs)")
+    parser.add_argument("--conventional-figure", default=None,
+                        help="measured M3.3 figure shown in scene 2 when only the conventional "
+                             "summary is available (must be inside demo/, e.g. "
+                             "demo/data/figures/cmp-bottleneck-utilization.png)")
     parser.add_argument("--study", default=None,
                         help="m4b study directory (default: <artifacts>/"
                              f"{DEFAULT_STUDY_SUBDIR} if present)")
@@ -605,8 +825,13 @@ def main(argv: list[str] | None = None) -> int:
         candidate = artifacts_root / DEFAULT_STUDY_SUBDIR
         study_dir = candidate if (candidate / "study.json").is_file() else None
 
-    (bundle, cells, n_by_policy, seed_text, study_cells, study_suite) = build_bundle(
-        artifacts_root, topology_path, study_dir, args.fixture)
+    comparison_data = Path(args.comparison_data) if args.comparison_data else None
+    if comparison_data is not None and not comparison_data.is_file():
+        raise SystemExit(f"error: --comparison-data {str(comparison_data)!r} not found")
+    figure = Path(args.conventional_figure) if args.conventional_figure else None
+    (bundle, cells, n_by_policy, seed_text, study_cells, study_suite,
+     consistency) = build_bundle(artifacts_root, topology_path, study_dir, args.fixture,
+                                 comparison_data, figure)
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -616,7 +841,15 @@ def main(argv: list[str] | None = None) -> int:
     print(f"wrote {out_path} ({len(text.encode('utf-8'))} bytes, "
           f"fixture={str(bundle['fixture']).lower()}, "
           f"{len(bundle['trials'])} trials)")
+    if bundle["dataset"]["mode"] != "all-raw":
+        conv = bundle["conventional_summary"]
+        fig = conv["figure"]
+        print(f"mode: reactive replay from raw logs ({', '.join(t['run_id'] for t in bundle['trials'])}); "
+              f"conventional results from comparison_data.json ({', '.join(conv['run_ids'])}), "
+              "no conventional time series")
+        print(f"scene-2 figure: {fig['src'] + (' (measured)' if fig['measured'] else ' (CAVEAT: synthetic)') if fig else 'none (phase bars drawn from comparison_data.json)'}")
     print_verification(cells, n_by_policy, seed_text, bool(bundle["fixture"]))
+    print_consistency(consistency)
     print_study_verification(study_cells, study_dir, study_suite)
     print("=" * 100)
     print("next: python3 demo/serve.py   then open http://127.0.0.1:8000/?data=data/replay.json")

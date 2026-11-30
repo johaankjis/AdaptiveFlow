@@ -8,17 +8,32 @@ no number is typed in by hand: the same `export_replay.py` code path builds
 Requirements: macOS with `python3` 3.9+ (the one from `xcode-select --install`
 is enough), Google Chrome or Safari. No pip packages for the demo itself.
 
-## What the archives must contain
+## The four archives
 
-Any mix of `.zip`, `.tar.gz`/`.tgz`, `.tar.bz2`, `.tar.xz` (or unpacked
-folders) holding these folders from the Ubuntu `artifacts/` directory:
+The supported input is exactly what the operator has:
 
-| folder | used for |
-|---|---|
-| `m2b-run-001`, `m2b-run-002` | conventional trials (scenes 2 and 4) |
-| `m3.2-run-006`, `m3.2-run-007` | reactive trials (scenes 3 and 4) |
-| `m4b-study-001` | verifies the scene-5 simulation numbers (optional; otherwise "not checked") |
-| `figures-m3.3` | `cmp-route-timeline.png` + `captions.md` for slide 3 (optional) |
+| archive | contains | used for |
+|---|---|---|
+| `m3.2-run-006.tar.gz` | reactive trial 1 run directory (`summary.json`, `raw/…`) | scene 3 animated replay, scene 4 reactive values |
+| `m3.2-run-007.tar.gz` | reactive trial 2 run directory | scene 3 animated replay, scene 4 reactive values |
+| `mapleleaf-m33-figures.tar.gz` | M3.3 `comparison_data.json`, `captions.md`, `cmp-*.png` | **conventional** results (scene 2, scene 4), scene-2 figure, slide-3 route timeline |
+| `mapleleaf-m4b-study.tar.gz` | `m4b-study-001/study.json` | verifies the scene-5 simulation numbers |
+
+The conventional run directories (`m2b-run-001`, `m2b-run-002`) are **not
+required**. Without them the conventional results come from
+`comparison_data.json`, which the M3.3 figure layer computed on the Ubuntu
+host from those runs: per-phase goodput / loss / RTT / utilization for each
+trial, and per-trial route changes, decisions and flow-mod counts. It holds
+no conventional time series, so scene 2 shows the recorded per-phase values
+and the measured `cmp-bottleneck-utilization.png` instead of a replay —
+nothing is interpolated or invented. (If the conventional run directories
+ever turn up, add their archives and scene 2 becomes a replay again.)
+
+The export additionally checks that the reactive raw logs agree **exactly**
+with the reactive entries of `comparison_data.json` (per-phase means, route
+changes, decisions, mid-trial rule changes per trial). A mismatch means the
+logs are not the ones the figures were made from; the scene-4 chip then
+says so.
 
 Folder nesting inside the archives does not matter; Finder's `__MACOSX/` and
 `._*` entries are ignored; unsafe entries (absolute paths, `..`, links) are
@@ -33,22 +48,30 @@ cd ~/mapleleaf
 git checkout m-demo-integration
 git pull --ff-only
 
-# 2. Import the archives and build demo/data/replay.json
-python3 demo/import_archive.py ~/Downloads/mapleleaf-artifacts.tar.gz
-#   (several archives are fine: python3 demo/import_archive.py runs.zip m4b-study-001.zip figures-m3.3.zip)
+# 2. Import the four archives and build demo/data/replay.json
+cd ~/mapleleaf
+python3 demo/import_archive.py \
+  ~/Downloads/m3.2-run-006.tar.gz \
+  ~/Downloads/m3.2-run-007.tar.gz \
+  ~/Downloads/mapleleaf-m33-figures.tar.gz \
+  ~/Downloads/mapleleaf-m4b-study.tar.gz
 ```
 
 Check the printed output before presenting:
 
-* `runs found     m2b-run-001, m2b-run-002, m3.2-run-006, m3.2-run-007`
-* **no** `non-live runs detected` line (that line means the data are synthetic
-  and the demo will be watermarked TEST FIXTURE)
-* `14/14 cells PASS` — goodput 9.59 / 14.68, loss 31.70 / 0, mean RTT
-  770.79 / 57.79, route changes **0 / 15 per trial** and **0 / 30 combined**,
-  mid-trial flow mods **0 / 180 per trial** and **0 / 360 combined**
-* `6/6 study cells PASS` if `m4b-study-001` was included
-* `route timeline copied to demo/data/figures/cmp-route-timeline.png` if
-  `figures-m3.3` was included
+* `runs found     m3.2-run-006, m3.2-run-007`
+* `conventional   from comparison_data.json (run directories not supplied; …)`
+* `figures        copied to …/demo/data/figures (measured)`
+* **no** `non-live runs detected` line (that line means synthetic data; the
+  demo would be watermarked TEST FIXTURE)
+* `14/14 cells PASS` — conventional (from comparison_data.json): goodput
+  9.59, loss 31.70, mean RTT 770.79, route changes 0 per trial / 0 combined,
+  mid-trial flow mods 0 per trial / 0 combined; reactive (from the raw logs):
+  14.68, 0, 57.79, route changes **15 per trial / 30 combined**, mid-trial
+  flow mods **180 per trial / 360 combined**
+* `18/18 consistency cells PASS`
+* `6/6 study cells PASS`
+* `slide 3 next:  python3 presentation/assets/insert_route_timeline.py …`
 
 ```sh
 # 3. Serve and open (Chrome full screen; Safari: MDEMO_BROWSER=safari)
@@ -91,7 +114,7 @@ works on a Selected Portion recording.)
 
 ## Slide 3: insert the measured route timeline (PowerPoint)
 
-Only after step 2 printed `route timeline copied to …`:
+Only after step 2 printed `slide 3 next: …` (the figure's captions carry no synthetic-data CAVEAT):
 
 ```sh
 python3 -m venv ~/mapleleaf-venv
@@ -110,7 +133,13 @@ export **File › Export › PDF** over `presentation/AdaptiveFlow.pdf` (or add
 
 ## Verified here (Linux container standing in for the Mac)
 
-* Python 3.9.20 (the macOS system version): export, archive import, unit tests.
+* Python 3.9.20 (the macOS system version): export, archive import, unit tests,
+  including the four-archive input built from the synthetic fixtures (named
+  exactly like the operator's archives). The real archives were not
+  available here, so the 14/14, 18/18 and 6/6 PASS lines above are what the
+  real data must print, not results observed on it.
+* Four-archive mode gives the same 14 check values as an export from all
+  four raw run directories (tested), and the identical reactive replay data.
 * WebKit (Safari's engine, Playwright 2388) and Chromium at 1920×1080: all
   browser tests, including full screen, pause/resume/restart, recording mode,
   on-screen values, and screenshots of every scene.

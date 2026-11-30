@@ -15,6 +15,15 @@ artifacts** — the app never falls back to invented data.
 > carries an unmissable "TEST FIXTURE DATA — NOT RESEARCH MEASUREMENTS"
 > watermark.
 
+**Four-archive input (no conventional run directories):** with only
+`m3.2-run-006.tar.gz`, `m3.2-run-007.tar.gz`, `mapleleaf-m33-figures.tar.gz`
+and `mapleleaf-m4b-study.tar.gz`, the reactive scenes replay the recorded
+reactive logs and the conventional results come from the M3.3
+`comparison_data.json` (scene 2 shows the recorded per-phase values and the
+measured `cmp-bottleneck-utilization.png`; no conventional time series is
+drawn). The export also checks that the reactive raw logs agree exactly with
+the reactive entries of `comparison_data.json`.
+
 **On a Mac (no Ubuntu host): see [MAC.md](MAC.md)** — `import_archive.py`
 builds the same bundle from the artifact archives, `run_mac.sh` serves and
 opens it. The page bundles its own font (`fonts/`, SIL OFL 1.1), so the
@@ -153,7 +162,7 @@ They skip with a clear message when no browser is available.
 | # | Scene | Time | Content |
 | --- | --- | --- | --- |
 | 1 | Topology | 0–10 s | diamond topology from `scenarios/diamond-v1.json`; default route, alternate route, 10 Mbit/s s2–s4 bottleneck |
-| 2 | Conventional | 10–25 s | recorded trial replay at 4×: utilization trace with phase shading, static path, live-ticking phase goodput/loss/RTT |
+| 2 | Conventional | 10–25 s | recorded trial replay at 4×: utilization trace with phase shading, static path, live-ticking phase goodput/loss/RTT. Four-archive input: recorded per-phase goodput/loss/RTT and per-trial counts from comparison_data.json, measured cmp-bottleneck-utilization.png, static path; no time series |
 | 3 | Reactive | 25–45 s | both recorded trials at 3×: path switches at the recorded times, per-trial route-change counters (equal to the decision-log counts; published: 15 per trial) and a combined counter (published: 30), 0.8/0.5 thresholds |
 | 4 | Comparison | 45–60 s | published measured congested-phase values (counts per trial), reactive totals over both trials (30 route changes, 360 mid-trial flow mods), animated bars/counters, export-time verification chip |
 | 5 | Simulation | 60–75 s | SIMULATED banner; modeled reactive vs AdaptiveFlow: loss 15.10 % vs 7.75 %, route changes 58.48 vs 1.87, flow mods 702 vs 22; "96.8 % fewer modeled route changes" |

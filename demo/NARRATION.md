@@ -27,6 +27,13 @@ the same seconds). Record the whole take in one pass, then trim.
 
 ## Scene 2 — Conventional routing (10–25 s, clock 0:00–0:15 of scene)
 
+**Which variant?** If the bundle was built from the four archives (reactive
+runs + M3.3 figures + M4B study, no conventional run directories), Scene 2
+shows recorded per-phase results and the measured M3.3 figure instead of a
+replay: use **Variant B**. With all four run directories, use **Variant A**.
+
+### Variant A — conventional trial replayed from its logs
+
 - **10 s (0:00)** — "First, conventional shortest-path routing, replaying a
   real recorded trial at four times speed."
 - **12.5 s (0:02.5)** — "The light phase barely tickles the bottleneck —
@@ -37,6 +44,20 @@ the same seconds). Record the whole take in one pass, then trim.
   dropped: about a third of all packets, and round-trip times blow past
   three quarters of a second. These numbers are the recorded phase
   aggregates."
+
+### Variant B — recorded results (four-archive input)
+
+- **10 s (0:00)** — "First, conventional shortest-path routing. These are
+  the two recorded conventional trials; we show their measured results
+  rather than a replay."
+- **11–17 s (0:01–0:07)** — "In the light phase the bottleneck is far from
+  full: goodput tracks the offered load and loss is near zero."
+- **17 s (0:07)** — "In the heavy phase, twelve to sixteen megabits per
+  second are offered into a ten-megabit link."
+- **20–25 s (0:10–0:15)** — "The path never moves — zero route changes in
+  both trials — so the excess is dropped: about a third of all packets, and
+  round-trip times past three quarters of a second. The figure is the
+  measured utilization per phase from those trials."
 
 ## Scene 3 — Reactive routing (25–45 s, clock 0:00–0:20 of scene)
 
