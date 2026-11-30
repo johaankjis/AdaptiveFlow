@@ -71,13 +71,17 @@ PUBLISHED_MEASURED: dict[str, dict[str, float]] = {
         "rtt_mean_ms": 770.79,
         "route_changes": 0,
         "flow_mods_mid_trial": 0,
+        "route_changes_total": 0,
+        "flow_mods_mid_trial_total": 0,
     },
     POLICY_REACTIVE: {
         "goodput_mbit_s": 14.68,
         "loss_pct": 0.00,
         "rtt_mean_ms": 57.79,
-        "route_changes": 15,
-        "flow_mods_mid_trial": 180,
+        "route_changes": 15,              # per reactive trial
+        "flow_mods_mid_trial": 180,       # per reactive trial
+        "route_changes_total": 30,        # combined over both trials
+        "flow_mods_mid_trial_total": 360, # combined over both trials
     },
 }
 
@@ -317,43 +321,46 @@ def verification_cells(dataset: ComparisonDataset) -> list[dict[str, Any]]:
                 computed, published[key], TOL_ROUNDED,
                 f"n={row['n']} trial values {row['values']}"))
         trials = dataset.trials[policy_id]
-        # The published table does not say whether counts are per-trial means
-        # or totals over the trials, so report both and PASS on either.
+        # Published counts are PER TRIAL (15 route changes, 180 mid-trial
+        # flow mods per reactive trial); combined totals over the two trials
+        # (30 and 360) are checked as separate cells.
+        n = len(trials)
         rc_counts = [float(len(t.route_changes)) for t in trials]
         rc_mean = _mean(rc_counts)
-        rc_total = sum(rc_counts)
-        rc_cell = _cell(
-            policy_id, "route changes",
+        rc_total = sum(rc_counts) if trials else None
+        cells.append(_cell(
+            policy_id, "route changes per trial",
             rc_mean, float(published["route_changes"]), TOL_COUNT,
-            f"decision_log.jsonl switch-route records per trial={rc_counts}, "
-            f"total={rc_total}; computed column = per-trial mean")
-        if rc_cell["status"] == "MISMATCH" and abs(rc_total - published["route_changes"]) <= TOL_COUNT:
-            rc_cell["status"] = "PASS"
-            rc_cell["computed"] = rc_total
-            rc_cell["detail"] += "; PASS as TOTAL over trials"
-        cells.append(rc_cell)
-        ev = _mean([float(t.rule_overhead.mid_trial_installs
-                          + t.rule_overhead.mid_trial_removes) for t in trials])
-        sm = _mean([float(t.rule_overhead.mid_trial_rule_changes) for t in trials])
-        n = len(trials)
-        candidates = [("summary counter, per-trial mean", sm)]
-        if ev is not None:
-            candidates.append(("events, total over trials", ev * n))
-        if sm is not None:
-            candidates.append(("summary counter, total over trials", sm * n))
-        cell = _cell(
-            policy_id, "mid-trial flow mods",
+            f"decision_log.jsonl switch-route records per trial={rc_counts}"))
+        cells.append(_cell(
+            policy_id, "route changes, total over trials",
+            rc_total, float(published["route_changes_total"]), TOL_COUNT,
+            f"sum over n={n} trials"))
+        ev_counts = [float(t.rule_overhead.mid_trial_installs
+                           + t.rule_overhead.mid_trial_removes) for t in trials]
+        sm_counts = [float(t.rule_overhead.mid_trial_rule_changes) for t in trials]
+        ev = _mean(ev_counts)
+        sm = _mean(sm_counts)
+        fm_cell = _cell(
+            policy_id, "mid-trial flow mods per trial",
             ev, float(published["flow_mods_mid_trial"]), TOL_COUNT,
-            f"controller_events installs+removes per-trial mean={ev}, "
-            f"summary mid_trial_rule_changes per-trial mean={sm}, n={n}")
-        if cell["status"] == "MISMATCH":
-            for how, v in candidates:
-                if v is not None and abs(v - published["flow_mods_mid_trial"]) <= TOL_COUNT:
-                    cell["status"] = "PASS"
-                    cell["computed"] = v
-                    cell["detail"] += f"; PASS via {how}"
-                    break
-        cells.append(cell)
+            f"controller_events installs+removes per trial={ev_counts}; "
+            f"summary mid_trial_rule_changes per trial={sm_counts}")
+        fm_total = _cell(
+            policy_id, "mid-trial flow mods, total over trials",
+            sum(ev_counts) if trials else None,
+            float(published["flow_mods_mid_trial_total"]), TOL_COUNT,
+            f"sum over n={n} trials of controller_events installs+removes")
+        # Fall back to the summary.json counter if the event count differs.
+        if fm_cell["status"] == "MISMATCH" and sm is not None and \
+                abs(sm - published["flow_mods_mid_trial"]) <= TOL_COUNT:
+            fm_cell.update(status="PASS", computed=sm)
+            fm_cell["detail"] += "; PASS via summary counter"
+        if fm_total["status"] == "MISMATCH" and trials and \
+                abs(sum(sm_counts) - published["flow_mods_mid_trial_total"]) <= TOL_COUNT:
+            fm_total.update(status="PASS", computed=sum(sm_counts))
+            fm_total["detail"] += "; PASS via summary counter"
+        cells.extend([fm_cell, fm_total])
     return cells
 
 

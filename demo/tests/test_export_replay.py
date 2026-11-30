@@ -177,7 +177,7 @@ class TestExportReplay(unittest.TestCase):
 
     def test_verification_table_runs_and_prints(self) -> None:
         cells = self.bundle["verification"]["comparison"]
-        self.assertEqual(len(cells), 10)  # 5 metrics x 2 policies
+        self.assertEqual(len(cells), 14)  # 7 checks x 2 policies (counts per trial + totals)
         for cell in cells:
             self.assertIn(cell["status"], ("PASS", "MISMATCH"))
             self.assertIsInstance(cell["computed"], float)
@@ -192,11 +192,18 @@ class TestExportReplay(unittest.TestCase):
         """Synthetic fixtures cannot reproduce the published real values."""
         cells = self.bundle["verification"]["comparison"]
         by = {(c["policy_id"], c["metric"]): c for c in cells}
-        conv_rc = by[(POLICY_CONV, "route changes")]
+        conv_rc = by[(POLICY_CONV, "route changes per trial")]
         self.assertEqual(conv_rc["status"], "PASS")          # 0 == 0
-        react_rc = by[(POLICY_REACTIVE, "route changes")]
+        self.assertEqual(by[(POLICY_CONV, "route changes, total over trials")]["status"], "PASS")
+        react_rc = by[(POLICY_REACTIVE, "route changes per trial")]
         self.assertEqual(react_rc["computed"], 3.0)           # 3 per fixture trial
-        self.assertEqual(react_rc["status"], "MISMATCH")      # 3 != published 15
+        self.assertEqual(react_rc["status"], "MISMATCH")      # 3 != published 15 per trial
+        react_tot = by[(POLICY_REACTIVE, "route changes, total over trials")]
+        self.assertEqual(react_tot["computed"], 6.0)          # 2 trials x 3
+        self.assertEqual(react_tot["published"], 30.0)
+        self.assertEqual(react_tot["status"], "MISMATCH")
+        self.assertEqual(by[(POLICY_REACTIVE, "mid-trial flow mods per trial")]["published"], 180.0)
+        self.assertEqual(by[(POLICY_REACTIVE, "mid-trial flow mods, total over trials")]["published"], 360.0)
         conv_goodput = by[(POLICY_CONV, "goodput (Mbit/s), congested mean")]
         self.assertEqual(conv_goodput["computed"], 9.625)     # (9.6 + 9.65) / 2
         self.assertEqual(conv_goodput["status"], "MISMATCH")

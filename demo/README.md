@@ -31,8 +31,9 @@ python3 demo/export_replay.py --artifacts artifacts --out demo/data/replay.json
 
 Read the printed **VERIFICATION table** — every congested-phase cell must
 say `PASS` against the published values (goodput 9.59 vs 14.68 Mbit/s,
-loss 31.70 % vs 0 %, mean RTT 770.79 vs 57.79 ms, route changes 0 vs 15,
-mid-trial flow mods 0 vs 180). If `artifacts/m4b-study-001/study.json`
+loss 31.70 % vs 0 %, mean RTT 770.79 vs 57.79 ms, route changes 0 vs 15
+per trial, mid-trial flow mods 0 vs 180 per trial, and the reactive totals
+over both trials: 30 route changes and 360 mid-trial flow mods). If `artifacts/m4b-study-001/study.json`
 exists it is verified too (`--study <dir>` to point elsewhere); otherwise
 the script prints `not checked`. A MISMATCH never aborts the export.
 
@@ -147,7 +148,7 @@ They skip with a clear message when no browser is available.
 | --- | --- | --- | --- |
 | 1 | Topology | 0–10 s | diamond topology from `scenarios/diamond-v1.json`; default route, alternate route, 10 Mbit/s s2–s4 bottleneck |
 | 2 | Conventional | 10–25 s | recorded trial replay at 4×: utilization trace with phase shading, static path, live-ticking phase goodput/loss/RTT |
-| 3 | Reactive | 25–45 s | both recorded trials at 3×: path switches at the recorded times, per-trial route-change counters (equal to the decision-log counts), 0.8/0.5 thresholds |
-| 4 | Comparison | 45–60 s | published measured congested-phase values, animated bars/counters, export-time verification chip |
+| 3 | Reactive | 25–45 s | both recorded trials at 3×: path switches at the recorded times, per-trial route-change counters (equal to the decision-log counts; published: 15 per trial) and a combined counter (published: 30), 0.8/0.5 thresholds |
+| 4 | Comparison | 45–60 s | published measured congested-phase values (counts per trial), reactive totals over both trials (30 route changes, 360 mid-trial flow mods), animated bars/counters, export-time verification chip |
 | 5 | Simulation | 60–75 s | SIMULATED banner; modeled reactive vs AdaptiveFlow: loss 15.10 % vs 7.75 %, route changes 58.48 vs 1.87, flow mods 702 vs 22; "96.8 % fewer modeled route changes" |
 | 6 | Takeaway | 75–80 s | "Better routing means knowing when to change paths and when to stay." — final frame held |

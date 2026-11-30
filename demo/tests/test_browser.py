@@ -283,6 +283,9 @@ class TestDemoInBrowser(unittest.TestCase):
             self.assertEqual(shown[(conv, "flow_mods_mid_trial")], "0")
             self.assertEqual(shown[(react, "flow_mods_mid_trial")], "180")
             self.assertEqual(len(shown), 10)
+            totals = page.locator("[data-role=published-totals]").inner_text()
+            self.assertIn("both trials combined: 30 route changes", totals)
+            self.assertIn("360 flow mods", totals)
         finally:
             context.close()
 

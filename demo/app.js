@@ -690,12 +690,12 @@ BUILDERS.reactive = function buildReactiveScene(root) {
 
   const counterPanel = el("div", "panel");
   counterPanel.style.cssText = "padding:22px 30px;";
-  const counterLabel = el("div", "panel-label", `Route changes \u2014 ${trials.length === 2 ? "both" : "all " + trials.length} reactive trials`);
+  const counterLabel = el("div", "panel-label", `Route changes \u2014 ${trials.length === 2 ? "both" : "all " + trials.length} reactive trials combined`);
   const counterValue = el("div");
   counterValue.style.cssText = "font-size:96px; font-weight:800; color:var(--react); font-variant-numeric:tabular-nums; margin-top:4px;";
   const counterNote = el("div");
   counterNote.style.cssText = "font-size:20px; color:var(--dim);";
-  counterNote.textContent = "sum of the recorded decision logs";
+  counterNote.textContent = "sum of the recorded decision logs; per-trial counts at right";
   counterPanel.append(counterLabel, counterValue, counterNote);
   left.append(counterPanel);
 
@@ -844,8 +844,8 @@ BUILDERS.comparison = function buildComparisonScene(root) {
     { key: "goodput_mbit_s", label: "Goodput (Mbit/s)", digits: 2 },
     { key: "loss_pct", label: "Packet loss (%)", digits: 2 },
     { key: "rtt_mean_ms", label: "Mean RTT (ms)", digits: 2 },
-    { key: "route_changes", label: "Route changes", digits: 0 },
-    { key: "flow_mods_mid_trial", label: "Mid-trial flow mods", digits: 0 },
+    { key: "route_changes", label: "Route changes per trial", digits: 0 },
+    { key: "flow_mods_mid_trial", label: "Mid-trial flow mods per trial", digits: 0 },
   ];
   const rows = metricDefs.map((def) => {
     const values = {
@@ -865,12 +865,12 @@ BUILDERS.comparison = function buildComparisonScene(root) {
       const line = el("div");
       line.style.cssText = "display:flex; align-items:center; gap:20px;";
       const track = el("div");
-      track.style.cssText = "flex: 0 0 900px; height:40px; border-radius:9px; background:rgba(255,255,255,0.05); position:relative; overflow:hidden;";
+      track.style.cssText = "flex: 0 0 900px; height:36px; border-radius:9px; background:rgba(255,255,255,0.05); position:relative; overflow:hidden;";
       const bar = el("div");
       bar.style.cssText = `height:100%; width:0%; border-radius:9px; background:${pid === POLICY_CONV ? C.conv : C.react}; box-shadow:0 0 24px ${pid === POLICY_CONV ? "rgba(77,163,255,0.35)" : "rgba(255,148,64,0.35)"};`;
       track.append(bar);
       const value = el("div");
-      value.style.cssText = `font-size:48px; line-height:1.08; font-weight:800; color:${pid === POLICY_CONV ? C.conv : C.react}; font-variant-numeric:tabular-nums; min-width:230px;`;
+      value.style.cssText = `font-size:44px; line-height:1.05; font-weight:800; color:${pid === POLICY_CONV ? C.conv : C.react}; font-variant-numeric:tabular-nums; min-width:230px;`;
       value.textContent = "0";
       value.dataset.role = "published-value";
       value.dataset.policy = pid;
@@ -886,7 +886,13 @@ BUILDERS.comparison = function buildComparisonScene(root) {
   inner.append(rowsBox);
 
   const chipRow = el("div");
-  chipRow.style.cssText = "display:flex; justify-content:flex-end; margin-top:14px;";
+  chipRow.style.cssText = "display:flex; justify-content:space-between; align-items:center; gap:24px; margin-top:14px;";
+  const reactPub = pub[POLICY_REACTIVE];
+  const totals = el("div");
+  totals.dataset.role = "published-totals";
+  totals.style.cssText = "font-size:24px; color:var(--muted); white-space:nowrap;";
+  totals.innerHTML = `Reactive totals, both trials combined: <b style="color:var(--react)">${fmt(reactPub.route_changes_total, 0)}</b> route changes \u00b7 <b style="color:var(--react)">${fmt(reactPub.flow_mods_mid_trial_total, 0)}</b> flow mods`;
+  chipRow.append(totals);
   const chip = el("div", "verify-chip pass");
   const cells = verif.comparison || [];
   const nPass = cells.filter((c) => c.status === "PASS").length;

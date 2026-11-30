@@ -46,7 +46,8 @@ the same seconds). Record the whole take in one pass, then trim.
   point eight utilization it switches to the alternate path; it only comes
   back below zero point five."
 - **~34–36 s** — "Watch the counters and the path: every switch is a real
-  decision from the recorded decision log."
+  decision from the recorded decision log. Each trial counts its own route
+  changes; the big number is both trials combined."
 - **~40 s (0:15)** — "It works — loss collapses — but it keeps reacting:
   the utilization bounces around the thresholds and the route flaps back
   and forth. Reacting is not the same as deciding."
@@ -60,7 +61,9 @@ the same seconds). Record the whole take in one pass, then trim.
   thirty-one point seven percent loss on the static path — and mean RTT
   falls from seven hundred seventy milliseconds to fifty-eight."
 - **~55 s (0:10)** — "But the cost is motion: fifteen route changes and one
-  hundred eighty mid-trial flow modifications, against none."
+  hundred eighty mid-trial flow modifications in each reactive trial — thirty
+  route changes and three hundred sixty modifications across both trials —
+  against none."
   *(Add only if the export printed all PASS: "Each of these values was
   checked against the recorded artifacts when the replay was exported.")*
 
