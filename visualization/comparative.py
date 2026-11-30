@@ -13,8 +13,8 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import math
 import os
+import textwrap
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
@@ -78,23 +78,27 @@ LIVE_MODE = "live-mininet"
 # Okabe-Ito colourblind-safe palette (contract 6.3).
 _COLOR_CONVENTIONAL = "#0072B2"   # blue
 _COLOR_REACTIVE = "#D55E00"       # vermillion
-_COLOR_NEUTRAL = "#000000"
 _COLOR_GREY = "#555555"
 _PHASE_SHADE_UNCONG = "#eeeeee"
 _PHASE_SHADE_CONG = "#f7f7f7"
 
 # Hatch / marker redundancy for greyscale printing (contract 6.3).
-_HATCH_CONVENTIONAL = "//"
-_HATCH_REACTIVE = "\\\\"
-_MARKER_CONVENTIONAL = "o"
-_MARKER_REACTIVE = "s"
+
+# Okabe-Ito colours for routes in the route-timeline (contract F4).
+_ROUTE_COLOR_DEFAULT = "#56B4E9"   # sky blue
+_ROUTE_COLOR_ALTERNATE = "#E69F00"  # orange
+
+# Trial-marker shapes cycled by trial index within a policy (F7).
+_TRIAL_MARKER_SHAPES = ["o", "^", "D", "s"]
 
 # Thresholds for the route-timeline utilization panel (contract 6.1).
 _HIGH_THRESHOLD = 0.8
 _LOW_THRESHOLD = 0.5
 
-_FIGSIZE_WIDE = (7.0, 4.2)
+_FIGSIZE_SINGLE = (7.0, 3.6)
 _FIGSIZE_COMBINED = (7.2, 5.6)
+
+# Bottom margin reserved for the wrapped footer (figure fraction).
 
 
 # ---------------------------------------------------------------------------
@@ -238,6 +242,17 @@ def _first_ping_epoch(path: Path) -> float:
         raise ComparativeInputError(
             f"ping.log {path!r} first line has no parseable epoch: {error}"
         ) from error
+
+
+def _pyplot():
+    """Import matplotlib.pyplot lazily and apply shared style."""
+    import matplotlib
+
+    matplotlib.use("Agg", force=False)
+    import matplotlib.pyplot as plt
+
+    style.apply_style()
+    return plt
 
 
 # ---------------------------------------------------------------------------
@@ -760,939 +775,657 @@ def metric_rows(dataset: ComparisonDataset) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
-# build_captions (contract section 5)
+# Captions and footer text (contract sections 5 and 6.2)
 # ---------------------------------------------------------------------------
+
+
+def _policy_trials(dataset: ComparisonDataset, policy_id: str) -> tuple[TrialArtifacts, ...]:
+    return tuple(dataset.trials.get(policy_id, ()))
+
+
+def _all_trials(dataset: ComparisonDataset) -> tuple[TrialArtifacts, ...]:
+    return tuple(t for pid in POLICY_ORDER for t in _policy_trials(dataset, pid))
+
+
+def _n_clause(dataset: ComparisonDataset) -> str:
+    """``N = 2 trials per policy (conventional: a, b; reactive: c, d)``."""
+    counts = [len(_policy_trials(dataset, pid)) for pid in POLICY_ORDER]
+    runs = "; ".join(
+        f"{POLICY_LABELS[pid].lower()}: "
+        + ", ".join(t.run_id for t in _policy_trials(dataset, pid))
+        for pid in POLICY_ORDER
+    )
+    if len(set(counts)) == 1:
+        head = f"N = {counts[0]} trial{'s' if counts[0] != 1 else ''} per policy"
+    else:
+        head = " and ".join(
+            f"{count} {POLICY_LABELS[pid].lower()}"
+            for pid, count in zip(POLICY_ORDER, counts)
+        )
+        head = f"N = {head} trials"
+    return f"{head} ({runs})"
+
+
+def _seed_clause(dataset: ComparisonDataset) -> str:
+    seeds = sorted({t.seed for t in _all_trials(dataset)})
+    label = "seed" if len(seeds) == 1 else "seeds"
+    return f"{label} {', '.join(str(s) for s in seeds)}"
+
+
+def _teardown_runs(dataset: ComparisonDataset) -> list[str]:
+    return [
+        t.run_id
+        for t in _all_trials(dataset)
+        if any(e.classification == "teardown" for e in t.telemetry_errors)
+    ]
+
+
+_READING_CLAUSE = (
+    "Bars are means; markers are individual trials; no statistical inference."
+)
+
+
+def _footer_lines(
+    dataset: ComparisonDataset, *, time_axis: bool, bars: bool = True
+) -> list[str]:
+    """Logical footer lines for one figure (wrapped later to the figure width)."""
+    lines = [f"{_n_clause(dataset)}; {_seed_clause(dataset)}."]
+    lines.append(
+        _READING_CLAUSE if bars
+        else "Each line and each route row is one trial; no statistical inference."
+    )
+    teardown = _teardown_runs(dataset)
+    if teardown:
+        lines.append(
+            "Teardown telemetry exception (missing telemetry after workload end) "
+            f"recorded in {', '.join(teardown)}; expected, does not affect measurements."
+        )
+    if time_axis:
+        lines.append(
+            "Time axis: seconds since trial start, estimated from the first probe "
+            "timestamp (error below one second)."
+        )
+    if dataset.issues:
+        lines.append(
+            "WARNING: rendered despite data-quality issues: " + "; ".join(dataset.issues)
+        )
+    if dataset.synthetic:
+        lines.append(style.CAVEAT_TEXT + " - not experimental results.")
+    return lines
+
+
+def _phase_of(trial: TrialArtifacts, elapsed_s: float) -> str | None:
+    for window in trial.phase_windows:
+        if window.start_s <= elapsed_s < window.end_s:
+            return window.phase_id
+    return None
+
+
+def _route_change_sentence(dataset: ComparisonDataset) -> str:
+    """Describe the reactive route changes strictly from the data."""
+    trials = _policy_trials(dataset, POLICY_REACTIVE)
+    if not trials:
+        return ""
+    counts = [len(t.route_changes) for t in trials]
+    if not any(counts):
+        return "No route change was recorded in the reactive trials."
+    per_trial = ", ".join(f"{c} in {t.run_id}" for t, c in zip(trials, counts))
+    phases: list[str] = []
+    outside = False
+    for trial in trials:
+        for change in trial.route_changes:
+            phase_id = _phase_of(trial, change.elapsed_s)
+            if phase_id is None:
+                outside = True
+            elif phase_id not in phases:
+                phases.append(phase_id)
+    where = [f"the {PHASE_LABELS.get(p, p).lower()} phase" for p in style.PHASE_ORDER if p in phases]
+    where += [f"the {p} phase" for p in phases if p not in style.PHASE_ORDER]
+    if outside:
+        where.append("the intervals between phases")
+    location = " and ".join(where)
+    sentence = f"Route changes per reactive trial: {per_trial}, all within {location}."
+    if any(c >= 2 for c in counts):
+        sentence += (
+            " Repeated changes within one trial show the reactive policy "
+            "oscillating between routes."
+        )
+    return sentence
+
+
+def _teardown_caption_sentence(dataset: ComparisonDataset) -> str:
+    runs = _teardown_runs(dataset)
+    if not runs:
+        return ""
+    return (
+        f"In {', '.join(runs)} the controller logged one missing-telemetry error "
+        "after the workload ended, when the emulated switches were removed during "
+        "teardown before the controller stopped; it does not affect the measurements."
+    )
 
 
 def build_captions(dataset: ComparisonDataset) -> dict[str, str]:
-    """Return one research-paper caption per figure key."""
-    n_conv = len(dataset.trials.get(POLICY_CONVENTIONAL, ()))
-    n_react = len(dataset.trials.get(POLICY_REACTIVE, ()))
+    """Return one research-paper caption per figure key.
 
-    conv_ids = [t.run_id for t in dataset.trials.get(POLICY_CONVENTIONAL, ())]
-    react_ids = [t.run_id for t in dataset.trials.get(POLICY_REACTIVE, ())]
-    all_ids = conv_ids + react_ids
-
-    seeds = sorted({
-        t.seed for t in dataset.trials.get(POLICY_CONVENTIONAL, ())
-        for t in dataset.trials.get(POLICY_REACTIVE, ())
-    })
-
-    footer = (
-        f"N = {n_conv} conventional + {n_react} reactive trials per policy "
-        f"({', '.join(all_ids)}); "
-        f"seeds: {', '.join(str(s) for s in seeds)}; "
-        "individual trials shown as markers; bars are means; "
-        "no statistical inference"
+    Captions describe what is plotted and state N; every number in them is
+    computed from ``dataset``.  They never rank the policies.
+    """
+    trial_count = max((len(_policy_trials(dataset, pid)) for pid in POLICY_ORDER), default=0)
+    reading = (
+        "Bars are means over trials and markers are the individual trials; "
+        f"{_n_clause(dataset)}, {_seed_clause(dataset)}. "
+        f"With so few trials (at most {trial_count} per policy) no statistical "
+        "inference is drawn."
     )
+    time_reading = (
+        f"Each line is one trial; {_n_clause(dataset)}, {_seed_clause(dataset)}. "
+        "No statistical inference is drawn. Time is seconds since trial start, "
+        "estimated from the first probe timestamp."
+    )
+    changes = _route_change_sentence(dataset)
+    teardown = _teardown_caption_sentence(dataset)
 
-    any_teardown = any(
-        "teardown" in note.lower() for note in dataset.notes
-    )
-    any_oscillation = any(
-        len(t.route_changes) > 0
-        for t in dataset.trials.get(POLICY_REACTIVE, ())
-    )
-    oscillation_clause = (
-        "The reactive policy oscillates between the two routes in the "
-        "congested phase." if any_oscillation else ""
-    )
-    teardown_clause = (
-        "A teardown telemetry exception (missing telemetry after workload "
-        "end) was recorded and is expected (contract section 4.2). "
-        if any_teardown else ""
-    )
+    def join(*parts: str) -> str:
+        return " ".join(p for p in parts if p)
 
-    captions: dict[str, str] = {}
-
-    captions["cmp-goodput"] = (
-        f"Aggregate goodput (Mbit/s) per workload phase for the conventional "
-        f"(static shortest-path) and reactive (congestion-aware) routing "
-        f"policies. Offered rate is shown as a reference marker per phase. "
-        f"{footer}."
-    )
-
-    captions["cmp-packet-loss"] = (
-        f"Aggregate packet loss (%) per workload phase for the conventional "
-        f"and reactive routing policies. "
-        f"{footer}."
-    )
-
-    captions["cmp-rtt"] = (
-        f"Probe round-trip time (ms): mean and 95th percentile, per workload "
-        f"phase, for the conventional and reactive routing policies. "
-        f"{footer}."
-    )
-
-    captions["cmp-bottleneck-utilization"] = (
-        f"Bottleneck-link utilization (ratio of capacity) per workload phase "
-        f"for the conventional and reactive routing policies; the dashed line "
-        f"marks full capacity (ratio = 1.0). "
-        f"{footer}."
-    )
-
-    captions["cmp-route-timeline"] = (
-        f"Reactive-policy route timeline: the active route over elapsed time "
-        f"for each reactive trial, with route-change markers and workload-phase "
-        f"shading. Bottleneck-link utilization over time is shown for every "
-        f"trial with the policy's high ({_HIGH_THRESHOLD}) and low "
-        f"({_LOW_THRESHOLD}) thresholds. "
-        f"{oscillation_clause} "
-        f"{footer}. "
-        f"{teardown_clause}"
-    )
-
-    captions["cmp-rule-overhead"] = (
-        f"Forwarding-rule overhead: initial rules installed and mid-trial "
-        f"flow-mod installs and removes per policy. "
-        f"{footer}."
-    )
-
-    captions["cmp-combined-four-panel"] = (
-        f"Four-panel comparison: (a) aggregate goodput, (b) aggregate packet "
-        f"loss, (c) mean and P95 probe RTT, and (d) bottleneck-link utilization "
-        f"over time with workload-phase shading and route-change markers, for "
-        f"the conventional and reactive routing policies. "
-        f"{oscillation_clause} "
-        f"{footer}. "
-        f"{teardown_clause}"
-    )
-
-    return captions
+    return {
+        "cmp-goodput": join(
+            "Aggregate UDP goodput (Mbit/s) in the uncongested and congested "
+            "workload phases under conventional (static shortest-path) and "
+            "reactive (congestion-aware) routing. The horizontal marks show the "
+            "offered rate of each phase.",
+            reading,
+        ),
+        "cmp-packet-loss": join(
+            "Aggregate packet loss (%) in the uncongested and congested workload "
+            "phases under conventional and reactive routing.",
+            reading,
+        ),
+        "cmp-rtt": join(
+            "Probe round-trip time (ms), mean and 95th percentile (P95), in the "
+            "uncongested and congested workload phases under conventional and "
+            "reactive routing.",
+            reading,
+        ),
+        "cmp-bottleneck-utilization": join(
+            "Utilization of the bottleneck link (ratio of link capacity) in the "
+            "uncongested and congested workload phases under conventional and "
+            "reactive routing. The dashed line marks capacity (ratio 1.0).",
+            reading,
+        ),
+        "cmp-route-timeline": join(
+            "Route-change timeline. Top: bottleneck-link utilization (ratio of "
+            "link capacity) over time for every trial, with the reactive "
+            f"policy's high ({_HIGH_THRESHOLD:g}) and low ({_LOW_THRESHOLD:g}) "
+            "thresholds. Bottom: the active route of each reactive trial; "
+            "triangles mark route changes. Shaded bands are the workload phases.",
+            changes,
+            time_reading,
+            teardown,
+        ),
+        "cmp-rule-overhead": join(
+            "Forwarding-rule overhead (flow-mod messages, count): rules installed "
+            "at start-up and flow-mod installs and removes issued during the "
+            "trial, under conventional and reactive routing.",
+            reading,
+        ),
+        "cmp-combined-four-panel": join(
+            "Conventional versus reactive routing. (a) Aggregate goodput (Mbit/s) "
+            "with the offered rate of each phase. (b) Aggregate packet loss (%). "
+            "(c) Mean and P95 probe round-trip time (ms). (d) Bottleneck-link "
+            "utilization (ratio of link capacity) over time for every trial, "
+            "with workload phases shaded and reactive route changes marked by "
+            "triangles.",
+            changes,
+            reading,
+            "In (d) each line is one trial and time is seconds since trial "
+            "start, estimated from the first probe timestamp.",
+            teardown,
+        ),
+    }
 
 
 # ---------------------------------------------------------------------------
-# Figure functions (contract section 6)
+# Figure layer (contract section 6)
 # ---------------------------------------------------------------------------
 
+_POLICY_COLORS = {POLICY_CONVENTIONAL: _COLOR_CONVENTIONAL, POLICY_REACTIVE: _COLOR_REACTIVE}
+_POLICY_HATCHES = {POLICY_CONVENTIONAL: "", POLICY_REACTIVE: "////"}
+_TRIAL_LINESTYLES = ("-", "--", ":", "-.")
+_BAR_WIDTH = 0.38
+_FOOTER_LINE_IN = style.FOOTER_SIZE * 1.3 / 72.0
 
-def _pyplot():
-    """Import matplotlib.pyplot lazily and apply shared style."""
-    import matplotlib
 
-    matplotlib.use("Agg", force=False)
-    import matplotlib.pyplot as plt
+def _wrap_footer(lines: Sequence[str], width_in: float) -> str:
+    # DejaVu Sans averages roughly 0.52 em per character.
+    chars = max(40, int((width_in - 0.3) * 72.0 / (style.FOOTER_SIZE * 0.52)))
+    return "\n".join(textwrap.fill(line, width=chars) for line in lines)
 
+
+def _new_figure(
+    dataset: ComparisonDataset, size: tuple[float, float], *,
+    time_axis: bool = False, bars: bool = True,
+):
+    """Create a constrained-layout figure with a reserved, wrapped footer band.
+
+    The figure is made taller by the footer height so the plot area keeps
+    ``size``; the layout engine is told to stay out of the footer band.
+    """
+    plt = _pyplot()
     style.apply_style()
-    return plt
+    footer = _wrap_footer(_footer_lines(dataset, time_axis=time_axis, bars=bars), size[0])
+    footer_in = (footer.count("\n") + 1) * _FOOTER_LINE_IN + 0.14
+    height = size[1] + footer_in
+    fig = plt.figure(figsize=(size[0], height), layout="constrained")
+    fig.get_layout_engine().set(rect=(0.0, footer_in / height, 1.0, 1.0 - footer_in / height))
+    fig.text(
+        0.02, 0.06 / height, footer,
+        ha="left", va="bottom", fontsize=style.FOOTER_SIZE, color=_COLOR_GREY,
+        linespacing=1.3,
+    )
+    return fig
 
 
-def _footer(dataset: ComparisonDataset, extra: str = "") -> str:
-    """Shared footer text for every figure."""
-    n_conv = len(dataset.trials.get(POLICY_CONVENTIONAL, ()))
-    n_react = len(dataset.trials.get(POLICY_REACTIVE, ()))
-    conv_ids = [t.run_id for t in dataset.trials.get(POLICY_CONVENTIONAL, ())]
-    react_ids = [t.run_id for t in dataset.trials.get(POLICY_REACTIVE, ())]
-    all_ids = conv_ids + react_ids
-    seeds = sorted({
-        t.seed for t in dataset.trials.get(POLICY_CONVENTIONAL, ())
-        for t in dataset.trials.get(POLICY_REACTIVE, ())
-    })
-    parts = [
-        f"N = {n_conv} conventional + {n_react} reactive trials per policy "
-        f"({', '.join(all_ids)})",
-        f"seeds: {', '.join(str(s) for s in seeds)}",
-        "individual trials shown as markers; bars are means; no statistical inference",
-    ]
-    if any("mid-trial" in issue for issue in dataset.issues):
-        parts.append("WARNING: mid-trial data-quality issues present")
-    text = "  |  ".join(parts)
-    if extra:
-        text += "\n" + extra
-    if dataset.synthetic:
-        text += f"\n{style.CAVEAT_TEXT}"
-    for note in dataset.notes:
-        text += f"\n{note}"
-    return text
+def _finish_axes(ax) -> None:
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
 
 
-def _add_footer(fig, text: str) -> None:
-    fig.text(0.5, 0.002, text, ha="center", va="bottom", fontsize=style.FOOTER_SIZE)
+def _trial_marker(index: int) -> str:
+    return _TRIAL_MARKER_SHAPES[index % len(_TRIAL_MARKER_SHAPES)]
 
 
-def _draw_bar_with_markers(
-    ax,
-    x_center: float,
-    width: float,
-    mean_val: float | None,
-    values: list[float | None],
-    color: str,
-    hatch: str,
-    marker: str,
-    scale: float = 1.0,
-    label_policy: str | None = None,
-) -> None:
-    """Draw a mean bar (with hatch) and one marker per non-None trial value."""
-    if mean_val is not None and not math.isnan(mean_val):
-        ax.bar(
-            x_center, mean_val * scale, width,
-            color=color, hatch=hatch, edgecolor=color,
-            linewidth=0.8, zorder=2, label=label_policy,
-        )
-    for v in values:
-        if v is None:
-            continue
-        ax.scatter(
-            x_center, v * scale,
-            marker=marker, s=55, color=color, edgecolors="black",
-            linewidths=0.5, zorder=4,
-        )
-
-
-def _draw_n_a(
-    ax, x_positions: list[float], values: list[float | None],
-    y_hint: float | None = None,
-) -> None:
-    """Annotate missing values as italic 'n/a'."""
-    y_min, y_max = ax.get_ylim()
-    y_pos = y_hint if y_hint is not None else max(y_min * 0.03, 0.02)
-    for x, v in zip(x_positions, values):
-        if v is None:
-            ax.text(x, y_pos, "n/a", ha="center", va="bottom",
-                    fontsize=style.FOOTER_SIZE, color=_COLOR_GREY,
-                    style="italic", zorder=5)
-
-
-# --- cmp-goodput ---------------------------------------------------------
-
-
-def figure_cmp_goodput(
-    dataset: ComparisonDataset, *, title: str | None = None
-) -> "Figure":
-    plt = _pyplot()
-    fig, ax = plt.subplots(figsize=_FIGSIZE_WIDE)
-
-    rows = {
-        (r["phase_id"], r["policy_id"]): r
-        for r in metric_rows(dataset)
-        if r["metric"] == "goodput"
-    }
-    offered = {
-        (r["phase_id"], r["policy_id"]): r
-        for r in metric_rows(dataset)
-        if r["metric"] == "offered_rate"
-    }
-
-    phases = ["uncongested", "congested"]
-    x = {p: i for i, p in enumerate(phases)}
-    width = 0.32
-
-    for phase_id in phases:
-        for policy_id in POLICY_ORDER:
-            row = rows[(phase_id, policy_id)]
-            ox = x[phase_id]
-            if policy_id == POLICY_CONVENTIONAL:
-                bx = ox - width / 2
-                color = _COLOR_CONVENTIONAL
-                hatch = _HATCH_CONVENTIONAL
-                marker = _MARKER_CONVENTIONAL
-            else:
-                bx = ox + width / 2
-                color = _COLOR_REACTIVE
-                hatch = _HATCH_REACTIVE
-                marker = _MARKER_REACTIVE
-
-            _draw_bar_with_markers(
-                ax, bx, width, row["mean"], row["values"],
-                color, hatch, marker,
-                label_policy=POLICY_LABELS[policy_id]
-                if phase_id == "uncongested" and policy_id == POLICY_CONVENTIONAL
-                else None,
-            )
-
-            # Offered-rate reference line.
-            orow = offered.get((phase_id, policy_id))
-            if orow and orow["mean"] is not None:
-                ax.hlines(
-                    orow["mean"], bx - width / 4, bx + width / 4,
-                    colors=_COLOR_GREY, linestyles="--", linewidth=1.2,
-                    zorder=3,
-                    label="Offered rate (ref)"
-                    if phase_id == "uncongested"
-                    and policy_id == POLICY_CONVENTIONAL
-                    else "_nolegend_",
-                )
-                ax.scatter(
-                    [bx], [orow["mean"]],
-                    marker="D", s=32, color=_COLOR_GREY,
-                    edgecolors="black", linewidths=0.4, zorder=4,
-                    label="__nolegend__",
-                )
-
-    # Annotate missing individual trial values as "n/a".
-    na_x: list[float] = []
-    na_vals: list[float | None] = []
-    for phase_id in phases:
-        for policy_id in POLICY_ORDER:
-            row = rows[(phase_id, policy_id)]
-            ox = x[phase_id]
-            bx = ox - width / 2 if policy_id == POLICY_CONVENTIONAL else ox + width / 2
-            for v in row["values"]:
-                na_x.append(bx)
-                na_vals.append(v)
-    _draw_n_a(ax, na_x, na_vals)
-
-    ax.set_xticks(range(len(phases)))
-    ax.set_xticklabels([PHASE_LABELS[p] for p in phases])
-    ax.set_xlabel("Workload phase")
-    ax.set_ylabel("Goodput (Mbit/s)")
-    ax.set_title(title or "Aggregate goodput per phase")
-
-    from matplotlib.patches import Patch
+def _legend_handles(dataset: ComparisonDataset, *, bars: bool = True, extra: Sequence[Any] = ()):
     from matplotlib.lines import Line2D
-    legend_handles = [
-        Patch(facecolor=_COLOR_CONVENTIONAL, hatch=_HATCH_CONVENTIONAL,
-              edgecolor=_COLOR_CONVENTIONAL, label="Conventional"),
-        Patch(facecolor=_COLOR_REACTIVE, hatch=_HATCH_REACTIVE,
-              edgecolor=_COLOR_REACTIVE, label="Reactive"),
-        Line2D([0], [0], marker="D", color=_COLOR_GREY, markerfacecolor=_COLOR_GREY,
-               markersize=6, linestyle="None", label="Offered rate (ref)"),
-    ]
-    ax.legend(handles=legend_handles, loc="upper left", framealpha=0.9,
-              fontsize=style.LEGEND_SIZE)
+    from matplotlib.patches import Patch
 
-    _add_footer(fig, _footer(dataset))
-    return fig
-
-
-# --- cmp-packet-loss ------------------------------------------------------
-
-
-def figure_cmp_packet_loss(
-    dataset: ComparisonDataset, *, title: str | None = None
-) -> "Figure":
-    plt = _pyplot()
-    fig, ax = plt.subplots(figsize=_FIGSIZE_WIDE)
-
-    rows = {
-        (r["phase_id"], r["policy_id"]): r
-        for r in metric_rows(dataset)
-        if r["metric"] == "packet_loss"
-    }
-
-    phases = ["uncongested", "congested"]
-    x = {p: i for i, p in enumerate(phases)}
-    width = 0.32
-
-    for phase_id in phases:
-        for policy_id in POLICY_ORDER:
-            row = rows[(phase_id, policy_id)]
-            ox = x[phase_id]
-            if policy_id == POLICY_CONVENTIONAL:
-                bx = ox - width / 2
-                color = _COLOR_CONVENTIONAL
-                hatch = _HATCH_CONVENTIONAL
-                marker = _MARKER_CONVENTIONAL
-            else:
-                bx = ox + width / 2
-                color = _COLOR_REACTIVE
-                hatch = _HATCH_REACTIVE
-                marker = _MARKER_REACTIVE
-
-            _draw_bar_with_markers(
-                ax, bx, width, row["mean"], row["values"],
-                color, hatch, marker,
-                label_policy=POLICY_LABELS[policy_id]
-                if phase_id == "uncongested" else None,
+    handles: list[Any] = []
+    if bars:
+        for pid in POLICY_ORDER:
+            handles.append(
+                Patch(facecolor=_POLICY_COLORS[pid], edgecolor="black", linewidth=0.6,
+                      hatch=_POLICY_HATCHES[pid], label=POLICY_LABELS[pid])
             )
+        most = max((len(_policy_trials(dataset, pid)) for pid in POLICY_ORDER), default=0)
+        for index in range(most):
+            handles.append(
+                Line2D([], [], linestyle="none", marker=_trial_marker(index),
+                       markerfacecolor="white", markeredgecolor="black", markersize=5,
+                       label=f"Trial {index + 1}")
+            )
+    handles.extend(extra)
+    return handles
 
-    # Annotate missing individual trial values as "n/a".
-    na_x: list[float] = []
-    na_vals: list[float | None] = []
-    for phase_id in phases:
-        for policy_id in POLICY_ORDER:
-            row = rows[(phase_id, policy_id)]
-            ox = x[phase_id]
-            bx = ox - width / 2 if policy_id == POLICY_CONVENTIONAL else ox + width / 2
-            for v in row["values"]:
-                na_x.append(bx)
-                na_vals.append(v)
-    _draw_n_a(ax, na_x, na_vals)
 
-    ax.set_xticks(range(len(phases)))
-    ax.set_xticklabels([PHASE_LABELS[p] for p in phases])
-    ax.set_xlabel("Workload phase")
-    ax.set_ylabel("Packet loss (%)")
-    ax.set_title(title or "Aggregate packet loss per phase")
-
-    from matplotlib.patches import Patch
-    ax.legend(
-        handles=[
-            Patch(facecolor=_COLOR_CONVENTIONAL, hatch=_HATCH_CONVENTIONAL,
-                  edgecolor=_COLOR_CONVENTIONAL, label="Conventional"),
-            Patch(facecolor=_COLOR_REACTIVE, hatch=_HATCH_REACTIVE,
-                  edgecolor=_COLOR_REACTIVE, label="Reactive"),
-        ],
-        loc="upper left", framealpha=0.9, fontsize=style.LEGEND_SIZE,
+def _figure_legend(fig, handles: Sequence[Any], ncol: int | None = None) -> None:
+    fig.legend(
+        handles=list(handles), loc="outside upper center",
+        ncol=ncol or min(len(handles), 5), frameon=False,
+        fontsize=style.LEGEND_SIZE, handlelength=1.8, columnspacing=1.4,
     )
 
-    _add_footer(fig, _footer(dataset))
-    return fig
+
+def _bar_positions(group_index: int, policy_index: int) -> float:
+    return group_index + (policy_index - 0.5) * _BAR_WIDTH
 
 
-# --- cmp-rtt --------------------------------------------------------------
+def _draw_policy_bar(ax, x: float, values: Sequence[float | None], policy_id: str,
+                     *, value_format: str | None = None) -> None:
+    """One mean bar with every individual trial value as its own marker."""
+    present = [v for v in values if v is not None]
+    if not present:
+        ax.annotate("n/a", (x, 0.0), xytext=(0, 3), textcoords="offset points",
+                    ha="center", va="bottom", fontsize=style.TICK_SIZE, color=_COLOR_GREY)
+        return
+    mean = sum(present) / len(present)
+    ax.bar(x, mean, width=_BAR_WIDTH, color=_POLICY_COLORS[policy_id],
+           edgecolor="black", linewidth=0.6, hatch=_POLICY_HATCHES[policy_id], zorder=2)
+    count = len(values)
+    for index, value in enumerate(values):
+        offset = (index - (count - 1) / 2.0) * _BAR_WIDTH * 0.36
+        if value is None:
+            continue
+        ax.plot([x + offset], [value], linestyle="none", marker=_trial_marker(index),
+                markerfacecolor="white", markeredgecolor="black", markeredgewidth=0.8,
+                markersize=5, zorder=4, clip_on=False)
+    missing = [index + 1 for index, value in enumerate(values) if value is None]
+    if missing:
+        # A missing trial value is never drawn as zero: say so on the bar.
+        ax.annotate("n/a: trial " + ", ".join(str(i) for i in missing), (x, max(present)),
+                    xytext=(0, 6), textcoords="offset points", ha="center", va="bottom",
+                    fontsize=style.TICK_SIZE - 1, color=_COLOR_GREY)
+    if value_format is not None:
+        ax.annotate(value_format.format(mean), (x, max(present)), xytext=(0, 5),
+                    textcoords="offset points", ha="center", va="bottom",
+                    fontsize=style.TICK_SIZE)
 
 
-def figure_cmp_rtt(
-    dataset: ComparisonDataset, *, title: str | None = None
-) -> "Figure":
-    plt = _pyplot()
-    fig, axes = plt.subplots(1, 2, figsize=(7.5, 4.2))
+def _rows_by_key(dataset: ComparisonDataset) -> dict[tuple[str, str, str], dict]:
+    return {(r["metric"], r["phase_id"], r["policy_id"]): r for r in metric_rows(dataset)}
 
-    rows = {
-        (r["metric"], r["phase_id"], r["policy_id"]): r
-        for r in metric_rows(dataset)
-    }
 
-    phases = ["uncongested", "congested"]
-    x = {p: i for i, p in enumerate(phases)}
-    width = 0.32
+def _phase_bar_panel(ax, dataset: ComparisonDataset, metrics: Sequence[tuple[str, str]],
+                     ylabel: str) -> float:
+    """Grouped bars: one group per (phase, metric), one bar per policy.
 
-    for ax_i, metric in enumerate(("rtt_mean", "rtt_p95")):
-        ax = axes[ax_i]
-        for phase_id in phases:
-            for policy_id in POLICY_ORDER:
+    ``metrics`` is a sequence of ``(metric, short label)``.  With a single
+    metric the tick label is the phase name; with several, ticks carry the
+    short metric label and the phase names sit on a second label row.
+    Returns the y-axis upper limit it set.
+    """
+    rows = _rows_by_key(dataset)
+    labels: list[str] = []
+    centres: list[float] = []
+    highest = 0.0
+    group = 0
+    for phase_id in style.PHASE_ORDER:
+        first = group
+        for metric, short in metrics:
+            for policy_index, policy_id in enumerate(POLICY_ORDER):
                 row = rows[(metric, phase_id, policy_id)]
-                ox = x[phase_id]
-                if policy_id == POLICY_CONVENTIONAL:
-                    bx = ox - width / 2
-                    color = _COLOR_CONVENTIONAL
-                    hatch = _HATCH_CONVENTIONAL
-                    marker = _MARKER_CONVENTIONAL
-                    label_p = (
-                        POLICY_LABELS[policy_id]
-                        if phase_id == "uncongested" and metric == "rtt_mean"
-                        else None
-                    )
-                else:
-                    bx = ox + width / 2
-                    color = _COLOR_REACTIVE
-                    hatch = _HATCH_REACTIVE
-                    marker = _MARKER_REACTIVE
-                    label_p = None
+                _draw_policy_bar(ax, _bar_positions(group, policy_index), row["values"], policy_id)
+                highest = max([highest] + [v for v in row["values"] if v is not None])
+            labels.append(short or PHASE_LABELS[phase_id])
+            group += 1
+        centres.append((first + group - 1) / 2.0)
+    ax.set_xticks(range(group))
+    ax.set_xticklabels(labels)
+    ax.set_xlim(-0.6, group - 0.4)
+    if len(metrics) > 1:
+        phase_axis = ax.secondary_xaxis(-0.11)
+        phase_axis.set_xticks(centres)
+        phase_axis.set_xticklabels([PHASE_LABELS[p] for p in style.PHASE_ORDER])
+        phase_axis.tick_params(axis="x", length=0)
+        phase_axis.spines["bottom"].set_visible(False)
+    top = highest * 1.12 if highest > 0 else 1.0
+    ax.set_ylabel(ylabel)
+    ax.set_ylim(0.0, top)
+    ax.tick_params(axis="x", length=0)
+    _finish_axes(ax)
+    return top
 
-                _draw_bar_with_markers(
-                    ax, bx, width, row["mean"], row["values"],
-                    color, hatch, marker, label_policy=label_p,
-                )
 
-        ax.set_xticks(range(len(phases)))
-        ax.set_xticklabels([PHASE_LABELS[p] for p in phases])
-        ax.set_xlabel("Workload phase")
-        ax.set_ylabel("RTT (ms)")
-        ax.set_title("Mean RTT" if metric == "rtt_mean" else "P95 RTT")
+def _draw_offered_rate(ax, dataset: ComparisonDataset) -> Any:
+    """Offered rate of each phase as a short horizontal reference mark."""
+    rows = _rows_by_key(dataset)
+    handle = None
+    for group, phase_id in enumerate(style.PHASE_ORDER):
+        values = [
+            v for pid in POLICY_ORDER
+            for v in rows[("offered_rate", phase_id, pid)]["values"] if v is not None
+        ]
+        for value in sorted(set(values)):
+            (handle,) = ax.plot(
+                [group - _BAR_WIDTH * 1.15, group + _BAR_WIDTH * 1.15], [value, value],
+                color="black", linewidth=1.2, linestyle=(0, (4, 2)), zorder=3,
+                label="Offered rate",
+            )
+            ax.set_ylim(top=max(ax.get_ylim()[1], value * 1.08))
+    return handle
 
-    from matplotlib.patches import Patch
-    axes[0].legend(
-        handles=[
-            Patch(facecolor=_COLOR_CONVENTIONAL, hatch=_HATCH_CONVENTIONAL,
-                  edgecolor=_COLOR_CONVENTIONAL, label="Conventional"),
-            Patch(facecolor=_COLOR_REACTIVE, hatch=_HATCH_REACTIVE,
-                  edgecolor=_COLOR_REACTIVE, label="Reactive"),
-        ],
-        loc="upper left", framealpha=0.9, fontsize=style.LEGEND_SIZE,
-    )
 
-    fig.suptitle(title or "Probe RTT per phase (mean and P95)")
-    _add_footer(fig, _footer(dataset))
+def _set_title(fig, title: str | None) -> None:
+    if title:
+        fig.suptitle(title, fontsize=style.TITLE_SIZE)
+
+
+def figure_cmp_goodput(dataset: ComparisonDataset, *, title: str | None = None) -> "Figure":
+    """Aggregate goodput per phase and policy, with the offered rate marked."""
+    fig = _new_figure(dataset, _FIGSIZE_SINGLE)
+    ax = fig.subplots()
+    _phase_bar_panel(ax, dataset, [("goodput", "")], "Aggregate goodput (Mbit/s)")
+    offered = _draw_offered_rate(ax, dataset)
+    ax.set_xlabel("Workload phase")
+    _figure_legend(fig, _legend_handles(dataset, extra=[offered] if offered else []))
+    _set_title(fig, title)
     return fig
 
 
-# --- cmp-bottleneck-utilization ------------------------------------------
+def figure_cmp_packet_loss(dataset: ComparisonDataset, *, title: str | None = None) -> "Figure":
+    """Aggregate packet loss per phase and policy."""
+    fig = _new_figure(dataset, _FIGSIZE_SINGLE)
+    ax = fig.subplots()
+    _phase_bar_panel(ax, dataset, [("packet_loss", "")], "Aggregate packet loss (%)")
+    ax.set_xlabel("Workload phase")
+    _figure_legend(fig, _legend_handles(dataset))
+    _set_title(fig, title)
+    return fig
+
+
+def figure_cmp_rtt(dataset: ComparisonDataset, *, title: str | None = None) -> "Figure":
+    """Mean and P95 probe RTT per phase and policy (shared y axis)."""
+    fig = _new_figure(dataset, _FIGSIZE_SINGLE)
+    axes = fig.subplots(1, 2, sharey=True)
+    tops = []
+    for ax, (metric, label) in zip(axes, (("rtt_mean", "Mean RTT"), ("rtt_p95", "P95 RTT"))):
+        tops.append(_phase_bar_panel(ax, dataset, [(metric, "")], "Probe RTT (ms)"))
+        ax.set_title(label, fontsize=style.LABEL_SIZE, loc="left")
+        ax.set_xlabel("Workload phase")
+    axes[0].set_ylim(0.0, max(tops))  # shared axis: both panels on one scale
+    axes[1].set_ylabel("")
+    _figure_legend(fig, _legend_handles(dataset))
+    _set_title(fig, title)
+    return fig
 
 
 def figure_cmp_bottleneck_utilization(
     dataset: ComparisonDataset, *, title: str | None = None
 ) -> "Figure":
-    plt = _pyplot()
-    fig, ax = plt.subplots(figsize=_FIGSIZE_WIDE)
-
-    rows = {
-        (r["phase_id"], r["policy_id"]): r
-        for r in metric_rows(dataset)
-        if r["metric"] == "bottleneck_utilization"
-    }
-
-    phases = ["uncongested", "congested"]
-    x = {p: i for i, p in enumerate(phases)}
-    width = 0.32
-
-    for phase_id in phases:
-        for policy_id in POLICY_ORDER:
-            row = rows[(phase_id, policy_id)]
-            ox = x[phase_id]
-            if policy_id == POLICY_CONVENTIONAL:
-                bx = ox - width / 2
-                color = _COLOR_CONVENTIONAL
-                hatch = _HATCH_CONVENTIONAL
-                marker = _MARKER_CONVENTIONAL
-                label_p = (
-                    POLICY_LABELS[policy_id]
-                    if phase_id == "uncongested" else None
-                )
-            else:
-                bx = ox + width / 2
-                color = _COLOR_REACTIVE
-                hatch = _HATCH_REACTIVE
-                marker = _MARKER_REACTIVE
-                label_p = None
-
-            _draw_bar_with_markers(
-                ax, bx, width, row["mean"], row["values"],
-                color, hatch, marker, label_policy=label_p,
-            )
-
-    # Capacity line.
-    ax.axhline(1.0, color=_COLOR_GREY, linestyle=":", linewidth=1.4, zorder=3)
-    ax.text(
-        len(phases) - 0.42, 1.0, " full capacity (1.0)", va="bottom",
-        ha="right", fontsize=style.FOOTER_SIZE, color=_COLOR_GREY,
+    """Bottleneck-link utilization per phase and policy, with the capacity line."""
+    fig = _new_figure(dataset, _FIGSIZE_SINGLE)
+    ax = fig.subplots()
+    link = _all_trials(dataset)[0].bottleneck_link_id
+    _phase_bar_panel(
+        ax, dataset, [("bottleneck_utilization", "")],
+        f"Bottleneck utilization, link {link} (ratio of capacity)",
     )
-
-    # Annotate missing individual trial values as "n/a".
-    na_x: list[float] = []
-    na_vals: list[float | None] = []
-    for phase_id in phases:
-        for policy_id in POLICY_ORDER:
-            row = rows[(phase_id, policy_id)]
-            ox = x[phase_id]
-            bx = ox - width / 2 if policy_id == POLICY_CONVENTIONAL else ox + width / 2
-            for v in row["values"]:
-                na_x.append(bx)
-                na_vals.append(v)
-    _draw_n_a(ax, na_x, na_vals)
-
-    ax.set_xticks(range(len(phases)))
-    ax.set_xticklabels([PHASE_LABELS[p] for p in phases])
+    capacity = ax.axhline(1.0, color="black", linewidth=1.0, linestyle="--", zorder=3,
+                          label="Capacity (1.0)")
+    ax.set_ylim(top=max(ax.get_ylim()[1], 1.12))
     ax.set_xlabel("Workload phase")
-    ax.set_ylabel("Bottleneck utilization (ratio)")
-    ax.set_title(title or "Bottleneck-link utilization per phase")
-
-    from matplotlib.patches import Patch
-    from matplotlib.lines import Line2D
-    ax.legend(
-        handles=[
-            Patch(facecolor=_COLOR_CONVENTIONAL, hatch=_HATCH_CONVENTIONAL,
-                  edgecolor=_COLOR_CONVENTIONAL, label="Conventional"),
-            Patch(facecolor=_COLOR_REACTIVE, hatch=_HATCH_REACTIVE,
-                  edgecolor=_COLOR_REACTIVE, label="Reactive"),
-            Line2D([0], [0], color=_COLOR_GREY, linestyle=":",
-                   linewidth=1.4, label="Full capacity (1.0)"),
-        ],
-        loc="upper left", framealpha=0.9, fontsize=style.LEGEND_SIZE,
-    )
-
-    _add_footer(fig, _footer(dataset))
+    _figure_legend(fig, _legend_handles(dataset, extra=[capacity]))
+    _set_title(fig, title)
     return fig
 
 
-# --- cmp-route-timeline --------------------------------------------------
+# -- time-axis helpers --------------------------------------------------------
 
 
-def figure_cmp_route_timeline(
-    dataset: ComparisonDataset, *, title: str | None = None
-) -> "Figure":
-    plt = _pyplot()
-    fig, (ax_util, ax_route) = plt.subplots(
-        2, 1, figsize=(7.5, 5.6), sharex=True,
-        gridspec_kw={"height_ratios": [2, 1]},
-    )
+def _shade_phases(ax, trial: TrialArtifacts, *, labels: bool, suffix: str = " phase") -> None:
+    for index, window in enumerate(trial.phase_windows):
+        ax.axvspan(window.start_s, window.end_s,
+                   color=_PHASE_SHADE_UNCONG if index % 2 == 0 else _PHASE_SHADE_CONG,
+                   zorder=0, linewidth=0)
+        if labels:
+            ax.text((window.start_s + window.end_s) / 2.0, 1.0,
+                    PHASE_LABELS.get(window.phase_id, window.phase_id) + suffix,
+                    transform=ax.get_xaxis_transform(), ha="center", va="bottom",
+                    fontsize=style.TICK_SIZE, color=_COLOR_GREY)
 
-    react_trials = dataset.trials.get(POLICY_REACTIVE, ())
-    conv_trials = dataset.trials.get(POLICY_CONVENTIONAL, ())
 
-    trial_duration = 60.0
-    for t in conv_trials + react_trials:
-        if t.trial_duration_s > trial_duration:
-            trial_duration = t.trial_duration_s
-
-    # Phase windows from first reactive trial, else conventional.
-    phase_windows = list(react_trials[0].phase_windows) if react_trials else []
-    if not phase_windows and conv_trials:
-        phase_windows = list(conv_trials[0].phase_windows)
-
-    for a in (ax_util, ax_route):
-        a.set_xlim(0, trial_duration)
-
-    # Phase shading + labels.
-    for pw in phase_windows:
-        shade = _PHASE_SHADE_UNCONG if pw.phase_id == "uncongested" else _PHASE_SHADE_CONG
-        for a in (ax_util, ax_route):
-            a.axvspan(pw.start_s, pw.end_s, color=shade, alpha=0.65, zorder=0)
-        mid = (pw.start_s + pw.end_s) / 2.0
-        ax_util.text(
-            mid, 1.0, PHASE_LABELS[pw.phase_id],
-            ha="center", va="bottom", fontsize=style.FOOTER_SIZE,
-            color=_COLOR_GREY, zorder=5,
-        )
-        ax_route.text(
-            mid, 0.85, PHASE_LABELS[pw.phase_id],
-            ha="center", va="bottom", fontsize=style.FOOTER_SIZE,
-            color=_COLOR_GREY, zorder=5,
-        )
-
-    # --- Utilization panel ---
-    for trial in react_trials:
-        samples = trial.bottleneck_utilization
-        if not samples:
-            continue
-        xs = [s.elapsed_s for s in samples]
-        ys = [s.utilization_ratio for s in samples]
-        ax_util.plot(xs, ys, color=_COLOR_REACTIVE, linewidth=1.0,
-                     alpha=0.75, zorder=3,
-                     label=f"{trial.run_id}" if trial is react_trials[0] else None)
-        for s in samples:
-            ax_util.scatter([s.elapsed_s], [s.utilization_ratio],
-                            marker=".", color=_COLOR_REACTIVE, s=8,
-                            alpha=0.5, zorder=4)
-
-    ax_util.axhline(
-        _HIGH_THRESHOLD, color=_COLOR_GREY, linestyle="--", linewidth=1.1,
-        zorder=2,
-        label=f"High threshold ({_HIGH_THRESHOLD})",
-    )
-    ax_util.axhline(
-        _LOW_THRESHOLD, color=_COLOR_GREY, linestyle=":", linewidth=1.1,
-        zorder=2,
-        label=f"Low threshold ({_LOW_THRESHOLD})",
-    )
-    ax_util.set_ylabel("Bottleneck utilization (ratio)")
-    ax_util.set_ylim(0, 1.15)
-
-    # --- Route timeline panel ---
-    for trial_idx, trial in enumerate(react_trials):
-        row_y = 0.0
-        ax_route.axhline(row_y, color=_COLOR_GREY, linewidth=0.7, zorder=1)
-
-        # Route segments as broken bars.
-        for seg in trial.route_segments:
-            ax_route.barh(
-                row_y, seg.end_s - seg.start_s,
-                left=seg.start_s, height=0.26,
-                color=_COLOR_REACTIVE, hatch=_HATCH_REACTIVE,
-                edgecolor=_COLOR_REACTIVE, alpha=0.55, zorder=2,
-                label=trial.run_id if trial_idx == 0 else None,
-            )
-
-        # Route-change markers (visible to _marker_points).
-        for rc in trial.route_changes:
-            ax_route.scatter(
-                [rc.elapsed_s], [row_y],
-                marker="v", s=85, color=_COLOR_REACTIVE,
-                edgecolors="black", linewidths=0.5, zorder=5,
-                label="Route change" if (
-                    trial_idx == 0 and rc is trial.route_changes[0]
-                ) else None,
-            )
-
-    ax_route.set_xlabel("Elapsed time (s)")
-    ax_route.set_ylabel("")
-    ax_route.set_yticks([])
-    ax_route.set_ylim(-0.7, 0.7)
-
-    # Combined legend (util panel).
-    from matplotlib.patches import Patch
+def _draw_utilization_series(
+    ax, dataset: ComparisonDataset, *, change_markers: bool, phase_suffix: str = " phase"
+) -> list[Any]:
+    """Bottleneck utilization over time for every trial; returns legend handles."""
     from matplotlib.lines import Line2D
-    ax_util.legend(
-        handles=[
-            Patch(facecolor=_COLOR_REACTIVE, hatch=_HATCH_REACTIVE,
-                  edgecolor=_COLOR_REACTIVE, alpha=0.55, label="Reactive route"),
-            Line2D([0], [0], color=_COLOR_GREY, linestyle="--", linewidth=1.1,
-                   label=f"High threshold ({_HIGH_THRESHOLD})"),
-            Line2D([0], [0], color=_COLOR_GREY, linestyle=":", linewidth=1.1,
-                   label=f"Low threshold ({_LOW_THRESHOLD})"),
-            Line2D([0], [0], marker="v", color=_COLOR_REACTIVE,
-                   markerfacecolor=_COLOR_REACTIVE, markersize=8,
-                   markeredgecolor="black", linewidth=0, label="Route change"),
-        ],
-        loc="upper left", framealpha=0.9, fontsize=style.LEGEND_SIZE, ncol=2,
-    )
 
-    fig.suptitle(title or "Reactive policy route timeline and bottleneck utilization")
-    _add_footer(fig, _footer(dataset, extra="Phase shading: uncongested / congested."))
-    return fig
-
-
-# --- cmp-rule-overhead ---------------------------------------------------.
-
-
-def figure_cmp_rule_overhead(
-    dataset: ComparisonDataset, *, title: str | None = None
-) -> "Figure":
-    plt = _pyplot()
-    fig, ax = plt.subplots(figsize=_FIGSIZE_WIDE)
-
-    xc_map = {POLICY_CONVENTIONAL: 0.0, POLICY_REACTIVE: 1.0}
-
+    reference = _all_trials(dataset)[0]
+    _shade_phases(ax, reference, labels=True, suffix=phase_suffix)
+    top = 1.0
+    handles: list[Any] = []
     for policy_id in POLICY_ORDER:
-        trials = dataset.trials.get(policy_id, ())
-        if not trials:
-            continue
-        color = _COLOR_CONVENTIONAL if policy_id == POLICY_CONVENTIONAL else _COLOR_REACTIVE
-        hatch = _HATCH_CONVENTIONAL if policy_id == POLICY_CONVENTIONAL else _HATCH_REACTIVE
-        marker = _MARKER_CONVENTIONAL if policy_id == POLICY_CONVENTIONAL else _MARKER_REACTIVE
-        xc = xc_map[policy_id]
+        for index, trial in enumerate(_policy_trials(dataset, policy_id)):
+            xs = [s.elapsed_s for s in trial.bottleneck_utilization]
+            ys = [s.utilization_ratio for s in trial.bottleneck_utilization]
+            if ys:
+                top = max(top, max(ys))
+            style_ = _TRIAL_LINESTYLES[index % len(_TRIAL_LINESTYLES)]
+            ax.plot(xs, ys, color=_POLICY_COLORS[policy_id], linestyle=style_,
+                    linewidth=1.3, zorder=3)
+            handles.append(Line2D([], [], color=_POLICY_COLORS[policy_id], linestyle=style_,
+                                  linewidth=1.3,
+                                  label=f"{POLICY_LABELS[policy_id]}, trial {index + 1}"))
+    ax.axhline(_HIGH_THRESHOLD, color=_COLOR_GREY, linewidth=0.9, linestyle="--", zorder=2)
+    ax.axhline(_LOW_THRESHOLD, color=_COLOR_GREY, linewidth=0.9, linestyle=":", zorder=2)
+    handles.append(Line2D([], [], color=_COLOR_GREY, linewidth=0.9, linestyle="--",
+                          label=f"High threshold ({_HIGH_THRESHOLD:g})"))
+    handles.append(Line2D([], [], color=_COLOR_GREY, linewidth=0.9, linestyle=":",
+                          label=f"Low threshold ({_LOW_THRESHOLD:g})"))
+    ax.set_ylim(0.0, top * 1.08)
+    if change_markers:
+        drawn = False
+        for index, trial in enumerate(_policy_trials(dataset, POLICY_REACTIVE)):
+            for change in trial.route_changes:
+                ax.plot([change.elapsed_s], [top * 1.03], linestyle="none",
+                        marker="v", markersize=5, markeredgecolor="black",
+                        markeredgewidth=0.6,
+                        markerfacecolor=_COLOR_REACTIVE if index % 2 == 0 else "white",
+                        zorder=5, clip_on=False)
+                drawn = True
+        if drawn:
+            handles.append(Line2D([], [], linestyle="none", marker="v", markersize=5,
+                                  markerfacecolor=_COLOR_REACTIVE, markeredgecolor="black",
+                                  label="Reactive route change"))
+    ax.set_xlim(0.0, reference.trial_duration_s)
+    ax.set_ylabel("Bottleneck utilization\n(ratio of capacity)")
+    _finish_axes(ax)
+    return handles
 
-        # Aggregate across trials for the bars.
-        initial = sum(t.rule_overhead.initial_rules_installed for t in trials)
-        installs = sum(t.rule_overhead.mid_trial_installs for t in trials)
-        removes = sum(t.rule_overhead.mid_trial_removes for t in trials)
-        mid_changes = sum(t.rule_overhead.mid_trial_rule_changes for t in trials)
 
-        # Individual trial markers for initial_rules_installed.
-        for i, t in enumerate(trials):
-            ax.scatter(
-                xc, float(t.rule_overhead.initial_rules_installed),
-                marker=marker, s=55, color=color,
-                edgecolors="black", linewidths=0.5, zorder=4,
-                label=f"{POLICY_LABELS[policy_id]} trial {i + 1}"
-                if i == 0 else None,
-            )
-            # Individual trial markers for mid-trial installs and removes.
-            for field_name, y_val in [
-                ("mid_trial_installs", float(t.rule_overhead.mid_trial_installs)),
-                ("mid_trial_removes", float(t.rule_overhead.mid_trial_removes)),
-            ]:
-                if y_val > 0:
-                    ax.scatter(
-                        xc, y_val,
-                        marker=marker, s=45, color=color,
-                        edgecolors="black", linewidths=0.4, zorder=4,
-                        label=None,
-                    )
+def _route_text(route: Sequence[str]) -> str:
+    inner = list(route[1:-1]) if len(route) > 2 else list(route)
+    return "–".join(inner)
 
-        groups = [
-            ("Initial rules installed", initial, -2 * 0.10),
-            ("Mid-trial installs", installs, -0.10),
-            ("Mid-trial removes", removes, 0.10),
-            ("Mid-trial rule changes", mid_changes, 2 * 0.10),
-        ]
-        for label, val, offset in groups:
-            if val > 0 or (label == "Initial rules installed" and val == 0):
-                ax.bar(
-                    xc + offset, val, 0.18,
-                    color=color, hatch=hatch, edgecolor=color,
-                    linewidth=0.7, zorder=2,
-                    label=label if (policy_id == POLICY_CONVENTIONAL and val > 0) else None,
-                )
 
-    ax.set_xticks([xc_map[POLICY_CONVENTIONAL], xc_map[POLICY_REACTIVE]])
-    ax.set_xticklabels([
-        POLICY_LABELS[POLICY_CONVENTIONAL],
-        POLICY_LABELS[POLICY_REACTIVE],
-    ])
-    ax.set_xlabel("Routing policy")
-    ax.set_ylabel("Number of forwarding rules / flow-mods")
-    ax.set_title(title or "Forwarding-rule overhead per policy")
-
+def figure_cmp_route_timeline(dataset: ComparisonDataset, *, title: str | None = None) -> "Figure":
+    """Utilization over time for every trial, and the active route of each
+    reactive trial (one row per trial), over elapsed time since trial start."""
+    from matplotlib.lines import Line2D
     from matplotlib.patches import Patch
-    ax.legend(
-        handles=[
-            Patch(facecolor=_COLOR_CONVENTIONAL, hatch=_HATCH_CONVENTIONAL,
-                  edgecolor=_COLOR_CONVENTIONAL, label="Conventional"),
-            Patch(facecolor=_COLOR_REACTIVE, hatch=_HATCH_REACTIVE,
-                  edgecolor=_COLOR_REACTIVE, label="Reactive"),
-        ],
-        loc="upper left", framealpha=0.9, fontsize=style.LEGEND_SIZE,
-    )
 
-    _add_footer(fig, _footer(dataset))
+    reactive = _policy_trials(dataset, POLICY_REACTIVE)
+    rows = max(len(reactive), 1)
+    fig = _new_figure(
+        dataset, (_FIGSIZE_SINGLE[0], 3.6 + 0.42 * rows), time_axis=True, bars=False
+    )
+    ax_util, ax_route = fig.subplots(
+        2, 1, sharex=True, height_ratios=[3.0, 0.55 * rows + 0.35]
+    )
+    handles = _draw_utilization_series(ax_util, dataset, change_markers=False)
+
+    reference = _all_trials(dataset)[0]
+    _shade_phases(ax_route, reference, labels=False)
+    routes: list[tuple[str, ...]] = []
+    for trial in reactive:
+        for segment in trial.route_segments:
+            if segment.route not in routes:
+                routes.append(segment.route)
+    palette = (_ROUTE_COLOR_DEFAULT, _ROUTE_COLOR_ALTERNATE, "#009E73", "#CC79A7")
+    hatches = ("", "////", "....", "xxxx")
+    for row, trial in enumerate(reactive):
+        for segment in trial.route_segments:
+            which = routes.index(segment.route)
+            ax_route.broken_barh(
+                [(segment.start_s, segment.end_s - segment.start_s)], (row - 0.32, 0.64),
+                facecolors=palette[which % len(palette)], edgecolors="black",
+                linewidth=0.5, hatch=hatches[which % len(hatches)], zorder=2,
+            )
+        for change in trial.route_changes:
+            ax_route.plot([change.elapsed_s], [row + 0.32], linestyle="none", marker="v",
+                          markersize=5, markerfacecolor="black", markeredgecolor="black",
+                          zorder=4, clip_on=False)
+    if not reactive:
+        ax_route.text(0.5, 0.5, "no reactive trial", transform=ax_route.transAxes,
+                      ha="center", va="center", color=_COLOR_GREY)
+    ax_route.set_yticks(range(len(reactive)))
+    ax_route.set_yticklabels([t.run_id for t in reactive])
+    ax_route.set_ylim(rows - 0.35, -0.75)
+    ax_route.set_ylabel("Active route")
+    ax_route.set_xlabel("Elapsed time since trial start (s)")
+    ax_route.grid(False)
+    ax_route.tick_params(axis="y", length=0)
+    _finish_axes(ax_route)
+
+    default = reactive[0].expected_route if reactive else ()
+    for which, route in enumerate(routes):
+        role = "default" if tuple(route) == tuple(default) else "alternate"
+        handles.append(Patch(facecolor=palette[which % len(palette)], edgecolor="black",
+                             linewidth=0.5, hatch=hatches[which % len(hatches)],
+                             label=f"Route {_route_text(route)} ({role})"))
+    if any(t.route_changes for t in reactive):
+        handles.append(Line2D([], [], linestyle="none", marker="v", markersize=5,
+                              markerfacecolor="black", markeredgecolor="black",
+                              label="Route change"))
+    _figure_legend(fig, handles, ncol=3)
+    _set_title(fig, title)
     return fig
 
 
-# --- cmp-combined-four-panel ---------------------------------------------.
+def figure_cmp_rule_overhead(dataset: ComparisonDataset, *, title: str | None = None) -> "Figure":
+    """Forwarding-rule overhead: start-up rules and mid-trial flow-mods per policy."""
+    from matplotlib.ticker import MaxNLocator
 
-
-def figure_cmp_combined(
-    dataset: ComparisonDataset, *, title: str | None = None
-) -> "Figure":
-    plt = _pyplot()
-    fig, axes = plt.subplots(2, 2, figsize=_FIGSIZE_COMBINED)
-    ax_goodput, ax_loss, ax_rtt, ax_util = axes.ravel()
-
-    rows = {
-        (r["metric"], r["phase_id"], r["policy_id"]): r
-        for r in metric_rows(dataset)
-    }
-
-    phases = ["uncongested", "congested"]
-    x = {p: i for i, p in enumerate(phases)}
-    width = 0.32
-
-    def _draw_bar(ax, metric, phase_id, policy_id, label_p=None):
-        row = rows[(metric, phase_id, policy_id)]
-        ox = x[phase_id]
-        if policy_id == POLICY_CONVENTIONAL:
-            bx = ox - width / 2
-            color = _COLOR_CONVENTIONAL
-            hatch = _HATCH_CONVENTIONAL
-            marker = _MARKER_CONVENTIONAL
-        else:
-            bx = ox + width / 2
-            color = _COLOR_REACTIVE
-            hatch = _HATCH_REACTIVE
-            marker = _MARKER_REACTIVE
-        _draw_bar_with_markers(
-            ax, bx, width, row["mean"], row["values"],
-            color, hatch, marker, label_policy=label_p,
-        )
-
-    # Panel (a): goodput.
-    for phase_id in phases:
-        for policy_id in POLICY_ORDER:
-            _draw_bar(
-                ax_goodput, "goodput", phase_id, policy_id,
-                label_p=(
-                    POLICY_LABELS[policy_id]
-                    if phase_id == "uncongested" and policy_id == POLICY_CONVENTIONAL
-                    else None
-                ),
-            )
-    # Offered-rate reference.
-    offered = {
-        (r["phase_id"], r["policy_id"]): r
-        for r in metric_rows(dataset) if r["metric"] == "offered_rate"
-    }
-    for phase_id in phases:
-        for policy_id in POLICY_ORDER:
-            orow = offered.get((phase_id, policy_id))
-            if orow and orow["mean"] is not None:
-                ox = x[phase_id]
-                bx = ox - width / 2 if policy_id == POLICY_CONVENTIONAL else ox + width / 2
-                ax_goodput.hlines(
-                    orow["mean"], bx - width / 4, bx + width / 4,
-                    colors=_COLOR_GREY, linestyles="--", linewidth=1.0,
-                    zorder=3, label="__nolegend__",
-                )
-
-    ax_goodput.set_xticks(range(len(phases)))
-    ax_goodput.set_xticklabels([PHASE_LABELS[p] for p in phases])
-    ax_goodput.set_xlabel("Workload phase")
-    ax_goodput.set_ylabel("Goodput (Mbit/s)")
-    ax_goodput.set_title("(a) Aggregate goodput per phase")
-
-    # Panel (b): packet loss.
-    for phase_id in phases:
-        for policy_id in POLICY_ORDER:
-            _draw_bar(
-                ax_loss, "packet_loss", phase_id, policy_id,
-                label_p=(
-                    POLICY_LABELS[policy_id]
-                    if phase_id == "uncongested" else None
-                ),
-            )
-    ax_loss.set_xticks(range(len(phases)))
-    ax_loss.set_xticklabels([PHASE_LABELS[p] for p in phases])
-    ax_loss.set_xlabel("Workload phase")
-    ax_loss.set_ylabel("Packet loss (%)")
-    ax_loss.set_title("(b) Aggregate packet loss per phase")
-
-    # Panel (c): RTT mean and P95.
-    for ax_c, metric, title_c in [
-        (ax_rtt, "rtt_mean", "Mean RTT"),
-        (None, "rtt_p95", "P95 RTT"),
-    ]:
-        pass
-    for metric in ("rtt_mean", "rtt_p95"):
-        for phase_id in phases:
-            for policy_id in POLICY_ORDER:
-                _draw_bar(
-                    ax_rtt, metric, phase_id, policy_id,
-                    label_p=(
-                        POLICY_LABELS[policy_id]
-                        if phase_id == "uncongested" and metric == "rtt_mean"
-                        else None
-                    ),
-                )
-    ax_rtt.set_xticks(range(len(phases)))
-    ax_rtt.set_xticklabels([PHASE_LABELS[p] for p in phases])
-    ax_rtt.set_xlabel("Workload phase")
-    ax_rtt.set_ylabel("RTT (ms)")
-    ax_rtt.set_title("(c) Probe RTT per phase (mean and P95)")
-
-    # Panel (d): bottleneck utilization over time + route changes.
-    react_trials = dataset.trials.get(POLICY_REACTIVE, ())
-    conv_trials = dataset.trials.get(POLICY_CONVENTIONAL, ())
-
-    trial_duration = 60.0
-    for t in conv_trials + react_trials:
-        if t.trial_duration_s > trial_duration:
-            trial_duration = t.trial_duration_s
-
-    phase_windows = list(react_trials[0].phase_windows) if react_trials else []
-    if not phase_windows and conv_trials:
-        phase_windows = list(conv_trials[0].phase_windows)
-
-    for pw in phase_windows:
-        shade = _PHASE_SHADE_UNCONG if pw.phase_id == "uncongested" else _PHASE_SHADE_CONG
-        ax_util.axvspan(pw.start_s, pw.end_s, color=shade, alpha=0.65, zorder=0)
-        mid = (pw.start_s + pw.end_s) / 2.0
-        ax_util.text(
-            mid, 1.0, PHASE_LABELS[pw.phase_id],
-            ha="center", va="bottom", fontsize=style.FOOTER_SIZE,
-            color=_COLOR_GREY, zorder=5,
-        )
-
-    for trial in react_trials:
-        samples = trial.bottleneck_utilization
-        if samples:
-            xs = [s.elapsed_s for s in samples]
-            ys = [s.utilization_ratio for s in samples]
-            ax_util.plot(xs, ys, color=_COLOR_REACTIVE, linewidth=1.0,
-                         alpha=0.75, zorder=3,
-                         label=f"{trial.run_id}" if trial is react_trials[0] else None)
-            for s in samples:
-                ax_util.scatter([s.elapsed_s], [s.utilization_ratio],
-                                marker=".", color=_COLOR_REACTIVE, s=8,
-                                alpha=0.5, zorder=4)
-
-    for trial in react_trials:
-        for rc in trial.route_changes:
-            ax_util.scatter(
-                [rc.elapsed_s], [0.04],
-                marker="v", s=75, color=_COLOR_REACTIVE,
-                edgecolors="black", linewidths=0.5, zorder=5,
-                label="Route change" if rc is trial.route_changes[0] else None,
-            )
-
-    ax_util.axhline(
-        _HIGH_THRESHOLD, color=_COLOR_GREY, linestyle="--", linewidth=1.0,
-        zorder=2, label=f"High ({_HIGH_THRESHOLD})",
+    categories = (
+        ("initial_rules_installed", "Initial rules\ninstalled"),
+        ("mid_trial_installs", "Mid-trial\ninstalls"),
+        ("mid_trial_removes", "Mid-trial\nremoves"),
     )
-    ax_util.axhline(
-        _LOW_THRESHOLD, color=_COLOR_GREY, linestyle=":", linewidth=1.0,
-        zorder=2, label=f"Low ({_LOW_THRESHOLD})",
+    fig = _new_figure(dataset, _FIGSIZE_SINGLE)
+    ax = fig.subplots()
+    for group, (field, _label) in enumerate(categories):
+        for policy_index, policy_id in enumerate(POLICY_ORDER):
+            values = [float(getattr(t.rule_overhead, field))
+                      for t in _policy_trials(dataset, policy_id)]
+            x = _bar_positions(group, policy_index)
+            if values and not any(values):
+                # A zero-height bar is invisible: keep its markers and label.
+                ax.bar(x, 0.0, width=_BAR_WIDTH, color=_POLICY_COLORS[policy_id],
+                       edgecolor="black", linewidth=0.6, zorder=2)
+            _draw_policy_bar(ax, x, values, policy_id, value_format="{:g}")
+    ax.set_xticks(range(len(categories)))
+    ax.set_xticklabels([label for _field, label in categories])
+    ax.set_xlim(-0.6, len(categories) - 0.4)
+    ax.set_ylabel("Flow-mod messages (count)")
+    highest = max(
+        [1.0] + [float(getattr(t.rule_overhead, field))
+                 for field, _label in categories for t in _all_trials(dataset)]
     )
-    ax_util.set_xlabel("Elapsed time (s)")
-    ax_util.set_ylabel("Bottleneck utilization (ratio)")
-    ax_util.set_xlim(0, trial_duration)
-    ax_util.set_ylim(0, 1.15)
-    ax_util.set_title("(d) Bottleneck utilization over time")
+    ax.set_ylim(0.0, highest * 1.15)
+    ax.yaxis.set_major_locator(MaxNLocator(integer=True))
+    ax.tick_params(axis="x", length=0)
+    _finish_axes(ax)
+    _figure_legend(fig, _legend_handles(dataset))
+    _set_title(fig, title)
+    return fig
 
-    from matplotlib.patches import Patch
-    from matplotlib.lines import Line2D
-    ax_util.legend(
-        handles=[
-            Patch(facecolor=_COLOR_REACTIVE, hatch=_HATCH_REACTIVE,
-                  edgecolor=_COLOR_REACTIVE, alpha=0.55, label="Reactive trial"),
-            Line2D([0], [0], color=_COLOR_GREY, linestyle="--", linewidth=1.0,
-                   label=f"High ({_HIGH_THRESHOLD})"),
-            Line2D([0], [0], color=_COLOR_GREY, linestyle=":", linewidth=1.0,
-                   label=f"Low ({_LOW_THRESHOLD})"),
-            Line2D([0], [0], marker="v", color=_COLOR_REACTIVE,
-                   markerfacecolor=_COLOR_REACTIVE, markersize=8,
-                   markeredgecolor="black", linewidth=0, label="Route change"),
-        ],
-        loc="upper left", framealpha=0.9, fontsize=style.LEGEND_SIZE, ncol=2,
-    )
 
-    fig.suptitle(title or "Comparative four-panel: conventional vs reactive routing")
-    _add_footer(fig, _footer(dataset, extra="Phase shading: uncongested / congested."))
+def figure_cmp_combined(dataset: ComparisonDataset, *, title: str | None = None) -> "Figure":
+    """2x2 research figure: (a) goodput, (b) loss, (c) RTT, (d) utilization over time."""
+    fig = _new_figure(dataset, (_FIGSIZE_COMBINED[0], _FIGSIZE_COMBINED[1] + 0.5), time_axis=True)
+    (ax_a, ax_b), (ax_c, ax_d) = fig.subplots(2, 2)
+
+    _phase_bar_panel(ax_a, dataset, [("goodput", "")], "Goodput (Mbit/s)")
+    offered = _draw_offered_rate(ax_a, dataset)
+    _phase_bar_panel(ax_b, dataset, [("packet_loss", "")], "Packet loss (%)")
+    _phase_bar_panel(ax_c, dataset, [("rtt_mean", "Mean"), ("rtt_p95", "P95")], "Probe RTT (ms)")
+    series = _draw_utilization_series(ax_d, dataset, change_markers=True, phase_suffix="")
+    ax_d.set_xlabel("Elapsed time since trial start (s)")
+
+    for ax, letter, name in (
+        (ax_a, "a", "Goodput"), (ax_b, "b", "Packet loss"),
+        (ax_c, "c", "Probe RTT"), (ax_d, "d", "Bottleneck utilization over time"),
+    ):
+        ax.set_title(f"({letter}) {name}", loc="left", fontsize=style.LABEL_SIZE,
+                     fontweight="bold", pad=16 if ax is ax_d else 6)
+
+    handles = _legend_handles(dataset, extra=[offered] if offered else [])
+    _figure_legend(fig, handles + series, ncol=4)
+    _set_title(fig, title)
     return fig
 
 
 # ---------------------------------------------------------------------------
-# FIGURE_KEYS and generate_comparative_figures (contract 6.1 / 6.5)
+# Rendering (contract section 6.5)
 # ---------------------------------------------------------------------------
 
 FIGURE_KEYS = (
@@ -1770,6 +1503,9 @@ def generate_comparative_figures(
             save_kwargs: dict[str, Any] = {"format": fmt}
             if fmt == "png":
                 save_kwargs["dpi"] = max(style.SAVE_DPI, 300)
+            # Override rcParams "tight" so saved PNG width matches the
+            # intended figure size (contract F2): pass bbox_inches=None.
+            save_kwargs["bbox_inches"] = None
             fig.savefig(os.fspath(path), **save_kwargs)
             written.append(str(path))
         plt.close(fig)

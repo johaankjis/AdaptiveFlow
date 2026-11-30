@@ -984,7 +984,8 @@ class ComparativeDataLayerTest(unittest.TestCase):
             normalized = _norm(caption)
             self.assertRegex(normalized, r"n\s*=\s*2", key)
             self.assertIn("statistical inference", normalized, key)
-            self.assertIn("mean", normalized, key)
+            if key != "cmp-route-timeline":  # the timeline has no mean bars
+                self.assertIn("mean", normalized, key)
             self.assertIn("trial", normalized, key)
         self.assertIn("mbit/s", _norm(captions["cmp-goodput"]))
         self.assertIn("%", captions["cmp-packet-loss"])
