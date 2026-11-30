@@ -8,6 +8,8 @@ glyph renders zero-width and the pixel checks fail:
 
     export FONTCONFIG_FILE=/path/to/fonts.conf   # <dir>/your-fonts</dir>
 
+Engine: MDEMO_BROWSER=chromium (default) | webkit (Safari's engine) | firefox.
+
 What it does:
   * exports the synthetic fixtures with --fixture into a temp dir;
   * serves demo/ plus the temp bundle on an ephemeral 127.0.0.1 port;
@@ -109,7 +111,8 @@ class TestDemoInBrowser(unittest.TestCase):
         cls.server = make_server(cls.fixture_dir)
         cls.base = f"http://127.0.0.1:{cls.server.port}"
         cls.pw = playwright().start()
-        cls.browser = cls.pw.chromium.launch()
+        cls.engine = os.environ.get("MDEMO_BROWSER", "chromium")
+        cls.browser = getattr(cls.pw, cls.engine).launch()
         SHOTS_DIR.mkdir(parents=True, exist_ok=True)
 
     @classmethod
@@ -219,18 +222,32 @@ class TestDemoInBrowser(unittest.TestCase):
         finally:
             context.close()
 
+    def test_05b_bundled_font_loaded(self) -> None:
+        """The layout font ships with the demo, so macOS renders like Linux."""
+        context, page = self.open_page("?data=fixture-data/replay.json&t=50")
+        try:
+            status = page.evaluate(
+                "[...document.fonts].filter(f => f.family.replace(/[\"']/g, '') === "
+                "'MapleLeaf Sans').map(f => f.status)")
+            self.assertEqual(status, ["loaded"])
+            family = page.evaluate("getComputedStyle(document.body).fontFamily")
+            # Chromium quotes the family name, WebKit does not
+            self.assertTrue(family.replace('"', "").startswith("MapleLeaf Sans,"), family)
+        finally:
+            context.close()
+
     def test_06_fullscreen_api(self) -> None:
         context, page = self.open_page("?data=fixture-data/replay.json&t=17")
         try:
             page.keyboard.press("f")
             page.wait_for_timeout(400)
-            fs = page.evaluate("document.fullscreenElement !== null")
+            fs = page.evaluate("fullscreenElement() !== null")
             if not fs:
-                self.skipTest("headless chromium refused the Fullscreen API "
+                self.skipTest(f"headless {self.engine} refused the Fullscreen API "
                               "(works interactively in a real browser)")
             page.keyboard.press("f")
             page.wait_for_timeout(400)
-            self.assertFalse(page.evaluate("document.fullscreenElement !== null"))
+            self.assertFalse(page.evaluate("fullscreenElement() !== null"))
         finally:
             context.close()
 
@@ -297,6 +314,7 @@ class TestDemoInBrowser(unittest.TestCase):
             self.assertTrue(page.locator("#error-screen").is_visible())
             text = page.locator("#error-cmd").text_content()
             self.assertIn("demo/export_replay.py", text)
+            self.assertIn("demo/import_archive.py", text)
             self.assertIn("--artifacts", text)
         finally:
             context.close()

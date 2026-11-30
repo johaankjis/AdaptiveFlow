@@ -11,8 +11,14 @@ artifacts** — the app never falls back to invented data.
 > (scene 2: "replayed at 4× speed", scene 3: "replayed at 3× speed").
 > Scene 5 shows simulation numbers under a prominent
 > "SIMULATED — NOT LIVE MEASUREMENTS" banner. If the bundle was exported
-> with `--fixture`, every scene carries an unmissable
-> "TEST FIXTURE DATA — NOT RESEARCH MEASUREMENTS" watermark.
+> with `--fixture`, or from runs that were not executed live, every scene
+> carries an unmissable "TEST FIXTURE DATA — NOT RESEARCH MEASUREMENTS"
+> watermark.
+
+**On a Mac (no Ubuntu host): see [MAC.md](MAC.md)** — `import_archive.py`
+builds the same bundle from the artifact archives, `run_mac.sh` serves and
+opens it. The page bundles its own font (`fonts/`, SIL OFL 1.1), so the
+layout is identical on macOS and Linux.
 
 ---
 

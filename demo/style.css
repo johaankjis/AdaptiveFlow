@@ -1,6 +1,16 @@
 /* MapleLeaf M-Demo — research dashboard styles.
    Designed for exactly 1920x1080; the stage scales to fit and letterboxes.
-   No frameworks, no web fonts, no external assets. */
+   No frameworks and no external assets. One bundled, local web font
+   (fonts/NotoSans-wght-latin.woff2, SIL OFL 1.1, see fonts/OFL.txt) makes the
+   1920x1080 layout identical on macOS and Linux. */
+
+@font-face {
+  font-family: "MapleLeaf Sans";
+  src: url("fonts/NotoSans-wght-latin.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: block;
+}
 
 :root {
   --bg: #04070e;
@@ -25,7 +35,7 @@ html, body {
   width: 100%; height: 100%;
   background: var(--bg);
   overflow: hidden;
-  font-family: "Ubuntu", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-family: "MapleLeaf Sans", "Noto Sans", "Helvetica Neue", Arial, sans-serif;
   color: var(--text);
   -webkit-font-smoothing: antialiased;
 }
@@ -168,7 +178,7 @@ body.fixture .fixture-warning { display: block; }
 .error-title { font-size: 56px; font-weight: 800; color: var(--amber); margin-bottom: 18px; }
 .error-text { font-size: 26px; color: var(--muted); line-height: 1.5; margin-bottom: 26px; }
 .error-cmd {
-  font-family: "Ubuntu Mono", "SFMono-Regular", Consolas, monospace;
+  font-family: "SFMono-Regular", Menlo, "Ubuntu Mono", Consolas, monospace;
   font-size: 25px; color: var(--text);
   background: #06101f; border: 1px solid var(--line); border-radius: 12px;
   padding: 22px 28px; white-space: pre-wrap; line-height: 1.6;

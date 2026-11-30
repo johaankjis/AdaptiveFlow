@@ -1143,9 +1143,19 @@ function seek(t) {
   updateHud();
 }
 
+// Standard Fullscreen API, with the webkit-prefixed fallback that Safari
+// before 16.4 needs.  Older implementations return undefined, not a Promise.
+function fullscreenElement() {
+  return document.fullscreenElement || document.webkitFullscreenElement || null;
+}
 function toggleFullscreen() {
-  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-  else document.documentElement.requestFullscreen().catch(() => {});
+  const root = document.documentElement;
+  const call = fullscreenElement()
+    ? (document.exitFullscreen || document.webkitExitFullscreen)
+    : (root.requestFullscreen || root.webkitRequestFullscreen);
+  if (!call) return;
+  const result = call.call(fullscreenElement() ? document : root);
+  if (result && typeof result.catch === "function") result.catch(() => {});
 }
 
 function setRecord(on) {
@@ -1221,6 +1231,8 @@ function showError(message) {
   document.getElementById("error-cmd").textContent =
     "cd ~/mapleleaf   # the MapleLeaf repo checkout\n" +
     "python3 demo/export_replay.py --artifacts artifacts --out demo/data/replay.json\n" +
+    "# or, from artifact archives (macOS, see demo/MAC.md):\n" +
+    "python3 demo/import_archive.py ~/Downloads/mapleleaf-artifacts.tar.gz\n" +
     "python3 demo/serve.py\n" +
     "# then open http://127.0.0.1:8000/";
   screen.classList.add("show");
@@ -1347,6 +1359,18 @@ function init() {
     .then((response) => {
       if (!response.ok) throw new Error(`HTTP ${response.status} fetching ${dataPath}`);
       return response.json();
+    })
+    .then((data) => {
+      // Wait for the bundled font so the first frame uses the final layout
+      // (never blocks for more than 3 s; the fallback stack is acceptable).
+      const fontReady = (document.fonts && document.fonts.load)
+        ? Promise.race([
+            Promise.all([document.fonts.load('400 24px "MapleLeaf Sans"'),
+                         document.fonts.load('800 24px "MapleLeaf Sans"')]),
+            new Promise((resolve) => setTimeout(resolve, 3000)),
+          ]).catch(() => {})
+        : Promise.resolve();
+      return fontReady.then(() => data);
     })
     .then((data) => {
       validateData(data);

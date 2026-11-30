@@ -2,3 +2,5 @@ replay.json
 *.json
 !.gitignore
 !README.md
+imported/
+figures/

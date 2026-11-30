@@ -474,6 +474,13 @@ def build_bundle(artifacts_root: Path, topology_path: Path,
     except (ComparativeInputError, VisualizationInputError) as error:
         raise SystemExit(f"error: {error}") from error
 
+    # Safety net: runs that were not executed live (e.g. offline-dry-run
+    # fixtures) are always watermarked, even without --fixture.
+    if dataset.synthetic and not fixture:
+        print("note: non-live runs detected (execution_mode != live); the bundle is "
+              "marked fixture=true and the demo will show the TEST FIXTURE watermark")
+        fixture = True
+
     # Topology (read-only copy embedded for scene 1).
     topology = json.loads(topology_path.read_text(encoding="utf-8"))
     default_route = list(dataset.trials[POLICY_ORDER[0]][0].expected_route)
@@ -609,7 +616,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"wrote {out_path} ({len(text.encode('utf-8'))} bytes, "
           f"fixture={str(bundle['fixture']).lower()}, "
           f"{len(bundle['trials'])} trials)")
-    print_verification(cells, n_by_policy, seed_text, args.fixture)
+    print_verification(cells, n_by_policy, seed_text, bool(bundle["fixture"]))
     print_study_verification(study_cells, study_dir, study_suite)
     print("=" * 100)
     print("next: python3 demo/serve.py   then open http://127.0.0.1:8000/?data=data/replay.json")

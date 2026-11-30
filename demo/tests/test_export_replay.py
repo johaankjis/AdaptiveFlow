@@ -61,7 +61,8 @@ class TestExportReplay(unittest.TestCase):
     def test_schema_and_fixture_flag(self) -> None:
         self.assertEqual(self.bundle["schema"], "mapleleaf.demo-replay-v1")
         self.assertIs(self.bundle["fixture"], True)
-        self.assertIs(self.bundle_plain["fixture"], False)
+        # non-live (offline-dry-run) fixtures are watermarked even without --fixture
+        self.assertIs(self.bundle_plain["fixture"], True)
         self.assertIn("exported_at", self.bundle)
         self.assertIn("provenance", self.bundle)
 

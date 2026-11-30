@@ -22,6 +22,18 @@ DEMO_DIR = Path(__file__).resolve().parent
 
 
 class DemoHandler(SimpleHTTPRequestHandler):
+    # Explicit types: macOS has no /etc/mime.types, so do not rely on the OS map.
+    extensions_map = {
+        **SimpleHTTPRequestHandler.extensions_map,
+        ".html": "text/html; charset=utf-8",
+        ".js": "text/javascript; charset=utf-8",
+        ".css": "text/css; charset=utf-8",
+        ".json": "application/json",
+        ".woff2": "font/woff2",
+        ".png": "image/png",
+        ".svg": "image/svg+xml",
+    }
+
     def end_headers(self) -> None:  # dev-friendly: always fresh replay.json
         self.send_header("Cache-Control", "no-store")
         super().end_headers()
