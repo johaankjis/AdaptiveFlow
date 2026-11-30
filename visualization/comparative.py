@@ -14,6 +14,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import re
 import textwrap
 from dataclasses import dataclass
 from pathlib import Path
@@ -182,6 +183,9 @@ class TrialArtifacts:
     rule_overhead: RuleOverhead
     telemetry_errors: tuple[TelemetryError, ...]
     execution_verified: bool
+    #: "summary" when read from summary.policy_execution; "controller-counters"
+    #: when inferred for a conventional summary that predates that block.
+    execution_verified_source: str = "summary"
 
 
 @dataclass(frozen=True)
@@ -224,24 +228,35 @@ def _elapsed(run_start_epoch_s: float | None, timestamp_s: float) -> float:
     return timestamp_s - run_start_epoch_s
 
 
+#: A ``ping -D`` measurement line: ``[<epoch seconds>] <text>``.
+_PING_TIMESTAMP_RE = re.compile(r"^\s*\[(\d+(?:\.\d+)?)\]")
+
+
 def _first_ping_epoch(path: Path) -> float:
-    """Return the epoch of the first [epoch] line in a ping.log."""
+    """Return the epoch of the first timestamped line in a ``ping -D`` log.
+
+    Real Linux ``ping -D`` output starts with an untimestamped banner
+    (``PING 10.10.0.2 (10.10.0.2) 56(84) bytes of data.``) and may contain
+    other untimestamped lines (blank lines, warnings, the closing statistics
+    block).  Those are skipped; the first line of the form
+    ``[<epoch>] ...`` defines the estimated trial start.  Timestamped error
+    lines (for example ``[...] From 10.10.0.1 icmp_seq=1 Destination Host
+    Unreachable``) count too: they are equally close to the trial start.
+    """
     try:
-        first_line = path.read_text(encoding="utf-8").splitlines()[0]
+        text = path.read_text(encoding="utf-8", errors="replace")
     except OSError as error:
         raise ComparativeInputError(
-            f"cannot read ping.log {path!r}: {error}"
+            f"cannot read ping.log {str(path)!r}: {error}"
         ) from error
-    if not first_line.startswith("["):
-        raise ComparativeInputError(
-            f"ping.log {path!r} does not start with an [epoch] line"
-        )
-    try:
-        return float(first_line.split("]", 1)[0][1:])
-    except (ValueError, IndexError) as error:
-        raise ComparativeInputError(
-            f"ping.log {path!r} first line has no parseable epoch: {error}"
-        ) from error
+    for line in text.splitlines():
+        match = _PING_TIMESTAMP_RE.match(line)
+        if match:
+            return float(match.group(1))
+    raise ComparativeInputError(
+        f"ping.log {str(path)!r} contains no '[epoch] ...' measurement line "
+        "(expected `ping -D` output); cannot estimate the trial start"
+    )
 
 
 def _pyplot():
@@ -519,8 +534,22 @@ def load_trial_artifacts(run_dir: str | os.PathLike[str]) -> TrialArtifacts:
             )
         )
 
-    pe = summary.get("policy_execution") or {}
-    execution_verified = bool(pe.get("execution_verified", False))
+    pe = summary.get("policy_execution")
+    execution_verified_source = "summary"
+    if isinstance(pe, Mapping):
+        execution_verified = bool(pe.get("execution_verified", False))
+    elif policy_id == POLICY_CONVENTIONAL:
+        # Summaries written before the policy_execution block existed (the
+        # M2B baseline trials) carry no verdict.  Apply the runner's own rule
+        # for the conventional control group to the recorded controller
+        # counters: rules were installed and none changed mid-trial.
+        execution_verified = bool(
+            controller_block.get("mid_trial_rule_changes") == 0
+            and (controller_block.get("total_rule_changes") or 0) > 0
+        )
+        execution_verified_source = "controller-counters"
+    else:
+        execution_verified = False
 
     # --- manifest.json (optional, best-effort) ---
     manifest_path = run_dir / "manifest.json"
@@ -553,6 +582,7 @@ def load_trial_artifacts(run_dir: str | os.PathLike[str]) -> TrialArtifacts:
         rule_overhead=rule_overhead,
         telemetry_errors=tuple(telemetry_errors),
         execution_verified=execution_verified,
+        execution_verified_source=execution_verified_source,
     )
 
 
@@ -675,6 +705,12 @@ def load_comparison(
     for trial in conv_trials + react_trials:
         if not trial.execution_verified:
             issues.append(f"{trial.run_id}: execution not verified")
+        elif trial.execution_verified_source != "summary":
+            notes.append(
+                f"{trial.run_id}: summary predates the policy_execution block; "
+                "conventional execution verified from its controller counters "
+                "(rules installed, no mid-trial rule change)"
+            )
 
     all_seeds = {t.seed for t in conv_trials + react_trials}
     if len(all_seeds) > 1:
@@ -1536,6 +1572,7 @@ def generate_comparative_figures(
                 "git_commit": trial.git_commit,
                 "execution_mode": trial.execution_mode,
                 "execution_verified": trial.execution_verified,
+                "execution_verified_source": trial.execution_verified_source,
                 "route_change_count": len(trial.route_changes),
                 "decision_count": trial.decision_count,
                 "rule_overhead": dataclasses.asdict(trial.rule_overhead),
