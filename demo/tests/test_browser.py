@@ -404,19 +404,21 @@ class TestDemoInBrowser(unittest.TestCase):
         # start screen: big teal play button + amber fixture warning
         self.assertGreater(count_color(shots["start"], size_of(shots["start"]),
                                        teal, 40, step=4, region=(700, 600, 1250, 800)), 200)
-        # scene 1: blue default route and orange alternate route highlighted
+        # scene 1: routes use neutral route colours (light default, violet
+        # alternate) so they are never confused with the policy colours
+        violet = (180, 140, 255)
         self.assertGreater(count_color(shots["scene-1"], size_of(shots["scene-1"]),
-                                       blue, 45, step=4), 100)
-        self.assertGreater(count_color(shots["scene-1"], size_of(shots["scene-1"]),
-                                       orange, 45, step=4), 100)
+                                       violet, 45, step=4), 100)
+        self.assertLess(count_color(shots["scene-1"], size_of(shots["scene-1"]),
+                                    orange, 30, step=4, region=(60, 250, 1180, 900)), 20)
         # scene 2: blue utilization trace + blue path highlight
         self.assertGreater(count_color(shots["scene-2"], size_of(shots["scene-2"]),
                                        blue, 45, step=4), 300)
-        # scene 3: orange traces / alternate route + blue default segments
+        # scene 3: orange reactive traces + violet alternate-route segments
         self.assertGreater(count_color(shots["scene-3"], size_of(shots["scene-3"]),
                                        orange, 45, step=4), 200)
         self.assertGreater(count_color(shots["scene-3"], size_of(shots["scene-3"]),
-                                       blue, 45, step=4), 150)
+                                       (180, 140, 255), 45, step=4), 150)
         # scene 4: blue and orange bars
         self.assertGreater(count_color(shots["scene-4"], size_of(shots["scene-4"]),
                                        blue, 45, step=4), 500)

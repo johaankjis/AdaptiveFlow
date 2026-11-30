@@ -192,9 +192,9 @@ class TestExportReplay(unittest.TestCase):
         """Synthetic fixtures cannot reproduce the published real values."""
         cells = self.bundle["verification"]["comparison"]
         by = {(c["policy_id"], c["metric"]): c for c in cells}
-        conv_rc = by[(POLICY_CONV, "route changes (per trial)")]
+        conv_rc = by[(POLICY_CONV, "route changes")]
         self.assertEqual(conv_rc["status"], "PASS")          # 0 == 0
-        react_rc = by[(POLICY_REACTIVE, "route changes (per trial)")]
+        react_rc = by[(POLICY_REACTIVE, "route changes")]
         self.assertEqual(react_rc["computed"], 3.0)           # 3 per fixture trial
         self.assertEqual(react_rc["status"], "MISMATCH")      # 3 != published 15
         conv_goodput = by[(POLICY_CONV, "goodput (Mbit/s), congested mean")]

@@ -19,8 +19,8 @@ the same seconds). Record the whole take in one pass, then trim.
 - **0:00–0:03** — "The testbed is a diamond: two hosts, four OpenFlow
   switches, and two equal-length paths between them."
 - **0:03–0:06** — "By default, traffic takes the shortest path through s2 —
-  here, in blue."
-- **0:06–0:08** — "An alternate route through s3 exists with idle capacity."
+  here, the light path."
+- **0:06–0:08** — "An alternate route through s3, in violet, has idle capacity."
 - **0:08–0:10** — "But one link decides everything: s2 to s4 carries only
   ten megabits per second — one tenth of every other link. The workload
   runs light for the first thirty seconds, then heavy from forty to sixty."
@@ -30,8 +30,8 @@ the same seconds). Record the whole take in one pass, then trim.
 - **10 s (0:00)** — "First, conventional shortest-path routing, replaying a
   real recorded trial at four times speed."
 - **12.5 s (0:02.5)** — "The light phase barely tickles the bottleneck —
-  goodput tracks the offered load and loss is zero."
-- **20 s (0:10)** — "Then the heavy phase starts: fourteen point seven
+  goodput tracks the offered load and loss is near zero."
+- **20 s (0:10)** — "Then the heavy phase starts: twelve to sixteen
   megabits per second offered into a ten-megabit link."
 - **22.5 s (0:12.5)** — "The path never moves, so the excess is simply
   dropped: about a third of all packets, and round-trip times blow past
@@ -54,14 +54,15 @@ the same seconds). Record the whole take in one pass, then trim.
 ## Scene 4 — Measured comparison (45–60 s, clock 0:00–0:15 of scene)
 
 - **45 s (0:00)** — "Here is the congested-phase scoreboard, exactly as
-  measured: means of two recorded trials per policy, seed forty-two."
+  measured: two recorded trials per policy, seed forty-two."
 - **~50 s (0:05)** — "Reactive routing delivers fourteen point six eight
   megabits per second with zero loss, versus nine point five nine and
   thirty-one point seven percent loss on the static path — and mean RTT
   falls from seven hundred seventy milliseconds to fifty-eight."
 - **~55 s (0:10)** — "But the cost is motion: fifteen route changes and one
-  hundred eighty mid-trial flow modifications, against none. Every value
-  was re-verified against the artifacts when the replay data was exported."
+  hundred eighty mid-trial flow modifications, against none."
+  *(Add only if the export printed all PASS: "Each of these values was
+  checked against the recorded artifacts when the replay was exported.")*
 
 ## Scene 5 — AdaptiveFlow simulation (60–75 s, clock 0:00–0:15 of scene)
 
@@ -72,9 +73,9 @@ the same seconds). Record the whole take in one pass, then trim.
   cuts modeled loss from fifteen point one percent to seven point seven
   five."
 - **~68 s (0:08)** — "The striking number is stability: one point eight
-  seven route changes per trial instead of fifty-eight — ninety-six point
+  seven route changes on average instead of fifty-eight — ninety-six point
   eight percent fewer — and twenty-two flow modifications instead of seven
-  hundred two. It changes less, and loses less."
+  hundred two. In the model, it changes less and loses less."
 
 ## Scene 6 — Takeaway (75–80 s)
 

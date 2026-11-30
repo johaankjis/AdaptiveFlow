@@ -37,6 +37,8 @@ const C = {
   conv: "#4da3ff", react: "#ff9440", teal: "#2bd9c8", amber: "#ffc24b",
   good: "#55e06f", bad: "#ff6b5e", text: "#eaf2ff", muted: "#9fb3ce", dim: "#64789a",
   grid: "rgba(157,190,236,0.14)",
+  // route colours are deliberately NOT the policy colours
+  routeDef: "#dbe4f3", routeAlt: "#b48cff",
 };
 
 /* ---------------------------------------------------------------- dom utils */
@@ -106,7 +108,7 @@ function phaseAt(trial, time) {
 
 /* ------------------------------------------------------------------ topology */
 
-const TOPO_POS = { h1: [150, 380], s1: [500, 380], s2: [850, 195], s3: [850, 565], s4: [1200, 380], h2: [1350, 380] };
+const TOPO_POS = { h1: [150, 380], s1: [500, 380], s2: [850, 195], s3: [850, 565], s4: [1200, 380], h2: [1420, 380] };
 const TOPO_VIEW = "0 0 1500 760";
 const linkId = (a, b) => [a, b].sort().join("-");
 
@@ -217,7 +219,7 @@ function buildTopology(svg, opts) {
   for (const name of ["default", "alternate"]) {
     const route = routes[name];
     if (!route) continue;
-    const color = name === "default" ? C.conv : C.react;
+    const color = name === "default" ? C.routeDef : C.routeAlt;
     for (let i = 0; i + 1 < route.length; i += 1) {
       const id = linkId(route[i], route[i + 1]);
       const [ax, ay] = TOPO_POS[route[i]], [bx, by] = TOPO_POS[route[i + 1]];
@@ -256,9 +258,9 @@ function buildTopology(svg, opts) {
       return t1;
     };
     tags = {
-      def: mk(672, 250, "default route", C.conv),
-      alt: mk(672, 528, "alternate route", C.react),
-      bn: mk(1028, 262, "10 Mbit/s bottleneck", C.amber, "middle"),
+      def: mk(850, 132, "default route (via s2)", C.routeDef),
+      alt: mk(850, 690, "alternate route (via s3)", C.routeAlt),
+      bn: mk(1080, 226, "10 Mbit/s bottleneck", C.amber, "start"),
     };
   }
 
@@ -282,7 +284,7 @@ function buildTopology(svg, opts) {
       if (bottleneckRing) bottleneckRing.setAttribute("opacity", String(0.42 * amount));
       if (tags.bn) {
         tags.bn.setAttribute("opacity", String(amount));
-        tags.bn.setAttribute("y", String(262 + Math.sin(amount * 6.283) * 2));
+        tags.bn.setAttribute("y", String(226 + Math.sin(amount * 6.283) * 2));
       }
     },
     revealNode(id, opacityVal) { if (nodeEls[id]) nodeEls[id].style.opacity = String(opacityVal); },
@@ -688,12 +690,12 @@ BUILDERS.reactive = function buildReactiveScene(root) {
 
   const counterPanel = el("div", "panel");
   counterPanel.style.cssText = "padding:22px 30px;";
-  const counterLabel = el("div", "panel-label", `Route changes \u2014 ${focus.run_id}`);
+  const counterLabel = el("div", "panel-label", `Route changes \u2014 ${trials.length === 2 ? "both" : "all " + trials.length} reactive trials`);
   const counterValue = el("div");
   counterValue.style.cssText = "font-size:96px; font-weight:800; color:var(--react); font-variant-numeric:tabular-nums; margin-top:4px;";
   const counterNote = el("div");
   counterNote.style.cssText = "font-size:20px; color:var(--dim);";
-  counterNote.textContent = "counted from the recorded decision log";
+  counterNote.textContent = "sum of the recorded decision logs";
   counterPanel.append(counterLabel, counterValue, counterNote);
   left.append(counterPanel);
 
@@ -743,7 +745,7 @@ BUILDERS.reactive = function buildReactiveScene(root) {
       strip.append(svgEl("rect", {
         x: frame.X(seg.start_s), y: stripY0,
         width: Math.max(1, frame.X(seg.end_s) - frame.X(seg.start_s)), height: stripH,
-        rx: 4, fill: isDefault ? "rgba(77,163,255,0.9)" : "rgba(255,148,64,0.92)",
+        rx: 4, fill: isDefault ? C.routeDef : C.routeAlt,
         stroke: "rgba(255,255,255,0.14)", "stroke-width": 1,
       }));
     }
@@ -755,7 +757,7 @@ BUILDERS.reactive = function buildReactiveScene(root) {
       }));
     }
     const stripLabel = svgEl("text", { x: frame.L, y: stripY0 + stripH + 22, class: "axis-note" });
-    stripLabel.textContent = "active route \u2014 blue: default via s2 \u00b7 orange: alternate via s3";
+    stripLabel.textContent = "active route \u2014 light: default via s2 \u00b7 violet: alternate via s3";
     svg.append(stripLabel);
     const nowLine = svgEl("line", {
       y1: frame.T, y2: stripY0 + stripH + 4, stroke: "rgba(255,255,255,0.75)", "stroke-width": 2.5,
@@ -790,8 +792,10 @@ BUILDERS.reactive = function buildReactiveScene(root) {
     }
     topoArt.tick(lt);
 
+    let totalCount = 0;
     for (const lane of lanes) {
       const count = lane.trial.route_changes.filter((c) => c.elapsed_s <= trialTime).length;
+      totalCount += count;
       lane.counter.textContent = String(count);
       const lastChange = lane.trial.route_changes
         .filter((c) => c.elapsed_s <= trialTime)
@@ -803,6 +807,7 @@ BUILDERS.reactive = function buildReactiveScene(root) {
       lane.nowLine.setAttribute("x2", lane.frame.X(trialTime));
       lane.nowLine.setAttribute("opacity", "0.8");
     }
+    counterValue.textContent = String(totalCount);
   };
 };
 
@@ -816,7 +821,7 @@ BUILDERS.comparison = function buildComparisonScene(root) {
   const head = sceneHead(
     "Scene 4 \u00b7 Measured performance \u2014 published values",
     "Congested phase: conventional vs reactive",
-    `Published measured values \u2014 congested phase (40\u201360 s), mean of ${pub.n_by_policy[POLICY_CONV]} trials per policy, ${pub.seed_text}`,
+    `Published measured values \u2014 congested phase (40\u201360 s), ${pub.n_by_policy[POLICY_CONV]} trials per policy, ${pub.seed_text}`,
     [{ text: `RECORDED MININET REPLAY \u2014 ${allRunIds().join(", ")}`, cls: "recorded" }],
   );
   inner.append(head);
@@ -839,8 +844,8 @@ BUILDERS.comparison = function buildComparisonScene(root) {
     { key: "goodput_mbit_s", label: "Goodput (Mbit/s)", digits: 2 },
     { key: "loss_pct", label: "Packet loss (%)", digits: 2 },
     { key: "rtt_mean_ms", label: "Mean RTT (ms)", digits: 2 },
-    { key: "route_changes", label: "Route changes (per trial)", digits: 0 },
-    { key: "flow_mods_mid_trial", label: "Mid-trial flow mods (per trial)", digits: 0 },
+    { key: "route_changes", label: "Route changes", digits: 0 },
+    { key: "flow_mods_mid_trial", label: "Mid-trial flow mods", digits: 0 },
   ];
   const rows = metricDefs.map((def) => {
     const values = {
@@ -886,10 +891,10 @@ BUILDERS.comparison = function buildComparisonScene(root) {
   const cells = verif.comparison || [];
   const nPass = cells.filter((c) => c.status === "PASS").length;
   if (verif.comparison_all_pass) {
-    chip.textContent = `\u2713 verified: all ${cells.length} export-time checks PASS against these artifacts`;
+    chip.textContent = `Verified: all ${cells.length} export-time checks PASS against these artifacts`;
   } else {
     chip.className = "verify-chip fail";
-    chip.textContent = `\u26a0 ${nPass}/${cells.length} export-time checks PASS for this dataset \u2014 see export_replay.py output`;
+    chip.textContent = `Check: ${nPass}/${cells.length} export-time checks PASS for this dataset \u2014 see export_replay.py output`;
   }
   chipRow.append(chip);
   inner.append(chipRow);
@@ -942,15 +947,15 @@ BUILDERS.simulation = function buildSimulationScene(root) {
   body.style.cssText = "display:flex; gap:44px; margin-top:26px; align-items:stretch;";
 
   const metricDefs = [
-    { key: "loss_pct", label: "Modeled packet loss (%)", digits: 2, lower: "reactive" },
-    { key: "route_changes", label: "Mean route changes (per trial)", digits: 2, lower: "reactive" },
-    { key: "flow_mods", label: "Mean flow modifications (per trial)", digits: 0, lower: "reactive" },
+    { key: "loss_pct", label: "Modeled loss (%)", digits: 2, lower: "reactive" },
+    { key: "route_changes", label: "Mean route changes", digits: 2, lower: "reactive" },
+    { key: "flow_mods", label: "Mean flow modifications", digits: 0, lower: "reactive" },
   ];
   const rowsBox = el("div");
   rowsBox.style.cssText = "flex: 1 1 auto; display:flex; flex-direction:column; gap:16px; padding-top:10px;";
   const legend = el("div", "reveal");
   legend.style.cssText = "display:flex; gap:44px; font-size:24px; font-weight:700; margin-bottom:4px;";
-  for (const [name, color] of [["Reactive (modeled)", C.amber], ["AdaptiveFlow (modeled)", C.teal]]) {
+  for (const [name, color] of [["Reactive (modeled)", C.react], ["AdaptiveFlow (modeled)", C.teal]]) {
     const item = el("div", undefined, name);
     item.style.cssText = `color:${color}; display:flex; align-items:center; gap:12px;`;
     const swatch = el("span");
@@ -973,7 +978,7 @@ BUILDERS.simulation = function buildSimulationScene(root) {
     const bars = el("div");
     bars.style.cssText = "display:flex; flex-direction:column; gap:8px;";
     const barPairs = [
-      { v: reactive, color: C.amber, glow: "rgba(255,194,75,0.3)" },
+      { v: reactive, color: C.react, glow: "rgba(255,148,64,0.3)" },
       { v: adaptive, color: C.teal, glow: "rgba(43,217,200,0.3)" },
     ].map((pair) => {
       const line = el("div");
@@ -1009,7 +1014,7 @@ BUILDERS.simulation = function buildSimulationScene(root) {
   calloutText.textContent = highlightParts ? highlightParts[2] : "";
   const calloutSub = el("div");
   calloutSub.style.cssText = "font-size:22px; color:var(--muted); margin-top:10px;";
-  calloutSub.textContent = `AdaptiveFlow ${pub.adaptiveflow.route_changes} vs reactive ${pub.reactive.route_changes} per trial (modeled)`;
+  calloutSub.textContent = `AdaptiveFlow ${pub.adaptiveflow.route_changes} vs Reactive ${pub.reactive.route_changes} mean route changes (modeled)`;
   callout.append(calloutBig, calloutText, calloutSub);
   calloutCol.append(callout);
 
@@ -1236,7 +1241,7 @@ function buildStartScreen() {
   const meta = document.getElementById("start-meta");
   meta.textContent = `data: ${allRunIds().join(" \u00b7 ")} \u2014 ${D().dataset.seed_text} \u2014 exported ${D().exported_at}`;
   if (D().fixture) {
-    meta.textContent += "  \u26a0 synthetic fixture data";
+    meta.textContent += "  \u2014 synthetic fixture data";
   }
 }
 
@@ -1252,7 +1257,7 @@ function buildWatermarkTile() {
     fill: "rgba(255,194,75,0.13)",
     "font-size": "34", "font-weight": "800", "letter-spacing": "0.08em",
   });
-  text.textContent = "TEST FIXTURE DATA \u2014 NOT RESEARCH MEASUREMENTS";
+  text.textContent = "TEST FIXTURE DATA \u2014 NOT RESEARCH MEASUREMENTS \u00b7 ";
   pattern.append(text);
   defs.append(pattern);
   svg.append(defs);
