@@ -112,6 +112,13 @@ class AdaptiveFlowParams:
     switch_budget: int = 4         # N_max: route changes allowed per window
     budget_window_s: float = 30.0  # W
     background_alpha: float = 0.3  # smoothing of the background-rate estimate
+    # Ablation switches (M4B).  The defaults are the M4A design.
+    counterfactual_return: bool = True  # False: return when the ACTIVE route looks idle
+    use_loss_evidence: bool = True      # False: ignore the delivered/offered ratio
+    # Post-hoc revision r1 (M4B finding "stale loss evidence"): also require
+    # the newest raw delivery ratio to show loss, so an overload that has
+    # already ended cannot trigger a move.  False reproduces M4A exactly.
+    fresh_loss_evidence: bool = False
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.low <= self.high:
@@ -137,6 +144,7 @@ class _State:
     last_change_s: float | None = None
     recent_changes: deque = field(default_factory=deque)
     delivery_ratio: float = 1.0       # smoothed delivered / offered
+    raw_delivery_ratio: float = 1.0   # newest unsmoothed delivered / offered
 
 
 class AdaptiveFlowPolicy:
@@ -181,13 +189,19 @@ class AdaptiveFlowPolicy:
             return
         raw = min(1.0, max(0.0, float(observation.egress_rate_bps)) / offered)
         alpha = self.params.background_alpha
+        self._state.raw_delivery_ratio = raw
         self._state.delivery_ratio = alpha * raw + (1.0 - alpha) * self._state.delivery_ratio
 
     def _delivery(self, observation: Observation) -> tuple[float, bool]:
         """Delivered rate of the managed aggregate and whether it is lossy."""
         offered = max(0.0, float(observation.ingress_rate_bps))
+        if not self.params.use_loss_evidence:
+            return offered, False
         ratio = self._state.delivery_ratio
-        return offered * ratio, ratio < 1.0 - self.params.loss_tolerance
+        lossy = ratio < 1.0 - self.params.loss_tolerance
+        if self.params.fresh_loss_evidence:
+            lossy = lossy and self._state.raw_delivery_ratio < 1.0 - self.params.loss_tolerance
+        return offered * ratio, lossy
 
     def _update_background(self, observation: Observation) -> None:
         """Equation 4.2: background = measured rate minus the managed share.
@@ -259,7 +273,20 @@ class AdaptiveFlowPolicy:
             state.over_since = now if state.over_since is None else state.over_since
         else:
             state.over_since = None
-        if active != default and rho_default_upper <= params.low:
+        if params.counterfactual_return:
+            return_signal = rho_default_upper
+        else:
+            # Ablation: the reactive baseline's return test - the measured
+            # utilization of the route the traffic is on now.
+            return_signal = max(
+                (
+                    float(observation.link_rates_bps.get(lid, 0.0)) / network.capacity_bps[lid]
+                    for lid in network.route_links(active)
+                    if lid in network.core_links
+                ),
+                default=0.0,
+            )
+        if active != default and return_signal <= params.low:
             state.safe_since = now if state.safe_since is None else state.safe_since
         else:
             state.safe_since = None
@@ -317,4 +344,5 @@ class AdaptiveFlowPolicy:
         state.over_since = None
         state.safe_since = None
         state.delivery_ratio = 1.0  # the new route starts with a clean record
+        state.raw_delivery_ratio = 1.0
         return target
