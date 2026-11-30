@@ -14,10 +14,10 @@ from pptx.enum.shapes import PP_PLACEHOLDER
 DECK = Path(__file__).resolve().parents[1] / "AdaptiveFlow.pptx"
 TITLES = ["AdaptiveFlow", "Introduction", "Motivation & Challenges", "Literature Review", "Contributions",
           "Implementation", "Demo", "Results", "Conclusion", "References"]
-SLIDE8 = ["9.59", "14.68", "31.70%", "0%", "770.79", "57.79", "872", "258.5", "0", "15",
+SLIDE8 = ["9.59", "14.68", "31.70%", "0%", "770.79", "57.79", "872", "258.5", "0", "15", "0", "180", "Route changes / trial", "Flow mods / trial",
           "15.10%", "7.75%", "58.48", "1.87", "702", "22", "96.8%",
           "MEASURED — MININET", "SIMULATED — OFFLINE MODEL",
-          "Two trials per policy, seed 42, congested phase.",
+          "Two trials per policy, seed 42, congested phase. Reactive totals: 30 route changes, 360 mid-trial flow mods.",
           "Four topologies, six workloads, 30 seeds per case. Synthetic demand; not measurements.",
           "fewer modeled route changes"]
 REFS = [

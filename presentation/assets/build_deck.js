@@ -69,7 +69,7 @@ const SLIDES = [
     notes:
       "When offered load exceeds a link's capacity, queues build up, delay rises and packets are dropped, while an alternate path may sit underutilized. " +
       "The obvious fix is reactive routing: move traffic away when a link gets hot. The problem is oscillation. Once traffic moves away, the original path looks idle again, the policy moves back, and it congests again. " +
-      "We saw exactly this in our measured Mininet runs: the reactive policy repeatedly switched routes during the congested phase in both reactive trials, 15 route changes in total across the measured reactive runs. " +
+      "We saw exactly this in our measured Mininet runs: the reactive policy repeatedly switched routes during the congested phase in both reactive trials: 15 route changes in each trial, 30 across the two measured reactive runs, with 180 mid-trial flow modifications per trial, 360 in total. " +
       "The frame on the right is reserved for the measured route timeline figure, cmp-route-timeline.png, which is produced on the experiment machine and will be dropped in here. " +
       "There are two more constraints. The controller only sees what it polls, so monitoring is delayed and noisy, and every route change costs control-plane work in the form of flow-rule updates. " +
       "So the core trade-off is responsiveness versus stability.",
@@ -117,7 +117,7 @@ const SLIDES = [
     time: "2:15",
     notes:
       "There are two separate kinds of evidence on this slide and they must not be mixed. " +
-      "On the left are measurements from Mininet, conventional versus reactive, in the congested phase, two trials per policy with seed 42. Reactive routing raised goodput from 9.59 to 14.68 megabits per second, removed packet loss, which was 31.70 percent under conventional routing, and cut mean round-trip time from about 771 to about 58 milliseconds. P95 round-trip time fell from 872 to 258.5 milliseconds. The price is in the last row: zero route changes for conventional, 15 for reactive. " +
+      "On the left are measurements from Mininet, conventional versus reactive, in the congested phase, two trials per policy with seed 42. Reactive routing raised goodput from 9.59 to 14.68 megabits per second, removed packet loss, which was 31.70 percent under conventional routing, and cut mean round-trip time from about 771 to about 58 milliseconds. P95 round-trip time fell from 872 to 258.5 milliseconds. The price is in the last two rows: zero route changes for conventional, 15 per trial for reactive, which is 30 across both trials, and 180 mid-trial flow modifications per reactive trial, 360 in total. " +
       "On the right are simulated results from our offline fluid model, reactive versus AdaptiveFlow. These use synthetic demand and are not measurements. Across four topologies, six workloads and 30 seeds per case, modeled loss was 15.10 percent for reactive and 7.75 percent for AdaptiveFlow. Mean route changes per trial dropped from 58.48 to 1.87, and mean flow-mods from 702 to 22. " +
       "That is 96.8 percent fewer modeled route changes. " +
       "The numbers on the two sides come from different settings, so they should not be compared with each other. The study report also has ablation and performance figures, which we can show in questions.",
@@ -353,8 +353,8 @@ function diamond(s, g, opt = {}) {
   box(s, { x: px, y: 5.3, w: pw, h: 1.4, fill: REAC_TINT, line: null, name: "route changes card" });
   text(s, "15", { x: px + 0.3, y: 5.3, w: 1.3, h: 1.4, fontSize: 54, bold: true, color: REAC, valign: "middle" });
   text(s, [
-    { text: "route changes, measured in Mininet", options: { bold: true, color: NAVY, fontSize: 18, breakLine: true } },
-    { text: "Reactive policy: repeated switching in both trials during the congested phase", options: { color: INK, fontSize: 16 } },
+    { text: "route changes per reactive trial, measured in Mininet", options: { bold: true, color: NAVY, fontSize: 18, breakLine: true } },
+    { text: "30 across both trials; 180 flow modifications per trial (360 in total)", options: { color: INK, fontSize: 16 } },
   ], { x: px + 1.7, y: 5.3, w: pw - 1.95, h: 1.4, valign: "middle" });
 }
 
@@ -507,9 +507,10 @@ function diamond(s, g, opt = {}) {
     [cellL("Packet loss"), cellN("31.70%"), cellN("0%", true)],
     [cellL("Mean RTT (ms)"), cellN("770.79"), cellN("57.79", true)],
     [cellL("P95 RTT (ms)"), cellN("872"), cellN("258.5", true)],
-    [cellL("Route changes"), cellN("0", true), cellN("15")],
-  ], { x: lx + 0.25, y: py + 1.28, w: pw - 0.5, colW: [2.2, 1.7, pw - 0.5 - 3.9], rowH: 0.52, border, margin: 0.08, objectName: "measured table" });
-  text(s, "Two trials per policy, seed 42, congested phase.", { x: lx + 0.25, y: py + 4.6, w: pw - 0.5, h: 0.6, fontSize: 14, color: MUTED, valign: "middle" });
+    [cellL("Route changes / trial"), cellN("0", true), cellN("15")],
+    [cellL("Flow mods / trial"), cellN("0", true), cellN("180")],
+  ], { x: lx + 0.25, y: py + 1.28, w: pw - 0.5, colW: [2.2, 1.7, pw - 0.5 - 3.9], rowH: 0.46, border, margin: 0.08, objectName: "measured table" });
+  text(s, "Two trials per policy, seed 42, congested phase. Reactive totals: 30 route changes, 360 mid-trial flow mods.", { x: lx + 0.25, y: py + 4.6, w: pw - 0.5, h: 0.6, fontSize: 14, color: MUTED, valign: "middle" });
 
   // ---- SIMULATED
   const rx = M + pw + 0.33;
