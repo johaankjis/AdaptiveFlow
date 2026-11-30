@@ -78,8 +78,11 @@ for i, s in enumerate(slides, 1):
     # Titles inherit their size from the layout (34 pt / 60 pt); footer and slide number are 12 pt on the layout.
     check(title_only, f"slide {i}: every non-title run has an explicit size")
     check(min(known) >= 14, f"slide {i}: min font size on slide body = {min(known):g} pt (footer/slide number on layout = 12 pt)")
-    n_pics = sum(1 for sh in s.shapes if sh.shape_type == 13)
-    check(n_pics == 0, f"slide {i}: no embedded pictures ({n_pics})")
+    pics = [sh.name for sh in s.shapes if sh.shape_type == 13]
+    # The only picture allowed: the measured route timeline on slide 3,
+    # inserted by insert_route_timeline.py (which refuses synthetic figures).
+    allowed = ["cmp-route-timeline (measured)"] if i == 3 else []
+    check(pics in ([], allowed), f"slide {i}: embedded pictures {pics} (allowed: {allowed or 'none'})")
 
 s8 = [t.strip() for t, _ in texts_and_sizes(slides[7])]
 for v in SLIDE8:
@@ -91,7 +94,11 @@ all10 = " ".join(t for t, _ in texts_and_sizes(slides[9]))
 for i, ref in enumerate(REFS, 1):
     check(ref[4:] in all10 and f"[{i}]" in all10, f"reference [{i}] verbatim")
 s3 = " ".join(t for t, _ in texts_and_sizes(slides[2]))
-check("Figure pending: cmp-route-timeline.png (measured, artifacts/figures-m3.3)" in s3, "slide 3 placeholder label")
+S3_FIGURE = any(sh.name == "cmp-route-timeline (measured)" for sh in slides[2].shapes)
+if S3_FIGURE:
+    check("Figure pending" not in s3, "slide 3: measured route timeline inserted, placeholder removed")
+else:
+    check("Figure pending: cmp-route-timeline.png (measured, artifacts/figures-m3.3)" in s3, "slide 3 placeholder label")
 s7 = " ".join(t for t, _ in texts_and_sizes(slides[6]))
 check("Recorded demo / terminal screenshot — to be inserted" in s7, "slide 7 demo placeholder label")
 s5 = [t for t, _ in texts_and_sizes(slides[4])]
@@ -103,7 +110,8 @@ check("Mininet [3]" in " ".join(t for t, _ in texts_and_sizes(slides[5])), "slid
 with zipfile.ZipFile(DECK) as z:
     media = [n for n in z.namelist() if n.startswith("ppt/media/") and not n.endswith("/")]
     blob = b"".join(z.read(n) for n in z.namelist() if n.endswith((".xml", ".rels")))
-check(not media, f"no media files in package ({media})")
+check(len(media) == (1 if S3_FIGURE else 0) and all(n.endswith(".png") for n in media),
+      f"media files in package: {media} (expected {'one PNG' if S3_FIGURE else 'none'})")
 check(b"/tmp/m33" not in blob and b"/tmp/opencode" not in blob, "no reference to /tmp/m33-* or /tmp/opencode/*")
 src = (Path(__file__).parent / "build_deck.js").read_text()
 check("/tmp/" not in src, "build script reads nothing from /tmp")
