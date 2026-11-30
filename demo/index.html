@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MapleLeaf M-Demo — AdaptiveFlow Research Replay</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="letterbox">
+  <div id="stage" aria-label="MapleLeaf research replay demo">
+
+    <!-- fixture watermark: only shown when replay.json has fixture:true -->
+    <div id="wm-banner">TEST FIXTURE DATA — NOT RESEARCH MEASUREMENTS</div>
+    <svg id="wm-tile" width="1920" height="1080" viewBox="0 0 1920 1080"
+         xmlns="http://www.w3.org/2000/svg"></svg>
+
+    <div id="error-screen">
+      <div class="error-card">
+        <div class="error-title">Replay data not found</div>
+        <div class="error-text" id="error-text"></div>
+        <div class="error-cmd" id="error-cmd"></div>
+      </div>
+    </div>
+
+    <section id="scene-start" class="scene active">
+      <div class="start-card">
+        <div class="start-kicker">AdaptiveFlow research replay</div>
+        <div class="start-title">Maple<em>Leaf</em></div>
+        <div class="start-sub" id="start-sub"></div>
+        <div class="fixture-warning">TEST FIXTURE DATA — NOT RESEARCH MEASUREMENTS</div>
+        <button id="play-button" type="button">▶&nbsp;&nbsp;Play demo</button>
+        <div class="shortcuts" id="shortcuts">
+          <span><b>Space</b> pause / resume</span>
+          <span><b>R</b> restart</span>
+          <span><b>F</b> fullscreen</span>
+          <span><b>H</b> recording mode</span>
+        </div>
+        <div class="start-meta" id="start-meta"></div>
+      </div>
+    </section>
+
+    <!-- scenes are built by app.js into these sections -->
+    <section id="scene-topology" class="scene"></section>
+    <section id="scene-conventional" class="scene"></section>
+    <section id="scene-reactive" class="scene"></section>
+    <section id="scene-comparison" class="scene"></section>
+    <section id="scene-simulation" class="scene"></section>
+    <section id="scene-takeaway" class="scene"></section>
+
+    <div id="paused-chip">PAUSED — Space resumes</div>
+
+    <div id="hud">
+      <div id="progress-wrap" title="seek">
+        <div id="progress-fill"></div>
+      </div>
+      <div id="hud-row">
+        <div id="scene-name"></div>
+        <button class="hud-btn" id="btn-play" type="button">Pause</button>
+        <button class="hud-btn" id="btn-restart" type="button">Restart</button>
+        <button class="hud-btn" id="btn-fullscreen" type="button">Fullscreen</button>
+        <button class="hud-btn" id="btn-record" type="button">Recording mode: off</button>
+        <span id="hud-hint">Space · R · F · H</span>
+        <span id="time-text">00:00 / 01:20</span>
+      </div>
+    </div>
+
+  </div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

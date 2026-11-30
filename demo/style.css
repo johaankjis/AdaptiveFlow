@@ -1,0 +1,233 @@
+/* MapleLeaf M-Demo — research dashboard styles.
+   Designed for exactly 1920x1080; the stage scales to fit and letterboxes.
+   No frameworks, no web fonts, no external assets. */
+
+:root {
+  --bg: #04070e;
+  --stage-bg: radial-gradient(1600px 900px at 28% 18%, #10233f 0%, #0a1626 52%, #070f1c 100%);
+  --panel: rgba(15, 32, 54, 0.62);
+  --panel-solid: #0e2036;
+  --line: rgba(157, 190, 236, 0.16);
+  --text: #eaf2ff;
+  --muted: #9fb3ce;
+  --dim: #64789a;
+  --conv: #4da3ff;
+  --react: #ff9440;
+  --teal: #2bd9c8;
+  --amber: #ffc24b;
+  --good: #55e06f;
+  --bad: #ff6b5e;
+}
+
+* { margin: 0; padding: 0; box-sizing: border-box; }
+
+html, body {
+  width: 100%; height: 100%;
+  background: var(--bg);
+  overflow: hidden;
+  font-family: "Ubuntu", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  color: var(--text);
+  -webkit-font-smoothing: antialiased;
+}
+
+body.record { cursor: none; }
+body.record #hud, body.record #paused-chip { display: none !important; }
+body.record .shortcuts { display: none; }
+
+#letterbox { position: fixed; inset: 0; }
+
+#stage {
+  position: absolute;
+  left: 50%; top: 50%;
+  width: 1920px; height: 1080px;
+  transform: translate(-50%, -50%);
+  transform-origin: center;
+  background: var(--stage-bg);
+  overflow: hidden;
+}
+
+/* ------------------------------------------------------------------ scenes */
+
+.scene {
+  position: absolute; inset: 0;
+  opacity: 0; visibility: hidden;
+  transition: opacity 0.55s ease;
+  pointer-events: none;
+}
+.scene.active { opacity: 1; visibility: visible; pointer-events: auto; }
+
+.scene-inner { position: absolute; inset: 0; padding: 48px 54px 96px; }
+
+.scene-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; }
+
+.scene-kicker {
+  font-size: 24px; letter-spacing: 0.28em; text-transform: uppercase;
+  color: var(--muted); font-weight: 600; margin-bottom: 10px;
+}
+.scene-title { font-size: 60px; font-weight: 700; letter-spacing: 0.01em; line-height: 1.05; }
+.scene-subtitle { font-size: 28px; color: var(--muted); margin-top: 10px; font-weight: 400; }
+
+.badges { display: flex; flex-direction: column; align-items: flex-end; gap: 10px; margin-top: 4px; }
+.badge {
+  font-size: 19px; font-weight: 600; letter-spacing: 0.06em;
+  padding: 9px 18px; border-radius: 8px;
+  border: 1px solid var(--line);
+  background: rgba(10, 24, 43, 0.85);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.badge.recorded { color: #cfe4ff; border-color: rgba(77, 163, 255, 0.45); }
+.badge.speed { color: var(--amber); border-color: rgba(255, 194, 75, 0.4); }
+.badge.topo { color: var(--muted); }
+
+/* ------------------------------------------------------------------ panels */
+
+.panel {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+}
+.panel-label {
+  font-size: 24px; font-weight: 600; color: var(--muted);
+  letter-spacing: 0.04em;
+}
+
+/* big metric tiles */
+.tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 22px; }
+.tile { padding: 22px 26px; min-height: 150px; }
+.tile .tile-label { font-size: 24px; color: var(--muted); font-weight: 600; }
+.tile .tile-value {
+  font-size: 72px; font-weight: 800; margin-top: 8px;
+  font-variant-numeric: tabular-nums; letter-spacing: -0.01em;
+  transition: color 0.3s ease;
+}
+.tile .tile-note { font-size: 20px; color: var(--dim); margin-top: 6px; }
+.tile.live .tile-value { color: var(--text); }
+.tile.dimmed .tile-value { color: var(--dim); }
+
+/* ------------------------------------------------------------------ charts */
+
+.chart-caption { font-size: 22px; color: var(--muted); font-weight: 600; }
+.axis-note { font-size: 19px; fill: var(--dim); }
+
+/* ------------------------------------------------------------------ topology */
+
+.topo-node-label { font-size: 21px; font-weight: 700; fill: var(--text); }
+.topo-node-kind { font-size: 15px; font-weight: 600; fill: var(--dim); letter-spacing: 0.14em; }
+.topo-link-cap { font-size: 17px; fill: var(--dim); font-weight: 600; }
+.topo-route-tag { font-size: 20px; font-weight: 700; letter-spacing: 0.05em; }
+
+/* ------------------------------------------------------------------ start screen */
+
+#scene-start { display: flex; }
+.start-card {
+  margin: auto; text-align: center; max-width: 1400px;
+  display: flex; flex-direction: column; align-items: center; gap: 26px;
+}
+.start-kicker { font-size: 26px; letter-spacing: 0.34em; color: var(--teal); font-weight: 700; text-transform: uppercase; }
+.start-title { font-size: 108px; font-weight: 800; letter-spacing: 0.01em; line-height: 1; }
+.start-title em { font-style: normal; color: var(--teal); }
+.start-sub { font-size: 30px; color: var(--muted); max-width: 1150px; line-height: 1.45; }
+
+.fixture-warning {
+  display: none;
+  font-size: 26px; font-weight: 800; letter-spacing: 0.05em;
+  color: #1a1205; background: var(--amber);
+  padding: 14px 26px; border-radius: 10px;
+}
+body.fixture .fixture-warning { display: block; }
+
+#play-button {
+  font: inherit; font-size: 34px; font-weight: 700;
+  color: #042220; background: var(--teal);
+  border: none; border-radius: 14px;
+  padding: 22px 74px; cursor: pointer;
+  box-shadow: 0 0 0 1px rgba(43, 217, 200, 0.4), 0 18px 60px rgba(43, 217, 200, 0.25);
+  transition: transform 0.15s ease, box-shadow 0.15s ease;
+}
+#play-button:hover { transform: translateY(-2px); box-shadow: 0 0 0 1px rgba(43, 217, 200, 0.6), 0 24px 80px rgba(43, 217, 200, 0.35); }
+
+.start-meta { font-size: 21px; color: var(--dim); }
+.shortcuts { display: flex; gap: 34px; font-size: 21px; color: var(--muted); }
+.shortcuts b {
+  display: inline-block; min-width: 34px; text-align: center;
+  border: 1px solid var(--line); border-radius: 7px;
+  padding: 3px 10px; margin-right: 9px;
+  background: rgba(255, 255, 255, 0.05); color: var(--text);
+}
+
+/* ------------------------------------------------------------------ error screen */
+
+#error-screen {
+  position: absolute; inset: 0; display: none;
+  align-items: center; justify-content: center;
+  padding: 60px; background: var(--stage-bg); z-index: 50;
+}
+#error-screen.show { display: flex; }
+.error-card { max-width: 1300px; }
+.error-title { font-size: 56px; font-weight: 800; color: var(--amber); margin-bottom: 18px; }
+.error-text { font-size: 26px; color: var(--muted); line-height: 1.5; margin-bottom: 26px; }
+.error-cmd {
+  font-family: "Ubuntu Mono", "SFMono-Regular", Consolas, monospace;
+  font-size: 25px; color: var(--text);
+  background: #06101f; border: 1px solid var(--line); border-radius: 12px;
+  padding: 22px 28px; white-space: pre-wrap; line-height: 1.6;
+}
+
+/* ------------------------------------------------------------------ HUD */
+
+#hud {
+  position: absolute; left: 0; right: 0; bottom: 0;
+  padding: 14px 54px 20px;
+  background: linear-gradient(to top, rgba(4, 7, 14, 0.88), rgba(4, 7, 14, 0));
+}
+#progress-wrap { position: relative; height: 10px; border-radius: 5px; background: rgba(255,255,255,0.09); cursor: pointer; }
+#progress-fill { position: absolute; left: 0; top: 0; bottom: 0; width: 0; border-radius: 5px; background: var(--teal); }
+.progress-marker { position: absolute; top: -4px; width: 2px; height: 18px; background: rgba(255,255,255,0.35); border-radius: 1px; }
+#hud-row { display: flex; align-items: center; gap: 18px; margin-top: 12px; }
+#time-text { font-size: 21px; color: var(--muted); font-variant-numeric: tabular-nums; margin-left: auto; }
+#scene-name { font-size: 21px; color: var(--teal); font-weight: 700; min-width: 180px; }
+.hud-btn {
+  font: inherit; font-size: 19px; font-weight: 600; color: var(--muted);
+  background: rgba(255,255,255,0.05); border: 1px solid var(--line);
+  border-radius: 9px; padding: 9px 18px; cursor: pointer;
+  transition: color 0.15s ease, border-color 0.15s ease;
+}
+.hud-btn:hover { color: var(--text); border-color: rgba(255,255,255,0.35); }
+.hud-btn.on { color: var(--teal); border-color: rgba(43, 217, 200, 0.55); }
+#hud-hint { font-size: 17px; color: var(--dim); }
+
+#paused-chip {
+  position: absolute; top: 26px; left: 50%; transform: translateX(-50%);
+  font-size: 22px; font-weight: 700; letter-spacing: 0.08em;
+  color: var(--amber); border: 1px solid rgba(255, 194, 75, 0.5);
+  background: rgba(20, 14, 2, 0.85);
+  padding: 10px 22px; border-radius: 999px; z-index: 30;
+}
+
+/* ------------------------------------------------------------------ fixture watermark */
+
+#wm-banner {
+  display: none; z-index: 40;
+  position: absolute; top: 0; left: 0; right: 0;
+  text-align: center;
+  font-size: 27px; font-weight: 800; letter-spacing: 0.1em;
+  color: #140e02; background: var(--amber);
+  padding: 9px 0;
+}
+body.fixture #wm-banner { display: block; }
+#wm-tile { display: none; }
+body.fixture #wm-tile { display: block; z-index: 39; position: absolute; inset: 0; pointer-events: none; }
+
+/* ------------------------------------------------------------------ misc animation helpers */
+
+.reveal { opacity: 0; }
+.pop-in { transform: scale(0.82); opacity: 0; transition: none; }
+
+.verify-chip {
+  display: inline-flex; align-items: center; gap: 12px;
+  font-size: 22px; font-weight: 600;
+  border-radius: 10px; padding: 12px 22px;
+}
+.verify-chip.pass { color: var(--good); border: 1px solid rgba(85, 224, 111, 0.45); background: rgba(24, 48, 30, 0.55); }
+.verify-chip.fail { color: var(--amber); border: 1px solid rgba(255, 194, 75, 0.5); background: rgba(48, 36, 10, 0.55); }

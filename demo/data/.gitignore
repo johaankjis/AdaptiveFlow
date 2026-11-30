@@ -1,0 +1,4 @@
+replay.json
+*.json
+!.gitignore
+!README.md
