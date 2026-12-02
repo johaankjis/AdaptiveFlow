@@ -487,6 +487,10 @@ class RecordedTraceTest(unittest.TestCase):
         self.assertEqual(_resample(intervals, 5.0, 0.5),
                          (4.0, 4.0, 8.0, 8.0, 0.0, 0.0, 2.0, 2.0, 0.0, 0.0))
 
+    def test_resample_conserves_bits_across_unaligned_boundaries(self):
+        self.assertEqual(_resample([(0.125, 0.625, 8.0), (0.625, 0.75, 16.0)], 0.75, 0.5),
+                         (6.0, 6.0))
+
     def test_loading_never_modifies_the_run_directory(self):
         def digest():
             return {

@@ -52,6 +52,8 @@ def main(argv: "list[str] | None" = None) -> int:
     parser.add_argument("--evaluation", action="append", default=[], metavar="RUN_DIR")
     parser.add_argument("--topology", default=DEFAULT_TOPOLOGY)
     parser.add_argument("--no-figures", action="store_true")
+    parser.add_argument("--allow-offline-fixtures", action="store_true",
+                        help="accept offline-dry-run inputs and label them as fixtures")
     args = parser.parse_args(argv)
 
     output_dir = Path(args.output_dir).resolve()
@@ -65,7 +67,7 @@ def main(argv: "list[str] | None" = None) -> int:
             print(f"error: --output-dir must not be inside the run directory {run_dir}",
                   file=sys.stderr)
             return 2
-    if output_dir.exists() and any(output_dir.iterdir()):
+    if output_dir.exists() and (not output_dir.is_dir() or any(output_dir.iterdir())):
         print(f"error: refusing to write into non-empty directory {output_dir}", file=sys.stderr)
         return 2
     if not 1 <= args.seeds <= len(CONFIRMATION_SEEDS) or args.jobs < 1:
@@ -77,7 +79,11 @@ def main(argv: "list[str] | None" = None) -> int:
     if labelled:
         try:
             topology = load_topology(args.topology)
-            recorded = [validate_recorded_trial(p, label, topology) for p, label in labelled]
+            recorded = [validate_recorded_trial(p, label, topology,
+                                                allow_offline_fixtures=args.allow_offline_fixtures)
+                        for p, label in labelled]
+            if len({trial["run_id"] for trial in recorded}) != len(recorded):
+                raise ValueError("duplicate run ID across trial artifacts")
         except (OSError, ValueError, KeyError) as error:
             print(f"error: {type(error).__name__}: {error}", file=sys.stderr)
             return 2

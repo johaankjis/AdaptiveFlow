@@ -41,12 +41,19 @@ def render_m4c_report(validation: Mapping[str, Any], bounds: Mapping[float, Any]
             f"{row['switch_outage_s']} | {row['simulated_congested_loss_pct']:.2f} / "
             f"{row['recorded_congested_loss_pct']:.2f} | {row['loss_error_pp']:+.2f} | "
             f"{row['simulated_route_changes']} / {row['recorded_route_changes']} |")
-    lines += ["", "## 2. Swap-outage bound (inference from evaluation data)", ""]
+    lines += ["", "## 2. Swap-outage and stranded-backlog sensitivity", "",
+              "The reported reactive loss motivated the zero-outage case. Agreement "
+              "at that setting is not independent validation. Grid results are "
+              "conditional on the model and do not measure the live swap outage.", ""]
     for resolution, bound in bounds.items():
         lines.append(
             f"- Recorded 0 % read with resolution {resolution} %: largest consistent grid "
             f"outage {bound['largest_consistent_grid_outage_s']} s, smallest inconsistent "
             f"{bound['smallest_inconsistent_grid_outage_s']} s ({bound['model']} model).")
+    for row in validation["stranded_backlog_sensitivity"]:
+        lines.append(
+            f"- Dropping old-route managed backlog: {row['simulated_congested_loss_pct']:.2f} % "
+            f"simulated reactive loss at {row['switch_outage_s']} s outage.")
     lines += ["", "## 3. Confirmation study (SIMULATED, seeds "
               f"{confirmation['seeds'][0]}-{confirmation['seeds'][-1]})", ""]
     for key, block in confirmation["runs"].items():
@@ -61,6 +68,8 @@ def render_m4c_report(validation: Mapping[str, Any], bounds: Mapping[float, Any]
             f"{m} {_ci(s)}" for m, s in block["r1_minus_original"].items()), ""]
     decision = confirmation["r1_decision"]
     lines += ["## 4. Pre-declared r1 rule", "", confirmation["r1_rule"]["statement"], "",
+              "The rule and results share their first repository commit. "
+              "The repository does not independently timestamp the rule before analysis.", "",
               f"**Outcome: {'adopt r1' if decision['adopt_r1'] else 'keep the original'}.**", ""]
     for check in decision["checks"]:
         lines.append(f"- {check['model']}: (a) {check['a_loss_upper_pp']:+.3f} pp "

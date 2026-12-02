@@ -6,9 +6,10 @@ Status: **for review**. Offline only. Base commit `7efb673`, branch
 
 > **Data labels.** RECORDED = values from the recorded trials, here as
 > reported by the operator from the M4B run (per-trial traces are not in the
-> development container). SIMULATED = offline model output. INFERENCE = a
-> conclusion drawn from evaluation data, never used to set a parameter
-> evaluated on the same data. Every table and figure carries one of these.
+> development container). SIMULATED = offline model output. INFERENCE =
+> a conditional interpretation of the reported evidence. The reactive loss
+> motivated the zero-outage case, so its agreement at zero outage is an
+> informed sensitivity result rather than independent loss validation.
 
 ## 1. The discrepancy
 
@@ -65,8 +66,9 @@ used); Q5 propagation delay and HTB burst ignored.
 
 ### 2.5 New outputs
 
-Queueing delay on the active route (demand-weighted mean and 95th
-percentile) and *reorder exposure*: the share of traffic still queued on the
+Queueing delay on the active route (demand-weighted mean and an unweighted
+95th percentile of end-of-interval delay during offered traffic) and
+*reorder exposure*: the share of traffic still queued on the
 old route when a route change occurs.
 
 ## 3. Validation with a calibration / evaluation split
@@ -90,19 +92,28 @@ when the queue model was written. No parameter was fitted.
 
 Findings:
 
-1. **The calibration discrepancy is explained without fitting.** The buffer
+1. **A finite buffer accounts for most of the discrepancy in the planned-demand replay.** The buffer
    absorbs 1000 packets (8.2 Mbit of payload) over the 20 s congested phase
    and delivers them after the flows stop; that is 2.8 of the 2.95 points.
    (The fluid figure here, 34.65 %, differs from M4B's trace-driven 34.33 %
    because it uses the plan, not the measured trace.)
-2. **The evaluation result requires both the queue and a near-zero swap
-   outage.** Neither alone reproduces 0 % loss.
+2. At M4B's 0.1 s outage assumption the queue replay predicts 7.50 % loss,
+   versus the operator-reported 0 %. The zero-outage scenario agrees only
+   when the replay allows old-route backlog to drain. Removing rules on
+   the old route can prevent packets already buffered upstream from
+   reaching the destination. Discarding that backlog raises predicted
+   reactive loss to 6.93 % at zero outage and 10.93 % at 0.1 s on the
+   planned trace. These are alternate model assumptions, not measurements
+   of the switch data plane. See the [recorded validation handoff](m4c-recorded-validation.md).
 3. **Route changes agree within the M4A tolerance** (16 against 15, inside
    ±30 %) in every model; route-change counts were never the problem.
 
 ### 3.1 Swap-outage bound (INFERENCE FROM EVALUATION DATA)
 
-The reactive trials' recorded 0 % loss bounds the outage per route change.
+The operator-reported 0 % loss constrains the outage values in this
+planned-demand sensitivity grid. The result is conditional on the queue
+model, workload, and rounding assumptions. The replay does not measure
+rule-installation latency or establish a bound on the live outage.
 Queue model, planned workload:
 
 | If "0 %" was rounded to | Largest consistent outage | Smallest inconsistent outage |
@@ -138,7 +149,7 @@ paired across policies. Mean [95 % bootstrap interval over seeds].
 | AdaptiveFlow (original) | 7.74 [7.62, 7.87] | 1.71 [1.63, 1.79] |
 | AdaptiveFlow r1 | 7.64 [7.51, 7.77] | 0.84 [0.76, 0.93] |
 
-### 4.2 Queue model, no outage (best supported by the recorded data)
+### 4.2 Queue model, zero-outage sensitivity case
 
 | Policy | Loss (%) | Route changes | p95 queueing delay (ms) | Reorder-exposed (%) |
 |---|---:|---:|---:|---:|
@@ -152,10 +163,10 @@ Per topology (queue model, no outage; loss % / p95 delay ms): reactive is at
 `dominant-alternate` but 7.91 % / 449 ms on `balanced`, 9.11 % / 567 ms on
 `weaker-alternate` and 7.90 % / 428 ms on `three-balanced`.
 
-**This reverses the M4B loss conclusion.** In M4B, AdaptiveFlow lost
-7.35 points less than reactive routing. Under the model that reproduces the
-recorded trials, reactive routing loses nothing and has lower queueing
-delay than AdaptiveFlow on every topology. The mechanism (figure
+The loss ranking depends on the model. In M4B simulations, AdaptiveFlow
+lost 7.35 points less than reactive routing. In the zero-outage queue case
+with backlog delivery, reactive routing loses nothing and has lower
+queueing delay on the non-dominant topologies. The mechanism (figure
 `m4c-queue-mechanism`): reactive routing returns to the congested path for
 one interval at a time, part-fills its buffer, and lets the buffer drain
 while traffic is on the other path. That is time-division multipath, and the
@@ -166,8 +177,8 @@ What AdaptiveFlow still does better in the queue model: about 70 times fewer
 route changes (1.3 against 97 per 120 s), about 20 times less traffic
 exposed to reordering (0.43 % against 9.6 %), and lower delay on the
 dominant-alternate topology. With a 0.1 s outage reactive routing loses
-8.95 %, close to conventional, so the comparison hinges on the outage the
-recorded data bound to near zero.
+8.95 %, close to conventional. The live outage and the fate of packets
+buffered during a swap both remain unmeasured.
 
 ## 5. Original AdaptiveFlow versus r1
 
@@ -236,8 +247,9 @@ written verbatim to `captions.md`.
    their aggregation and phase assumed. The trace-driven version of every
    comparison in section 3 is implemented but has not been run.
 2. **The validation is not blind.** The model was written after the
-   recorded values were known. Its only defence against overfitting is that
-   it has no free parameter, and that the RTT check (3.2) is untouched.
+   recorded values were known, and the reactive loss informed the
+   zero-outage assumption. The RTT comparison (3.2) uses an outcome that
+   did not inform that assumption.
 3. **The netem buffer of 1000 packets is inferred from Mininet's defaults,
    not observed.** If it is different, every queue-model number changes.
 4. **The queue model assumes FIFO proportional mixing and fluid service.**
@@ -250,16 +262,18 @@ written verbatim to `captions.md`.
 7. **Open-loop UDP throughout.** Reactive routing's time-division multipath
    would interact badly with TCP (reordering, delay variation); the model
    cannot show this.
-8. **The r1 adoption margins were set by the author of r1.**
+8. **The r1 adoption margins were set by the author of r1.** The rule and
+   results first appear together in Git, which cannot verify when the
+   author chose the margins.
 9. **The synthetic suite and its workload classes are author-chosen.**
 10. **Single aggregate, two hosts, equal-hop paths, no splitting** (as
     before).
 
 ## 9. Consequences for the research paper
 
-1. The claim "AdaptiveFlow reduces loss compared with reactive routing" is
-   **not supported**; under the model that reproduces the recorded data the
-   opposite holds on non-dominant topologies.
+1. The simulations do not establish a live loss advantage for either
+   policy. In the zero-outage model with old-route backlog delivery,
+   reactive routing loses less on non-dominant topologies.
 2. The supportable offline claims are about **route stability, reordering
    exposure and control-plane overhead**, at the cost of loss and delay
    where no single path suffices.

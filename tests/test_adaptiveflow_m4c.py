@@ -152,12 +152,42 @@ class QueueSimulationTest(unittest.TestCase):
         second = summarize(simulate(net, ConventionalPolicy(net), demand), net)
         self.assertEqual(first["loss_pct"], second["loss_pct"])
 
+    def test_outage_spans_multiple_intervals(self):
+        for factory in (FluidNetwork, queueing.QueueingNetwork):
+            with self.subTest(model=factory.__name__):
+                network = factory(self.topology)
+                routes = network.routes
+                alternate = next(route for route in routes if route != network.default_route)
+
+                class SwitchOnce(ConventionalPolicy):
+                    def decide(self, observation):
+                        return alternate
+
+                result = simulate(network, SwitchOnce(network), [MBIT] * 5,
+                                  dt_s=0.5, switch_outage_s=1.25)
+                self.assertEqual([step.dropped_bps for step in result.steps],
+                                 [0.0, MBIT, MBIT, MBIT / 2.0, 0.0])
+
     def test_route_changes_record_stranded_traffic(self):
         net, result = self._run(lambda n: ReactiveBaselinePolicy(n, self.topology),
                                 [14 * MBIT] * 40)
         self.assertGreater(len(result.changes), 5)
         self.assertTrue(any(c["stranded_bits"] > 0 for c in result.changes))
         self.assertGreater(summarize(result, net)["reorder_exposed_pct"], 0.0)
+
+    def test_stranded_sensitivity_discards_old_route_backlog_once(self):
+        network = queueing.QueueingNetwork(self.topology)
+        alternate = next(route for route in network.routes if route != network.default_route)
+
+        class FixedAfterSwitch(ConventionalPolicy):
+            def decide(self, observation):
+                return alternate
+
+        result = simulate(network, FixedAfterSwitch(network), [14 * MBIT, 0.0, 0.0],
+                          switch_outage_s=0.0, drop_stranded=True)
+        self.assertEqual(sum(step.dropped_bps * 0.5 for step in result.steps), 2 * MBIT)
+        self.assertEqual(sum(step.delivered_bps * 0.5 for step in result.steps), 5 * MBIT)
+        self.assertEqual(network.managed_backlog_bits(network.default_route), 0.0)
 
     def test_fluid_results_are_unchanged(self):
         fluid = FluidNetwork(self.topology)
@@ -231,10 +261,12 @@ class RecordedValidationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             run = fixtures.build_run_dir(tmp, policy_id="reactive-congestion-v1", run_id="r",
                                          route_change_times=(45.0, 50.0))
-            result = validate_recorded_trial(run, "evaluation", diamond_topology())
+            result = validate_recorded_trial(run, "evaluation", diamond_topology(),
+                                             allow_offline_fixtures=True)
         self.assertEqual(result["set"], "evaluation")
         self.assertEqual({(r["model"], r["switch_outage_s"]) for r in result["simulated"]},
-                         {("fluid", 0.0), ("fluid", 0.1), ("queue", 0.0), ("queue", 0.1)})
+                         {(model, outage) for model in ("fluid", "queue", "queue-drop-stranded")
+                          for outage in (0.0, 0.1)})
         self.assertEqual(result["recorded"]["route_changes"], 2)
         for row in result["simulated"]:
             if row["model"] == "fluid":
@@ -242,9 +274,20 @@ class RecordedValidationTest(unittest.TestCase):
                                        result["recorded"]["uncongested_rtt"]["avg_ms"])
         text = render_recorded_validation([result])
         self.assertIn("EVALUATION", text)
+        self.assertIn("offline-fixture", text)
+        self.assertIn("Input quality", text)
         self.assertIn("No model parameter was fitted", text)
         with self.assertRaises(ValueError):
             validate_recorded_trial(run, "training", diamond_topology())
+
+    def test_fixture_requires_opt_in_and_policy_must_match_data_set(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conv = fixtures.build_run_dir(tmp, policy_id="conventional-shortest-path", run_id="c")
+            with self.assertRaisesRegex(ValueError, "expected live-mininet evidence"):
+                validate_recorded_trial(conv, "calibration", diamond_topology())
+            with self.assertRaisesRegex(ValueError, "evaluation requires policy"):
+                validate_recorded_trial(conv, "evaluation", diamond_topology(),
+                                        allow_offline_fixtures=True)
 
 
 class R1RuleTest(unittest.TestCase):
@@ -372,7 +415,7 @@ class ScriptTest(unittest.TestCase):
                                         route_change_times=(45.0,))
             out_dir = root / "m4c"
             code, out, err = self._main("--output-dir", str(out_dir), "--seeds", "1",
-                                        "--jobs", "4", "--no-figures",
+                                        "--jobs", "4", "--no-figures", "--allow-offline-fixtures",
                                         "--calibration", str(cal), "--evaluation", str(ev))
             self.assertEqual(code, 0, err)
             payload = json.loads(out)
@@ -380,6 +423,8 @@ class ScriptTest(unittest.TestCase):
             self.assertEqual(payload["recorded_trials"], 2)
             recorded = json.loads((out_dir / "recorded_validation.json").read_text())
             self.assertEqual([t["set"] for t in recorded["trials"]], ["calibration", "evaluation"])
+            self.assertTrue(all(t["evidence_kind"] == "offline-fixture"
+                                for t in recorded["trials"]))
             self.assertIn("Pre-declared r1 rule", (out_dir / "report.md").read_text())
 
     def test_guards(self):

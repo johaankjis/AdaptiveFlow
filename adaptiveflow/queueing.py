@@ -18,7 +18,7 @@ configuration, not fitted to recorded results:
 
 Assumptions (design section M4C-2):
 
-* Q1  one FIFO per link direction; fresh arrivals are served after the
+* Q1  one FIFO per modeled core link in the managed traffic direction; fresh arrivals are served after the
       backlog, and backlog and fresh traffic are mixed proportionally;
 * Q2  the queue is in bits, so the packet limit becomes
       ``limit * frame_bytes * 8`` bits (all packets in the experiments have
@@ -29,6 +29,8 @@ Assumptions (design section M4C-2):
       (true for ``diamond-v1`` and the M4B parallel-path suite), so queued
       traffic always drains along the route it was sent on;
 * Q5  propagation delay (5 ms per link) and HTB burst (15 kB) are ignored.
+* Q6  the frozen model delivers managed backlog on the old route after a
+      switch. The discard sensitivity case tests the opposite assumption.
 """
 
 from __future__ import annotations
@@ -113,6 +115,15 @@ class QueueingNetwork(FluidNetwork):
         """
         return sum(self._queues[lid][0] for lid in self.route_links(route)
                    if lid in self.core_links)
+
+    def discard_managed_backlog(self, route: Sequence[str]) -> float:
+        """Remove managed bits on the old route, retaining background backlog."""
+        discarded = 0.0
+        for lid in self.route_links(route):
+            if lid in self._queues:
+                discarded += self._queues[lid][0]
+                self._queues[lid][0] = 0.0
+        return discarded
 
     def _serve(self, lid: str, managed_in: float, background_in: float,
                dt_s: float) -> tuple[float, float, float]:

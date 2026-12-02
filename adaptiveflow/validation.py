@@ -5,7 +5,8 @@ Data sets
 * CALIBRATION: the conventional trials (``m2b-run-001``, ``m2b-run-002``).
   They contain no route change, so they constrain only the link model.
 * EVALUATION: the reactive trials (``m3.2-run-006``, ``m3.2-run-007``).
-  They are never used to set a model parameter.
+  The operator-reported loss motivated the zero-outage case, so their
+  loss comparison at zero outage is an informed sensitivity check.
 
 The queue model has no fitted parameter: buffer size, frame size and
 service rate come from the emulator configuration (``queueing.py``).  The
@@ -21,7 +22,7 @@ container.  This module reconstructs the offered demand from the workload
 plan (seed 42) in frame bits, and compares the simulation with the recorded
 summary values the operator reported from the M4B run
 (:data:`RECORDED_M4B`).  The definitive version of this comparison replays
-each recorded trace (``scripts/run_m4c_validation.py`` on the Ubuntu PC).
+each recorded trace (``scripts/run_m4c.py`` on the Ubuntu PC).
 """
 
 from __future__ import annotations
@@ -81,13 +82,15 @@ def planned_demand_frame_bps(seed: int = 42, dt_s: float = 0.5):
     return scenario, tuple(d * FRAME_FACTOR for d in scenario.demand_bps)
 
 
-def _run(policy_key: str, model: str, outage_s: float, seed: int = 42) -> dict[str, Any]:
+def _run(policy_key: str, model: str, outage_s: float, seed: int = 42,
+         *, drop_stranded: bool = False) -> dict[str, Any]:
     scenario, demand = planned_demand_frame_bps(seed)
     network = QueueingNetwork(scenario.topology) if model == "queue" else FluidNetwork(
         scenario.topology)
     policy = (ConventionalPolicy(network) if policy_key == "conventional"
               else ReactiveBaselinePolicy(network, scenario.topology))
-    result = simulate(network, policy, demand, dt_s=scenario.dt_s, switch_outage_s=outage_s)
+    result = simulate(network, policy, demand, dt_s=scenario.dt_s, switch_outage_s=outage_s,
+                      drop_stranded=drop_stranded)
     summary = summarize(result, network, phases=scenario.phases)
     return {
         "congested_loss_pct": summary["loss_pct_congested"],
@@ -121,13 +124,22 @@ def validate_against_reported(outages: Sequence[float] = (0.0, 0.1)) -> dict[str
         "inputs": "demand reconstructed from the workload plan (seed 42) x frame factor "
                   f"{FRAME_FACTOR:.4f}; recorded values as reported by the operator",
         "fitted_parameters": [],
+        "outage_selection": "zero outage motivated by operator-reported reactive loss",
+        "stranded_backlog_sensitivity": [
+            {
+                "switch_outage_s": outage,
+                "simulated_congested_loss_pct": _run(
+                    "reactive", "queue", outage, drop_stranded=True)["congested_loss_pct"],
+            }
+            for outage in outages
+        ],
         "rows": rows,
     }
 
 
 def outage_bound(*, recorded_loss_pct: float, resolution_pct: float,
                  model: str = "queue") -> dict[str, Any]:
-    """Largest swap outage consistent with the reactive trials' recorded loss.
+    """Largest tested swap outage consistent with the reported loss under the model.
 
     INFERENCE FROM EVALUATION DATA.  The simulated reactive congested-phase
     loss is computed over :data:`OUTAGE_GRID_S`; the bound is the largest

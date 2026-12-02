@@ -13,6 +13,7 @@ recorded demand trace is a model-based counterfactual, not a measurement.
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -41,15 +42,19 @@ class RecordedTrace:
     recorded_change_times_s: tuple[float, ...]  # route changes the live trial made
     recorded_bottleneck_utilization: tuple[tuple[float, float], ...]  # (elapsed_s, ratio)
     bottleneck_link_id: str
+    ingress_coverage_s: tuple[tuple[str, float], ...]
+    execution_verified: bool
+    mid_trial_telemetry_errors: int
+    git_commit: str | None
 
 
-def _interval_rates(samples: Sequence[Any], link: str) -> list[tuple[float, float, float]]:
+def _interval_rates(samples: Sequence[Any], link: str, *,
+                    ingress_rx: bool = False) -> list[tuple[float, float, float]]:
     """``[(start_s, end_s, bit/s)]`` for ``link`` from cumulative counters.
 
     The access link is polled on its switch-side interface, where traffic
-    from the host is counted as received bytes; the larger of the receive
-    and transmit deltas is used so the result does not depend on which
-    direction a backend reports.
+    from the host is counted as received bytes. Offline fixtures may
+    synthesize only one direction, so they use the larger delta.
     """
     by_interface: dict[str, list[Any]] = {}
     for sample in samples:
@@ -60,28 +65,41 @@ def _interval_rates(samples: Sequence[Any], link: str) -> list[tuple[float, floa
         series.sort(key=lambda s: s.elapsed_s)
         for previous, current in zip(series, series[1:]):
             span = current.elapsed_s - previous.elapsed_s
-            if span <= 0.0:
-                continue
-            delta = max(
-                current.rx_bytes - previous.rx_bytes, current.tx_bytes - previous.tx_bytes, 0
-            )
+            if not math.isfinite(span) or span <= 0.0 or previous.elapsed_s < 0.0:
+                raise ValueError(f"{link}: invalid or duplicate ingress counter timestamps")
+            rx = current.rx_bytes - previous.rx_bytes
+            tx = current.tx_bytes - previous.tx_bytes
+            if min(rx, tx) < 0:
+                raise ValueError(f"{link}: ingress byte counters decreased")
+            delta = rx if ingress_rx else max(rx, tx)
             key = (previous.elapsed_s, current.elapsed_s)
             best[key] = max(best.get(key, 0.0), delta * 8.0 / span)
-    return sorted((start, end, rate) for (start, end), rate in best.items())
+    intervals = sorted((start, end, rate) for (start, end), rate in best.items())
+    if any(previous[1] > current[0] for previous, current in zip(intervals, intervals[1:])):
+        raise ValueError(f"{link}: ingress counter intervals overlap")
+    return intervals
 
 
 def _resample(intervals: Sequence[tuple[float, float, float]], duration_s: float,
               dt_s: float) -> tuple[float, ...]:
-    """Hold each recorded interval's mean rate on a regular ``dt_s`` grid."""
-    steps = int(round(duration_s / dt_s))
+    """Integrate interval rates over each grid cell, preserving observed bits."""
+    if not math.isfinite(dt_s) or dt_s <= 0.0:
+        raise ValueError("dt_s must be finite and positive")
+    steps = math.ceil(duration_s / dt_s)
     trace = []
     cursor = 0
     for k in range(steps):
-        midpoint = (k + 0.5) * dt_s
-        while cursor < len(intervals) and intervals[cursor][1] <= midpoint:
+        start = k * dt_s
+        end = min((k + 1) * dt_s, duration_s)
+        while cursor < len(intervals) and intervals[cursor][1] <= start:
             cursor += 1
-        inside = cursor < len(intervals) and intervals[cursor][0] <= midpoint
-        trace.append(intervals[cursor][2] if inside else 0.0)
+        bits = 0.0
+        for index in range(cursor, len(intervals)):
+            left, right, rate = intervals[index]
+            if left >= end:
+                break
+            bits += max(0.0, min(right, end) - max(left, start)) * rate
+        trace.append(bits / dt_s)
     return tuple(trace)
 
 
@@ -89,17 +107,23 @@ def load_recorded_trace(
     run_dir: "str | os.PathLike[str]", network: FluidNetwork, *, dt_s: float = 0.5
 ) -> RecordedTrace:
     """Extract the demand trace and the recorded behaviour of one trial."""
-    from visualization.comparative import load_trial_artifacts  # read-only loader
+    from visualization.comparative import LIVE_MODE, load_trial_artifacts  # read-only loader
 
     artifacts = load_trial_artifacts(run_dir)
     counters = ml_metrics.parse_link_counters_jsonl(Path(run_dir) / "raw" / "link_counters.jsonl")
-    intervals = _interval_rates(counters, network.ingress_link)
+    intervals = _interval_rates(counters, network.ingress_link,
+                                ingress_rx=artifacts.execution_mode == LIVE_MODE)
     if not intervals:
         raise ValueError(
             f"{os.fspath(run_dir)!r}: no counter samples for the ingress link "
             f"{network.ingress_link!r}; cannot extract the offered demand"
         )
     spans = sorted(end - start for start, end, _rate in intervals)
+    coverage = tuple(
+        (phase.phase_id, sum(max(0.0, min(end, phase.end_s) - max(start, phase.start_s))
+                             for start, end, _rate in intervals))
+        for phase in artifacts.phase_windows
+    )
     return RecordedTrace(
         run_dir=Path(run_dir),
         run_id=artifacts.run_id,
@@ -114,6 +138,11 @@ def load_recorded_trace(
             (s.elapsed_s, s.utilization_ratio) for s in artifacts.bottleneck_utilization
         ),
         bottleneck_link_id=artifacts.bottleneck_link_id,
+        ingress_coverage_s=coverage,
+        execution_verified=artifacts.execution_verified,
+        mid_trial_telemetry_errors=sum(error.classification == "mid-trial"
+                                       for error in artifacts.telemetry_errors),
+        git_commit=artifacts.git_commit,
     )
 
 

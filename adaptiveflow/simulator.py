@@ -7,8 +7,9 @@ policy reacts with one interval of delay.
 
 from __future__ import annotations
 
+import math
 import random
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Mapping, Sequence
 
 from .network import FluidNetwork
@@ -52,6 +53,7 @@ def simulate(
     dt_s: float = 0.5,
     background_bps: Sequence[Mapping[str, float]] | None = None,
     switch_outage_s: float = 0.1,
+    drop_stranded: bool = False,
     measurement_noise: float = 0.0,
     seed: int = 0,
 ) -> SimulationResult:
@@ -61,24 +63,31 @@ def simulate(
     before new ones are installed): for that long after a change the managed
     aggregate is not forwarded.  ``measurement_noise`` is the relative
     standard deviation of multiplicative Gaussian noise on every observed
-    rate (the true rates are unaffected).
+    rate (the true rates are unaffected). In the queue model, ``drop_stranded``
+    discards the managed backlog on the old route at each applied switch.
     """
-    if dt_s <= 0.0:
-        raise ValueError("dt_s must be positive")
-    if not 0.0 <= switch_outage_s:
-        raise ValueError("switch_outage_s must be non-negative")
+    if not math.isfinite(dt_s) or dt_s <= 0.0:
+        raise ValueError("dt_s must be finite and positive")
+    if not math.isfinite(switch_outage_s) or switch_outage_s < 0.0:
+        raise ValueError("switch_outage_s must be finite and non-negative")
     rng = random.Random(seed)
     queueing = getattr(network, "model", "fluid") == "queue"
+    if drop_stranded and not queueing:
+        raise ValueError("drop_stranded requires a queue model")
     if queueing:
         network.reset()
     result = SimulationResult(policy=policy.name, dt_s=dt_s,
                               model="queue" if queueing else "fluid")
     route = tuple(policy.current_route)
     switched = False
+    outage_remaining_s = 0.0
     for k, demand in enumerate(demand_bps):
         demand = max(0.0, float(demand))
         background = background_bps[k] if background_bps is not None else {}
-        up = 1.0 - min(1.0, switch_outage_s / dt_s) if switched else 1.0
+        if switched:
+            outage_remaining_s = switch_outage_s
+        up = 1.0 - min(1.0, outage_remaining_s / dt_s)
+        outage_remaining_s = max(0.0, outage_remaining_s - dt_s)
         if queueing:
             outcome = network.step(route, demand, background, dt_s, forwarding_up=up)
             result.steps.append(
@@ -108,10 +117,18 @@ def simulate(
             new_route = tuple(policy.decide(observation))
             switched = new_route != route
             if switched:
+                stranded = network.managed_backlog_bits(route)
                 result.changes.append(
                     {"time_s": (k + 1) * dt_s, "previous_route": route, "route": new_route,
-                     "stranded_bits": network.managed_backlog_bits(route)}
+                     "stranded_bits": stranded}
                 )
+                if drop_stranded and stranded > 0.0 and k + 1 < len(demand_bps):
+                    network.discard_managed_backlog(route)
+                    step = result.steps[-1]
+                    result.steps[-1] = replace(
+                        step, dropped_bps=step.dropped_bps + stranded / dt_s,
+                        queue_bits=max(0.0, step.queue_bits - stranded), overloaded=True,
+                    )
             route = new_route
             continue
         loads, delivered = network.propagate(route, demand, background)
