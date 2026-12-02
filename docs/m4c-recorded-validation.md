@@ -76,3 +76,14 @@ choose sample size for a discrete signed-rank test. It should not be
 interpreted as a demonstrated 80% power guarantee. Before trial outcomes
 are inspected, resolve any ambiguity over the signed-rank zero and tie
 rules or the reordering fallback through the protocol's amendment process.
+
+The review identified the following prospective blockers and design
+decisions. They do not change the existing recording replay or re-register
+the predictions.
+
+| Area | Decision or evidence required before prospective trials |
+| --- | --- |
+| Live instrumentation | Implement both AdaptiveFlow arms and verify healthy zero-switch trials. Preserve server-side iperf3 JSON and establish whether it supplies per-stream reordering. Check actual poll intervals and rule-update timing, including synchronous event logging. |
+| Pilot and tests | Reconcile the pilot's hard-stop wording with the three-test Holm fallback if reordering is unavailable. Record how pilot exclusions, sample standard deviation, exact tie/zero tests and effect-size intervals will be handled. |
+| Prediction scoring | Specify the scoring set for executed and replacement seeds and common model denominators. Frozen queue delay and reorder exposure use whole-trial simulation samples, while the corresponding live outcomes are congested-phase metrics. Keep the two quantities separate until a prospective scoring rule is approved. |
+| Confounders | Interpret the full and no-forecast arms jointly. The forecast overshoot puts the full r1 arm on the faster alternate before congestion in the registered original-diamond runs. Address shared arm order between topologies, position imbalance and trial carryover in the analysis plan. |
