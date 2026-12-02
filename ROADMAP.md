@@ -50,4 +50,5 @@ Implement a reactive routing policy that reroutes in response to *observed* link
 | --- | --- |
 | M3 — Reactive routing | Add a policy that reroutes in response to measured congestion. Define thresholds, hysteresis, and reaction delay. Run the M2 scenarios and retain the baseline measurements for comparison. |
 | M4 — AdaptiveFlow | Implement and evaluate the offline policy and r1 revision. Complete [M4C recorded model validation](docs/m4c-recorded-validation.md) before the prospective experiment. |
-| M5 — Comparative evaluation | Run all three policies with matched workload seeds and configurations across multiple loads and trials. Publish scenarios, raw measurements, and analysis that reports variability and routing overhead. |
+| M5A — Offline integration | Replay both registered AdaptiveFlow arms against supplied observations and historical demand. Document [measurement readiness and live prerequisites](docs/m5a-adaptiveflow-integration.md). |
+| M5B — Live integration and validation | Pending approval. Prepare the live controller and instrumentation before a controlled pilot under the frozen M4C protocol. |
