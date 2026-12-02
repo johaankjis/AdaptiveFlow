@@ -87,3 +87,9 @@ the predictions.
 | Pilot and tests | Reconcile the pilot's hard-stop wording with the three-test Holm fallback if reordering is unavailable. Record how pilot exclusions, sample standard deviation, exact tie/zero tests and effect-size intervals will be handled. |
 | Prediction scoring | Specify the scoring set for executed and replacement seeds and common model denominators. Frozen queue delay and reorder exposure use whole-trial simulation samples, while the corresponding live outcomes are congested-phase metrics. Keep the two quantities separate until a prospective scoring rule is approved. |
 | Confounders | Interpret the full and no-forecast arms jointly. The forecast overshoot puts the full r1 arm on the faster alternate before congestion in the registered original-diamond runs. Address shared arm order between topologies, position imbalance and trial carryover in the analysis plan. |
+
+The workload generator yields congested-phase payload rates of
+12.75–14.90 Mbit/s for seeds 3001–3020 and 12.75–15.05 Mbit/s including
+reserve seeds. The frozen prose range is narrower. The generator and
+registered predictions already use the actual rates. Correct the prose
+through the protocol approval process.

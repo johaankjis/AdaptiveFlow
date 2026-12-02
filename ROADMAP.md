@@ -49,5 +49,5 @@ Implement a reactive routing policy that reroutes in response to *observed* link
 | Milestone | Scope |
 | --- | --- |
 | M3 — Reactive routing | Add a policy that reroutes in response to measured congestion. Define thresholds, hysteresis, and reaction delay. Run the M2 scenarios and retain the baseline measurements for comparison. |
-| M4 — Predictive routing | Add a lightweight short-horizon forecast, starting with an exponentially weighted moving average. Evaluate whether anticipation improves congestion outcomes and quantify the cost of additional route changes. |
+| M4 — AdaptiveFlow | Implement and evaluate the offline policy and r1 revision. Complete [M4C recorded model validation](docs/m4c-recorded-validation.md) before the prospective experiment. |
 | M5 — Comparative evaluation | Run all three policies with matched workload seeds and configurations across multiple loads and trials. Publish scenarios, raw measurements, and analysis that reports variability and routing overhead. |

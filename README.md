@@ -97,4 +97,10 @@ The M2B runner and OS-Ken controller adapter consume the offline M2A models thro
 
 ## Milestones
 
+M4 develops the offline AdaptiveFlow policy and evaluates its loss, delay
+and routing-stability tradeoffs. The [M4C model report](docs/m4c-model-refinement.md)
+describes the assumptions and negative findings. The [Ubuntu validation
+handoff](docs/m4c-recorded-validation.md) runs `scripts/run_m4c.py` against
+existing Mininet recordings.
+
 M1 covers the environment audit and baseline design. M2A defines the approved offline routing baseline. M2B implements the isolated Ubuntu 24.04.5 LTS Mininet + OpenFlow 1.3 baseline and awaits live validation on the operator's Ubuntu PC. M2C generates publication-quality figures from the recorded M2B trial summaries. M3 adds a reactive congestion-aware routing policy with decision logging and comparison figures. See the [milestone roadmap](ROADMAP.md) for the audit, prerequisites, and acceptance criteria.

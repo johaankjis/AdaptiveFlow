@@ -121,19 +121,20 @@ Queue model, planned workload:
 | two decimals (< 0.005 %) | 0 s (grid) — under 0.1 ms | 0.1 ms |
 | an integer (< 0.5 %) | 3 ms | 10 ms |
 
-The M4B assumption (0.1 s) is ruled out either way. This bound is used to
-choose the *primary* outage for synthetic studies and future predictions
-(0 s), never to re-evaluate the reactive trials themselves.
+The 0.1 s case disagrees with the reported loss in this replay. The
+reported value motivated the zero-outage case used in the confirmation
+study and registered predictions.
 
-### 3.2 An out-of-sample check that remains to be run
+### 3.2 A separate RTT outcome check that remains to be run
 
 The queue model predicts the congested-phase **probe RTT**, which no model
 has used so far: conventional ≈ uncongested RTT + up to 853 ms of queueing
 (full buffer); reactive far lower. `scripts/run_m4c.py --calibration …
 --evaluation …` replays each recorded trace under both models and puts the
-recorded `probe_rtt` from `summary.json` next to the prediction. If the
-recorded conventional congested-phase p95 RTT is not several hundred
-milliseconds, the buffer assumption is wrong.
+recorded `probe_rtt` from `summary.json` next to the model proxy. The same
+trials informed the outage assumption through reported loss. A large RTT
+discrepancy would challenge the model's buffer, probe treatment, or timing
+assumptions.
 
 ## 4. What the refined model changes (SIMULATED)
 
@@ -257,8 +258,9 @@ written verbatim to `captions.md`.
    burst) is not modelled.
 5. **The outage bound rests on one reported number** ("0 %") of unknown
    precision; the two readings differ by a factor of at least 30.
-6. **Reordering exposure is a model quantity**, not a count of out-of-order
-   packets; its relation to iperf3's `out_of_order` is untested.
+6. **Reordering exposure sums backlog over route changes.** It can count
+   surviving backlog again if a route is revisited before it drains. Its
+   relation to iperf3's `out_of_order` is untested.
 7. **Open-loop UDP throughout.** Reactive routing's time-division multipath
    would interact badly with TCP (reordering, delay variation); the model
    cannot show this.
@@ -268,6 +270,8 @@ written verbatim to `captions.md`.
 9. **The synthetic suite and its workload classes are author-chosen.**
 10. **Single aggregate, two hosts, equal-hop paths, no splitting** (as
     before).
+11. **The delivery-ratio signal can react to transient buffering.** Ingress
+    can exceed egress while a queue fills even if no packet has dropped.
 
 ## 9. Consequences for the research paper
 
