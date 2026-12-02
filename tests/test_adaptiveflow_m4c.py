@@ -9,11 +9,13 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import math
 import random
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 import comparative_fixtures as fixtures
 from adaptiveflow import (AdaptiveFlowPolicy, ConventionalPolicy,
@@ -363,6 +365,38 @@ class ProtocolTest(unittest.TestCase):
         self.assertIn("3001", text)
 
 
+class PredictionAgreementTest(unittest.TestCase):
+    def test_exact_match_ignores_mapping_order(self):
+        self.assertEqual(m4c.compare_predictions({"a": 1, "b": [2.0]},
+                                                 {"b": [2.0], "a": 1}),
+                         m4c.PredictionAgreement.EXACT)
+
+    def test_roundoff_requires_close_float_values_at_every_changed_leaf(self):
+        frozen = {"cells": [{"loss": 0.0, "delay": 852.8, "seed": 3001}]}
+        generated = {"cells": [{"loss": 1e-14, "delay": math.nextafter(852.8, math.inf),
+                                "seed": 3001}]}
+        self.assertEqual(m4c.compare_predictions(frozen, generated),
+                         m4c.PredictionAgreement.ROUNDOFF_EQUIVALENT)
+        generated["cells"][0]["delay"] = 852.81
+        self.assertEqual(m4c.compare_predictions(frozen, generated),
+                         m4c.PredictionAgreement.SUBSTANTIVE_MISMATCH)
+
+    def test_structural_and_discrete_mismatches(self):
+        frozen = {"cells": [{"seed": 3001}, {"seed": 3002}], "route_changes": 16}
+        for generated in (
+            {"cells": frozen["cells"]},
+            {**frozen, "extra": 0.0},
+            {**frozen, "cells": frozen["cells"][:1]},
+            {**frozen, "cells": frozen["cells"][::-1]},
+            {**frozen, "cells": {}},
+            {**frozen, "route_changes": 16.0},
+            {**frozen, "route_changes": 15},
+        ):
+            with self.subTest(generated=generated):
+                self.assertEqual(m4c.compare_predictions(frozen, generated),
+                                 m4c.PredictionAgreement.SUBSTANTIVE_MISMATCH)
+
+
 @unittest.skipUnless(HAVE_MATPLOTLIB, "matplotlib not installed")
 class FigureTest(unittest.TestCase):
     def test_figures_and_captions(self):
@@ -420,12 +454,34 @@ class ScriptTest(unittest.TestCase):
             self.assertEqual(code, 0, err)
             payload = json.loads(out)
             self.assertTrue(payload["predictions_match_frozen"])
+            self.assertEqual(payload["prediction_agreement"], "exact")
             self.assertEqual(payload["recorded_trials"], 2)
             recorded = json.loads((out_dir / "recorded_validation.json").read_text())
             self.assertEqual([t["set"] for t in recorded["trials"]], ["calibration", "evaluation"])
             self.assertTrue(all(t["evidence_kind"] == "offline-fixture"
                                 for t in recorded["trials"]))
             self.assertIn("Pre-declared r1 rule", (out_dir / "report.md").read_text())
+
+    def test_nonexact_predictions_are_reported_and_fail_the_cli(self):
+        confirmation = m4c.run_confirmation(seeds=m4c.CONFIRMATION_SEEDS[:1])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            frozen = root / "frozen.json"
+            frozen.write_text('{"loss": 1.0}', encoding="utf-8")
+            with patch.object(self.cli, "FROZEN_PREDICTIONS", frozen), \
+                    patch.object(self.cli, "run_confirmation", return_value=confirmation):
+                for status, loss in (("roundoff-equivalent", math.nextafter(1.0, math.inf)),
+                                     ("substantive-mismatch", 1.01)):
+                    with self.subTest(status=status):
+                        output = root / status
+                        with patch.object(self.cli, "pre_registered_predictions",
+                                          return_value={"loss": loss}):
+                            code, out, err = self._main("--output-dir", str(output), "--no-figures")
+                        self.assertEqual(code, 1, err)
+                        payload = json.loads(out)
+                        self.assertFalse(payload["predictions_match_frozen"])
+                        self.assertEqual(payload["prediction_agreement"], status)
+                        self.assertIn(status, (output / "report.md").read_text())
 
     def test_guards(self):
         with tempfile.TemporaryDirectory() as tmp:

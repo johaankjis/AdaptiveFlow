@@ -15,8 +15,9 @@ controller, Mininet, or root privileges.
   --output-dir artifacts/m4c-001 --jobs 4
 ```
 
-Check that the command exits successfully and reports four trials and
-`predictions_match_frozen: true`. Inspect `recorded_validation.md` and
+Check that the command exits successfully and reports four trials,
+`predictions_match_frozen: true`, and `prediction_agreement: "exact"`.
+Inspect `recorded_validation.md` and
 `recorded_validation.json` for each trial's congested-phase loss, route
 changes and RTT. The same reports show ingress counter coverage, recorded
 execution verification and mid-trial telemetry errors. Missing RTT or loss
@@ -26,6 +27,29 @@ a new path.
 
 The JSON includes the recording commit when present and hashes of the
 source files used by the comparison.
+
+## Cross-version prediction verification
+
+CPython 3.12 changed the floating-point accumulation used by `sum()`.
+The Ubuntu replay on Python 3.14.4 exposed 23 roundoff differences in the
+registered predictions. Prediction generation now explicitly accumulates
+rate and backlog totals and block means left to right, preserving the
+original Python 3.11 results. The frozen JSON is kept byte-for-byte.
+The change applies to prediction generation. Other replay and confirmation
+outputs can still show roundoff when compared across Python versions.
+
+The CLI and `report.md` distinguish `exact`, `roundoff-equivalent`, and
+`substantive-mismatch`. Only exact equality after parsing and sorting JSON
+keys passes the gate. Roundoff equivalence requires matching structure,
+types and discrete values, and a relative or absolute tolerance of
+`1e-12` at differing float leaves. Both non-exact outcomes exit with code
+1. Figure generation happens after the comparison and Matplotlib is not
+required for it.
+
+If `artifacts/m4c-001` already holds the Ubuntu validation, retain it.
+Replay with a fresh path such as `artifacts/m4c-001-reproducibility` and
+repeat on the same interpreter into
+`artifacts/m4c-001-reproducibility-repeat`.
 
 To check repeatability, run the same command with
 `--output-dir artifacts/m4c-001-repeat`. Compare the numerical artifacts and

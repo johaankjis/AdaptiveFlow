@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
+from .m4c import PredictionAgreement
 from .policies import AdaptiveFlowPolicy
 from .queueing import QueueingNetwork
 from .simulator import simulate
@@ -29,7 +30,8 @@ def _ci(stat: Mapping[str, Any], spec: str = "{:.2f}") -> str:
 
 
 def render_m4c_report(validation: Mapping[str, Any], bounds: Mapping[float, Any],
-                      confirmation: Mapping[str, Any], predictions_match: bool) -> str:
+                      confirmation: Mapping[str, Any],
+                      prediction_agreement: PredictionAgreement) -> str:
     lines = ["# M4C report", "",
              "## 1. Models against the reported recorded values", "",
              f"Inputs: {validation['inputs']}. Fitted parameters: none.", "",
@@ -79,6 +81,6 @@ def render_m4c_report(validation: Mapping[str, Any], bounds: Mapping[float, Any]
                      f"{check['c_worst_topology']} {check['c_worst_topology_loss_lower_pp']:+.3f} pp "
                      f"{'pass' if check['c_pass'] else 'FAIL'}")
     lines += ["", "## 5. Pre-registered predictions", "",
-              "Regenerated predictions " + ("match" if predictions_match else "DO NOT MATCH")
-              + " the frozen file protocol/m4c/predictions.json.", ""]
+              f"Agreement with the frozen file `protocol/m4c/predictions.json` is "
+              f"`{prediction_agreement.value}`. Only exact agreement passes verification.", ""]
     return "\n".join(lines)

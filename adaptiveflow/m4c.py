@@ -10,7 +10,10 @@ mechanically by :func:`apply_r1_rule`.
 
 from __future__ import annotations
 
-from typing import Any, Mapping, Sequence
+import json
+import math
+from enum import StrEnum
+from typing import Any, Iterable, Mapping, Sequence
 
 from .study import paired_differences, run_variants, summarize_variant
 from .suite import TOPOLOGIES
@@ -163,6 +166,45 @@ def arm_order(block_seed: int) -> list[str]:
     return arms
 
 
+def _registered_sum(values: Iterable[float]) -> float:
+    """Accumulate left to right as in the Python 3.11 registration run."""
+    total = 0
+    for value in values:
+        total += value
+    return total
+
+
+class PredictionAgreement(StrEnum):
+    EXACT = "exact"
+    ROUNDOFF_EQUIVALENT = "roundoff-equivalent"
+    SUBSTANTIVE_MISMATCH = "substantive-mismatch"
+
+
+def _within_roundoff(frozen: Any, generated: Any) -> bool:
+    if type(frozen) is not type(generated):
+        return False
+    if isinstance(frozen, dict):
+        return frozen.keys() == generated.keys() and all(
+            _within_roundoff(value, generated[key]) for key, value in frozen.items()
+        )
+    if isinstance(frozen, list):
+        return len(frozen) == len(generated) and all(
+            _within_roundoff(a, b) for a, b in zip(frozen, generated)
+        )
+    if isinstance(frozen, float):
+        return math.isclose(frozen, generated, rel_tol=1e-12, abs_tol=1e-12)
+    return frozen == generated
+
+
+def compare_predictions(frozen: Any, generated: Any) -> PredictionAgreement:
+    """Check the exact JSON gate, then classify failures for diagnosis."""
+    if json.dumps(frozen, sort_keys=True) == json.dumps(generated, sort_keys=True):
+        return PredictionAgreement.EXACT
+    if _within_roundoff(frozen, generated):
+        return PredictionAgreement.ROUNDOFF_EQUIVALENT
+    return PredictionAgreement.SUBSTANTIVE_MISMATCH
+
+
 def pre_registered_predictions(*, blocks: Sequence[int] | None = None) -> dict[str, Any]:
     """Queue-model predictions (no swap outage) for every protocol cell.
 
@@ -200,7 +242,7 @@ def pre_registered_predictions(*, blocks: Sequence[int] | None = None) -> dict[s
                         phases.append((phase["phase_id"], phase["start_s"], phase["end_s"]))
                     result = simulate(network, factories[arm](network, topology), demand,
                                       dt_s=dt, switch_outage_s=0.0)
-                    summary = summarize(result, network, phases=phases)
+                    summary = summarize(result, network, phases=phases, sum_rates=_registered_sum)
                     entry = {
                         "block_seed": seed,
                         "congested_loss_pct": summary["loss_pct_congested"],
@@ -214,7 +256,8 @@ def pre_registered_predictions(*, blocks: Sequence[int] | None = None) -> dict[s
                 keys = [k for k in per_block[0] if k != "block_seed"]
                 cells[f"{topology_name}|{arm}|{model}"] = {
                     "topology": topology_name, "arm": arm, "model": model,
-                    "mean": {k: sum(b[k] for b in per_block) / len(per_block) for k in keys},
+                    "mean": {k: _registered_sum(b[k] for b in per_block) / len(per_block)
+                             for k in keys},
                     "per_block": per_block,
                 }
     return {

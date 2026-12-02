@@ -16,7 +16,8 @@ Writes ``validation.json``, ``confirmation.json``, ``report.md``,
 ``figures/`` (with ``captions.md``) and, with recorded trials,
 ``recorded_validation.json`` and ``recorded_validation.md``.  It also
 regenerates the pre-registered predictions and exits 1 if they differ from
-the frozen ``protocol/m4c/predictions.json``.  Exit 2 on invalid input.
+the frozen ``protocol/m4c/predictions.json``, even for roundoff-only
+differences. Exit 2 on invalid input.
 """
 
 from __future__ import annotations
@@ -31,7 +32,8 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from adaptiveflow.m4c import (  # noqa: E402
-    CONFIRMATION_SEEDS, pre_registered_predictions, run_confirmation)
+    CONFIRMATION_SEEDS, PredictionAgreement, compare_predictions,
+    pre_registered_predictions, run_confirmation)
 from adaptiveflow.m4c_report import overshoot_trace, render_m4c_report  # noqa: E402
 from adaptiveflow.recorded_validation import (  # noqa: E402
     render_recorded_validation, validate_recorded_trial)
@@ -95,8 +97,8 @@ def main(argv: "list[str] | None" = None) -> int:
     confirmation = run_confirmation(seeds=CONFIRMATION_SEEDS[: args.seeds], jobs=args.jobs)
     predictions = pre_registered_predictions()
     frozen = json.loads(FROZEN_PREDICTIONS.read_text(encoding="utf-8"))
-    predictions_match = json.dumps(predictions, sort_keys=True) == json.dumps(frozen,
-                                                                              sort_keys=True)
+    prediction_agreement = compare_predictions(frozen, predictions)
+    predictions_match = prediction_agreement == PredictionAgreement.EXACT
 
     output_dir.mkdir(parents=True, exist_ok=True)
     payload = {"validation_against_reported": validation,
@@ -107,7 +109,7 @@ def main(argv: "list[str] | None" = None) -> int:
     (output_dir / "confirmation.json").write_text(
         json.dumps(confirmation, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     (output_dir / "report.md").write_text(
-        render_m4c_report(validation, bounds, confirmation, predictions_match), encoding="utf-8")
+        render_m4c_report(validation, bounds, confirmation, prediction_agreement), encoding="utf-8")
     if recorded:
         (output_dir / "recorded_validation.json").write_text(
             json.dumps({"kind": "recorded-versus-models", "trials": recorded}, indent=2,
@@ -130,7 +132,8 @@ def main(argv: "list[str] | None" = None) -> int:
             figure_note = f"skipped: matplotlib unavailable ({error})"
     print(json.dumps({"output_dir": str(output_dir), "recorded_trials": len(recorded),
                       "r1_adopted": confirmation["r1_decision"]["adopt_r1"],
-                      "predictions_match_frozen": predictions_match, "figures": figure_note}))
+                      "predictions_match_frozen": predictions_match,
+                      "prediction_agreement": prediction_agreement.value, "figures": figure_note}))
     return 0 if predictions_match else 1
 
 

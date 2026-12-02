@@ -10,7 +10,7 @@ from __future__ import annotations
 import math
 import random
 from dataclasses import dataclass, field, replace
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from .network import FluidNetwork
 from .policies import Observation
@@ -197,23 +197,28 @@ def summarize(
     high: float = 0.8,
     flap_window_s: float = 10.0,
     phases: Sequence[tuple[str, float, float]] = (),
+    sum_rates: Callable[[Iterable[float]], float] = sum,
 ) -> dict[str, Any]:
-    """Evaluation metrics for one run (design table 5.1)."""
+    """Evaluation metrics for one run (design table 5.1).
+
+    Registered predictions supply their original floating-point accumulation
+    rule for rate and backlog totals.
+    """
     dt, steps = result.dt_s, result.steps
     duration = len(steps) * dt
-    offered = sum(s.demand_bps for s in steps) * dt
-    delivered = sum(s.delivered_bps for s in steps) * dt
+    offered = sum_rates(s.demand_bps for s in steps) * dt
+    delivered = sum_rates(s.delivered_bps for s in steps) * dt
 
     queueing = result.model == "queue"
 
     def loss_pct(subset: Sequence[StepRecord]) -> float | None:
-        sent = sum(s.demand_bps for s in subset)
+        sent = sum_rates(s.demand_bps for s in subset)
         if sent <= 0.0:
             return None
         if queueing:
             # Delivery lags arrival by the queueing delay; count what was lost.
-            return 100.0 * sum(s.dropped_bps for s in subset) / sent
-        return 100.0 * (1.0 - sum(s.delivered_bps for s in subset) / sent)
+            return 100.0 * sum_rates(s.dropped_bps for s in subset) / sent
+        return 100.0 * (1.0 - sum_rates(s.delivered_bps for s in subset) / sent)
 
     changes = result.changes
     flaps = 0
@@ -258,7 +263,7 @@ def summarize(
         weighted = [(s.queue_delay_s, s.demand_bps) for s in steps if s.demand_bps > 0]
         total = sum(w for _d, w in weighted)
         delays = sorted(d for d, _w in weighted)
-        stranded = sum(c.get("stranded_bits", 0.0) for c in changes)
+        stranded = sum_rates(c.get("stranded_bits", 0.0) for c in changes)
         summary.update({
             "mean_queue_delay_ms": (1e3 * sum(d * w for d, w in weighted) / total
                                     if total > 0 else 0.0),
