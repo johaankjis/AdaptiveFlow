@@ -80,7 +80,7 @@ probe loss or rule-application success from missing events.
 3. In separately authorized Ubuntu checks, verify all four arms on both
    topologies with known traffic, clean teardown and preserved artifacts.
    Exercise controlled failure and healthy zero-switch cases.
-4. Approve the protocol decisions and verify the analysis on synthetic
+4. Approve the [proposed protocol decisions](m5c-protocol-decisions.md) and verify the analysis on synthetic
    data before opening prospective outcomes. Use the frozen M4C files to
    check exact prediction agreement.
 
