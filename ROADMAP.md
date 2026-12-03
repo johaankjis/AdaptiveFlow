@@ -52,4 +52,5 @@ Implement a reactive routing policy that reroutes in response to *observed* link
 | M4 — AdaptiveFlow | Implement and evaluate the offline policy and r1 revision. Complete [M4C recorded model validation](docs/m4c-recorded-validation.md) before the prospective experiment. |
 | M5A — Offline integration | Replay both registered AdaptiveFlow arms against supplied observations and historical demand. Document [measurement readiness and live prerequisites](docs/m5a-adaptiveflow-integration.md). |
 | M5B — Live emulation readiness and measurement validation | Test mocked policy compatibility and audit the evidence collected by existing Mininet runs. Document the capture and protocol gaps before live validation. |
+| M5C — Instrumentation readiness | Flag historical manifest discrepancies, validate synthetic captures, and document the [remaining live-validation requirements](docs/m5c-instrumentation-readiness.md). |
 | M6A — Pilot readiness (proposed) | Complete and independently verify the [operator prerequisites and evidence checks](docs/m5b-measurement-readiness.md#proposed-m6a-pilot-readiness-criteria) before seeking authorization for the pilot. |

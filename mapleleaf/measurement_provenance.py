@@ -107,6 +107,7 @@ def _identity_mismatches(document: dict[str, Any], summary: dict[str, Any]) -> l
         ("workload seed", document["workload"]["seed"], summary["seed"]),
         ("workload_id", document["workload"]["workload_id"], summary["workload_id"]),
         ("policy_id", document["policy"]["policy_id"], summary["policy_id"]),
+        ("policy_version", document["policy"]["policy_version"], summary["policy_version"]),
     ]
     return [name for name, recorded, reported in pairs if recorded != reported]
 
@@ -157,8 +158,6 @@ def _corroborate_reactive(root: Path, document: dict[str, Any], summary: dict[st
     """
     reason = ("manifest policy identity {!r} differs from summary {!r} and ".format(
         document["policy"]["policy_id"], summary["policy_id"]))
-    if document["policy"]["policy_version"] != summary["policy_version"]:
-        raise _Invalid(reason + "manifest and summary policy_version also differ")
     runner = document["provenance"]["runner"]
     if not runner.startswith(_RUNNER_PREFIX):
         raise _Invalid(reason + f"the manifest was not written by the runner ({runner!r})")

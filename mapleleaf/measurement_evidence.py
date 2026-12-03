@@ -85,8 +85,9 @@ required and unexpected keys are rejected):
         "backlog_packets": integer >= 0}}``.
     Samples must be strictly chronological, consecutive gaps must not
     exceed twice the declared ``sample_interval_s``, and the sample span
-    must cover every workload phase window.  Missing, duplicate or
-    unexpected (overshoot) queue ids are rejected.
+    must cover every workload phase window. Synthetic backlog packets
+    must fit within the declared netem limit. Missing, duplicate or
+    unexpected queue ids are rejected.
 ``reordering_by_phase``
     One entry per workload phase id:
     ``{"flows": {flow_id: {"received_packets": integer >= 0,
@@ -117,12 +118,12 @@ required and unexpected keys are rejected):
        "event_type": one of "route-add" | "route-change" | "route-remove"
                      | "table-miss" | "other"}``.
     Events are separated into trial stages by monotonic time against the
-    workload timeline: *initial* is before the first phase ``start_s``,
-    *mid-trial* is ``[first start_s, trial_duration_s)``, and *teardown*
+    run clock: *initial* is at or before the start anchor, *mid-trial*
+    is ``(0, trial_duration_s)`` in elapsed seconds, and *teardown*
     is at or after ``trial_duration_s``.  Route-carrying entries (the
     three route operations) are distinguished from ``table-miss`` and
-    ``other`` entries in the diagnostic summary, and at least one
-    route-carrying entry (the initial route install) is required.
+    ``other`` entries by stage, and at least one initial route-add is
+    required.
 
 Validation rules
 ================
@@ -238,6 +239,8 @@ def _type_name(value: Any) -> str:
 def _require_mapping(value: Any, label: str) -> None:
     if not isinstance(value, dict):
         _fail(f"{label} must be a JSON object, got {_type_name(value)}")
+    if not all(isinstance(key, str) for key in value):
+        _fail(f"{label} keys must be strings")
 
 
 def _require_keys(block: dict[str, Any], label: str, keys: tuple[str, ...]) -> None:
@@ -279,7 +282,11 @@ def _require_number(
 ) -> None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         _fail(f"{label} must be a number, got {_type_name(value)}")
-    if not math.isfinite(value):
+    try:
+        finite = math.isfinite(value)
+    except OverflowError:
+        finite = False
+    if not finite:
         _fail(f"{label} must be a finite number, got {value!r}")
     if minimum is not None and value < minimum:
         _fail(f"{label} must be >= {minimum}, got {value}")
@@ -395,7 +402,7 @@ def _validate_probe_summary(
                 f"with the {len(rtts)} probe replies assigned to the half-open "
                 f"phase window"
             )
-        mean = sum(rtts) / len(rtts)
+        mean = sum(rtt / len(rtts) for rtt in rtts)
         _require_number(entry["rtt_mean_ms"], f"{entry_label}.rtt_mean_ms", exclusive_minimum=0.0)
         if not math.isclose(entry["rtt_mean_ms"], mean, **_ISCLOSE):
             _fail(
@@ -473,6 +480,8 @@ def _validate_queue_capture(
             _require_number(sample["monotonic_s"], f"{sample_label}.monotonic_s", minimum=0)
             _require_int(sample["backlog_bytes"], f"{sample_label}.backlog_bytes", minimum=0)
             _require_int(sample["backlog_packets"], f"{sample_label}.backlog_packets", minimum=0)
+            if sample["backlog_packets"] > queue["netem_limit_packets"]:
+                _fail(f"{sample_label}.backlog_packets exceeds the declared netem_limit_packets")
             relative_s = sample["monotonic_s"] - anchor["monotonic_s"]
             if relative_s < -_EPS:
                 _fail(
@@ -561,7 +570,7 @@ def _validate_reordering(
                 f"{entry_label}: aggregated received_packets over the planned "
                 f"flows must be positive, got {received_total}"
             )
-        weighted_pct = out_total * 100.0 / received_total
+        weighted_pct = (out_total / received_total) * 100.0
         _require_number(
             entry["out_of_order_pct"],
             f"{entry_label}.out_of_order_pct",
@@ -581,7 +590,7 @@ def _validate_reordering(
 
 
 def _validate_transitions(
-    anchor: dict[str, Any], expected_ids: list[str], transitions: Any
+    anchor: dict[str, Any], trial_duration: float, expected_ids: list[str], transitions: Any
 ) -> dict[str, Any]:
     label = "capture document transitions"
     if not isinstance(transitions, list):
@@ -619,6 +628,8 @@ def _validate_transitions(
                 f"({before}) < rule_applied_monotonic_s ({applied}) < "
                 f"first_delivery_after_monotonic_s ({after})"
             )
+        if not 0 < applied - anchor["monotonic_s"] < trial_duration:
+            _fail(f"{entry_label}.rule_applied_monotonic_s is outside the trial")
         gap_ms = (after - before) * 1000.0
         _require_number(
             transition["packet_delivery_gap_ms"],
@@ -649,17 +660,18 @@ def _validate_transitions(
 
 def _validate_route_events(
     anchor: dict[str, Any], workload: dict[str, Any], events: Any
-) -> tuple[dict[str, int], dict[str, int], int]:
+) -> dict[str, Any]:
     label = "capture document route_rule_events"
     if not isinstance(events, list) or not events:
         _fail(
             f"{label} must be a non-empty list (a trial always records at least "
             f"the initial route install), got {_type_name(events)}"
         )
-    first_phase_start = workload["phases"][0]["start_s"]
     trial_duration = workload["trial_duration_s"]
     stage_counts = {stage: 0 for stage in EVENT_STAGES}
+    route_counts = dict.fromkeys(EVENT_STAGES, 0)
     kind_counts = {kind: 0 for kind in ENTRY_KINDS}
+    initial_add = False
     previous_relative: float | None = None
     for index, event in enumerate(events):
         entry_label = f"{label}[{index}]"
@@ -672,19 +684,15 @@ def _validate_route_events(
                 f"got {event['event_type']!r}"
             )
         relative_s = event["monotonic_s"] - anchor["monotonic_s"]
-        if relative_s < -_EPS:
-            _fail(
-                f"{entry_label}.monotonic_s precedes the start anchor; no time "
-                f"origin is inferred from route rule events"
-            )
         if previous_relative is not None and relative_s <= previous_relative:
             _fail(
                 f"{label} must be chronological with strictly increasing "
                 f"monotonic_s; entry {index} does not follow the previous entry"
             )
         previous_relative = relative_s
-        if relative_s < first_phase_start:
+        if relative_s <= 0:
             stage = "initial"
+            initial_add |= event["event_type"] == "route-add"
         elif relative_s < trial_duration:
             stage = "mid-trial"
         else:
@@ -692,14 +700,13 @@ def _validate_route_events(
         stage_counts[stage] += 1
         if event["event_type"] in ROUTE_CARRYING_EVENT_TYPES:
             kind_counts["route-carrying"] += 1
+            route_counts[stage] += 1
         else:
             kind_counts[event["event_type"]] += 1
-    if not kind_counts["route-carrying"]:
-        _fail(
-            f"{label} must contain at least one route-carrying entry (the initial "
-            f"route install); only table-miss/other entries are present"
-        )
-    return stage_counts, kind_counts, len(events)
+    if not initial_add:
+        _fail(f"{label} must contain an initial route-carrying route-add")
+    return {"stage_counts": stage_counts, "route_carrying_counts_by_stage": route_counts,
+            "entry_kind_counts": kind_counts, "event_count": len(events)}
 
 
 def validate_capture(
@@ -751,6 +758,8 @@ def validate_capture(
                 "route_rule_events": {
                   "event_count": count,
                   "stage_counts": {"initial": n, "mid-trial": n, "teardown": n},
+                  "route_carrying_counts_by_stage": {"initial": n, "mid-trial": n,
+                                                     "teardown": n},
                   "entry_kind_counts": {"route-carrying": n, "table-miss": n,
                                         "other": n}}}}
 
@@ -818,9 +827,8 @@ def validate_capture(
     pct_by_phase, received_by_phase = _validate_reordering(
         phases, document["reordering_by_phase"]
     )
-    gaps = _validate_transitions(anchor, expected_transitions, document["transitions"])
-    stage_counts, kind_counts, event_count = _validate_route_events(
-        anchor, workload, document["route_rule_events"]
+    gaps = _validate_transitions(
+        anchor, workload["trial_duration_s"], expected_transitions, document["transitions"]
     )
 
     return {
@@ -852,10 +860,6 @@ def validate_capture(
                     transition_id: gaps[transition_id] for transition_id in sorted(gaps)
                 },
             },
-            "route_rule_events": {
-                "event_count": event_count,
-                "stage_counts": stage_counts,
-                "entry_kind_counts": kind_counts,
-            },
+            "route_rule_events": _validate_route_events(anchor, workload, document["route_rule_events"]),
         },
     }

@@ -207,8 +207,8 @@ def _synthetic_capture():
             },
         ],
         "route_rule_events": [
-            {"monotonic_s": ANCHOR_MONOTONIC_S + 2.0, "event_type": "route-add"},
-            {"monotonic_s": ANCHOR_MONOTONIC_S + 4.0, "event_type": "route-add"},
+            {"monotonic_s": ANCHOR_MONOTONIC_S - 2.0, "event_type": "route-add"},
+            {"monotonic_s": ANCHOR_MONOTONIC_S, "event_type": "route-add"},
             {"monotonic_s": ANCHOR_MONOTONIC_S + 45.0, "event_type": "route-change"},
             {"monotonic_s": ANCHOR_MONOTONIC_S + 45.3, "event_type": "table-miss"},
             {"monotonic_s": ANCHOR_MONOTONIC_S + 50.0, "event_type": "route-change"},
@@ -276,6 +276,7 @@ class SyntheticCaptureContractTest(unittest.TestCase):
             {
                 "event_count": 8,
                 "stage_counts": {"initial": 2, "mid-trial": 3, "teardown": 3},
+                "route_carrying_counts_by_stage": {"initial": 2, "mid-trial": 2, "teardown": 2},
                 "entry_kind_counts": {
                     "route-carrying": 6,
                     "table-miss": 1,
@@ -841,24 +842,17 @@ class RouteRuleEventTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             _validate(document)
 
-    def test_rejects_events_preceding_the_anchor_or_negative_clocks(self):
-        document = _synthetic_capture()
-        document["route_rule_events"][0]["monotonic_s"] = ANCHOR_MONOTONIC_S - 1.0
-        with self.assertRaises(ValueError) as caught:
-            _validate(document)
-        self.assertIn("precedes the start anchor", str(caught.exception))
-
+    def test_rejects_negative_clocks(self):
         document = _synthetic_capture()
         document["route_rule_events"][0]["monotonic_s"] = -1.0
         with self.assertRaises(ValueError):
             _validate(document)
 
-    def test_stage_boundaries_follow_phase_start_and_trial_duration(self):
-        # initial ends at the first phase start (10s, exclusive), teardown
-        # starts at trial_duration_s (60s, inclusive).
+    def test_stage_boundaries_follow_run_start_and_trial_duration(self):
         document = _synthetic_capture()
         document["route_rule_events"] = [
-            {"monotonic_s": ANCHOR_MONOTONIC_S + 2.0, "event_type": "route-add"},
+            {"monotonic_s": ANCHOR_MONOTONIC_S, "event_type": "route-add"},
+            {"monotonic_s": ANCHOR_MONOTONIC_S + 2.0, "event_type": "route-change"},
             {"monotonic_s": ANCHOR_MONOTONIC_S + 10.0, "event_type": "route-change"},
             {"monotonic_s": ANCHOR_MONOTONIC_S + 59.9, "event_type": "table-miss"},
             {"monotonic_s": ANCHOR_MONOTONIC_S + 60.0, "event_type": "route-remove"},
@@ -866,12 +860,34 @@ class RouteRuleEventTest(unittest.TestCase):
         summary = _validate(document)
         self.assertEqual(
             summary["diagnostics"]["route_rule_events"]["stage_counts"],
-            {"initial": 1, "mid-trial": 2, "teardown": 1},
+            {"initial": 1, "mid-trial": 3, "teardown": 1},
         )
         self.assertEqual(
             summary["diagnostics"]["route_rule_events"]["entry_kind_counts"],
-            {"route-carrying": 3, "table-miss": 1, "other": 0},
+            {"route-carrying": 4, "table-miss": 1, "other": 0},
         )
+
+    def test_mid_trial_changes_cannot_replace_the_initial_route_add(self):
+        document = _synthetic_capture()
+        document["route_rule_events"] = document["route_rule_events"][2:]
+        with self.assertRaisesRegex(ValueError, "initial route-carrying route-add"):
+            _validate(document)
+
+    def test_queue_backlog_above_the_declared_packet_limit_is_rejected(self):
+        document = _synthetic_capture()
+        queue = document["queue_capture"]["queues"][0]
+        queue["occupancy_samples"][0]["backlog_packets"] = queue["netem_limit_packets"] + 1
+        with self.assertRaisesRegex(ValueError, "backlog_packets exceeds"):
+            _validate(document)
+
+    def test_transition_after_trial_end_is_rejected(self):
+        document = _synthetic_capture()
+        transition = document["transitions"][0]
+        for field in ("rule_applied_monotonic_s", "last_delivery_before_monotonic_s",
+                      "first_delivery_after_monotonic_s"):
+            transition[field] += WORKLOAD["trial_duration_s"]
+        with self.assertRaisesRegex(ValueError, "outside the trial"):
+            _validate(document)
 
 
 if __name__ == "__main__":

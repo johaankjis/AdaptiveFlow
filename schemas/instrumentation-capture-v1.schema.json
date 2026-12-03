@@ -250,7 +250,7 @@
     "route_rule_events": {
       "type": "array",
       "minItems": 1,
-      "description": "Route rule event log, strictly chronological (monotonic_s strictly increasing). Events are separated offline into initial (before the first phase start), mid-trial ([first phase start, trial_duration_s)) and teardown (>= trial_duration_s) stages; route-carrying entries (route-add/route-change/route-remove) are distinguished from table-miss and other entries, and at least one route-carrying entry is required.",
+      "description": "Chronological rule log. Initial includes times at or before the run-start anchor. Mid-trial uses elapsed (0, trial_duration_s) and teardown begins at trial_duration_s. Route-carrying operations are counted separately by stage and an initial route-add is required.",
       "items": {
         "type": "object",
         "additionalProperties": false,

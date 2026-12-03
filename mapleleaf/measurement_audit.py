@@ -11,8 +11,8 @@ from typing import Any
 
 from . import metrics
 from .decision_log import read_decision_log
-from .emulation_contracts import ROUTING_POLICY_CONVENTIONAL
-from .manifest import read_manifest, sha256_file
+from .emulation_contracts import ROUTING_POLICY_CONVENTIONAL, ROUTING_POLICY_REACTIVE
+from .measurement_provenance import audit_manifest
 from .topology import Topology
 from .workload import read_workload
 
@@ -27,6 +27,12 @@ _CHECKS = (
     "route_changes", "flow_mods", *_NEEDS_CAPTURE,
 )
 _COUNTERS = ("rx_bytes", "tx_bytes", "rx_packets", "tx_packets", "rx_dropped", "tx_dropped")
+_ARM_BY_POLICY_ID = {
+    ROUTING_POLICY_CONVENTIONAL: "conventional",
+    ROUTING_POLICY_REACTIVE: "reactive",
+    "adaptiveflow-r1": "adaptiveflow-r1",
+    "adaptiveflow-r1-no-forecast": "adaptiveflow-r1-no-forecast",
+}
 
 
 class _Unverified(ValueError):
@@ -51,36 +57,6 @@ def _check(action: Callable[[], str]) -> dict[str, str]:
 def _number(value: Any, minimum: float = 0, maximum: float = math.inf) -> bool:
     return (type(value) in (int, float) and math.isfinite(value)
             and minimum <= value <= maximum)
-
-
-def _manifest(root: Path, summary: dict[str, Any]) -> str:
-    document = read_manifest(root / "manifest.json")
-    fields = ("experiment_id", "run_id", "trial_index")
-    if (any(document[key] != summary[key] for key in fields)
-            or document["topology"]["topology_id"] != summary["topology_id"]
-            or document["policy"]["policy_id"] != summary["policy_id"]
-            or document["workload"]["seed"] != summary["seed"]):
-        raise ValueError("manifest identity does not match summary")
-    if document.get("git_dirty"):
-        raise _Unverified("manifest identifies a dirty source checkout")
-    seen = set()
-    for artifact in document["artifacts"]:
-        parts = Path(artifact["path"]).parts
-        if not parts or ".." in parts or not Path(artifact["path"]).name:
-            raise ValueError(f"invalid manifest artifact path: {artifact['path']!r}")
-        # Recorded paths may refer to a different checkout on Ubuntu.
-        relative = Path(*parts[-2:]) if len(parts) > 1 and parts[-2] == "raw" else Path(parts[-1])
-        path = root / relative
-        if relative in seen or not path.resolve().is_relative_to(root.resolve()):
-            raise ValueError(f"duplicate or external manifest artifact: {relative}")
-        if path.stat().st_size != artifact["size_bytes"] or sha256_file(path) != artifact["sha256"]:
-            raise ValueError(f"artifact fingerprint mismatch: {relative}")
-        seen.add(relative)
-    required = {Path(name) for name in ("summary.json", "workload.json", "route_plan.json")}
-    required.update(path.relative_to(root) for path in (root / "raw").glob("*") if path.is_file())
-    if required - seen:
-        raise ValueError(f"manifest does not cover {sorted(map(str, required - seen))}")
-    return f"Verified run identity and fingerprints for {len(seen)} files."
 
 
 def _link_counters(path: Path, topology: Topology, phases: list[dict[str, Any]],
@@ -242,10 +218,16 @@ def audit_trial(run_dir: str | Path, topology: Topology) -> dict[str, Any]:
     checks.update({key: _status("unavailable", detail) for key, detail in _NEEDS_CAPTURE.items()})
     result: dict[str, Any] = {
         "run_id": None, "source_execution_mode": None, "checks": checks, "ready": False,
+        "policy_id": None, "registered_arm": None,
     }
     try:
         summary = metrics.read_summary(root / "summary.json")
-        result.update(run_id=summary["run_id"], source_execution_mode=summary["execution_mode"])
+        policy_id = summary["policy_id"]
+        arm = _ARM_BY_POLICY_ID.get(policy_id)
+        result.update(run_id=summary["run_id"], source_execution_mode=summary["execution_mode"],
+                      policy_id=policy_id, registered_arm=arm)
+        if arm is None:
+            raise ValueError(f"unrecognized experimental policy ID: {policy_id!r}")
         workload = read_workload(root / "workload.json")
         if (summary["topology_id"] != topology.topology_id
                 or summary["workload_id"] != workload["workload_id"]
@@ -270,7 +252,7 @@ def audit_trial(run_dir: str | Path, topology: Topology) -> dict[str, Any]:
 
     raw = root / "raw"
     phases = workload["phases"]
-    checks["manifest"] = _check(lambda: _manifest(root, summary))
+    checks["manifest"] = audit_manifest(root, summary)
     checks["link_counters"] = _check(lambda: _link_counters(
         raw / "link_counters.jsonl", topology, phases,
         summary["measurement_intervals"]["link_poll_interval_s"]))
