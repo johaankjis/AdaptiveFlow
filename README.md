@@ -107,4 +107,7 @@ M5A adds an [offline replay command and policy adapter](docs/m5a-adaptiveflow-in
 for AdaptiveFlow r1 and its no-forecast variant. Replay outputs remain
 simulated when the input comes from a live recording.
 
+M5B adds a [read-only measurement audit and operator prerequisites](docs/m5b-measurement-readiness.md)
+for existing Mininet recordings and prospective pilot preparation.
+
 M1 covers the environment audit and baseline design. M2A defines the approved offline routing baseline. M2B implements the isolated Ubuntu 24.04.5 LTS Mininet + OpenFlow 1.3 baseline and awaits live validation on the operator's Ubuntu PC. M2C generates publication-quality figures from the recorded M2B trial summaries. M3 adds a reactive congestion-aware routing policy with decision logging and comparison figures. See the [milestone roadmap](ROADMAP.md) for the audit, prerequisites, and acceptance criteria.

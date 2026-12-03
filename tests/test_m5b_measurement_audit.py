@@ -71,6 +71,7 @@ from pathlib import Path
 
 from mapleleaf import manifest as ml_manifest
 from mapleleaf import measurement_audit
+from mapleleaf.mininet_adapter import build_route_plan
 from mapleleaf.topology import load_topology
 
 TESTS_DIR = Path(__file__).resolve().parent
@@ -113,7 +114,8 @@ ALWAYS_UNAVAILABLE = (
 )
 
 #: The checks that CAN be verified from recorded evidence at this milestone.
-AUDITABLE_CHECKS = tuple(name for name in REQUIRED_CHECKS if name not in ALWAYS_UNAVAILABLE)
+AUDITABLE_CHECKS = tuple(name for name in REQUIRED_CHECKS
+                         if name not in ALWAYS_UNAVAILABLE and name != "rtt")
 
 #: Synthetic provenance written into fixture manifests (the M5B milestone
 #: commit under audit; a fixture value, never a measurement claim).
@@ -287,12 +289,15 @@ def write_valid_manifest(run_dir, *, policy_id: str, observed_route_changes: int
     """
     run_dir = Path(run_dir)
     workload = json.loads((run_dir / "workload.json").read_text(encoding="utf-8"))
-    artifacts = [run_dir / "workload.json", run_dir / "summary.json"]
+    summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+    plan_path = run_dir / "route_plan.json"
+    plan_path.write_text(json.dumps(build_route_plan(TOPOLOGY).to_dict()) + "\n", encoding="utf-8")
+    artifacts = [run_dir / "workload.json", run_dir / "summary.json", plan_path]
     artifacts += sorted(path for path in (run_dir / "raw").iterdir() if path.is_file())
     document = ml_manifest.build_manifest(
-        experiment_id="m5b-measurement-audit-fixture",
-        run_id=run_dir.name,
-        trial_index=1,
+        experiment_id=summary["experiment_id"],
+        run_id=summary["run_id"],
+        trial_index=summary["trial_index"],
         git_commit=FIXTURE_GIT_COMMIT,
         git_dirty=False,
         topology_id=fixtures.TOPOLOGY_ID,
@@ -337,6 +342,19 @@ def build_complete_run(testcase: unittest.TestCase, *,
         teardown_error=teardown_error,
         seed=seed,
     )
+    # The summary fixture predates raw receiver reports. Align the synthetic
+    # summary to the reports so consistency checks verify known good evidence.
+    summary_path = run_dir / "summary.json"
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    for phase_id, phase in summary["phases"].items():
+        loss_pct = IPERF3_LOSS_BY_PHASE[phase_id]
+        for flow in phase["flows"]:
+            flow["measured_goodput_bps"] = 0.95 * flow["offered_rate_bps"]
+            flow["loss_pct"] = loss_pct
+        phase["aggregate"]["goodput_bps"] = sum(
+            flow["measured_goodput_bps"] for flow in phase["flows"])
+        phase["aggregate"]["loss_pct"] = loss_pct
+    summary_path.write_text(json.dumps(summary) + "\n", encoding="utf-8")
     if with_iperf3:
         write_iperf3_files(run_dir, iperf3_mode)
     if with_manifest:
@@ -607,9 +625,8 @@ class ResultContractTest(MeasurementAuditTestCase):
         self.assertIsInstance(result["ready"], bool)
 
     def test_every_auditable_check_verifies_on_complete_evidence(self):
-        # With complete recorded evidence the eight auditable checks pass,
-        # the four instrumentation-gated checks stay unavailable, and the
-        # trial still cannot be ready - exactly the M5B live-readiness gap.
+        # The seven supported checks pass. Missing clock alignment and
+        # prospective captures still prevent readiness.
         run = build_conventional_run(self, run_id="m5b-complete-001")
         result = audit(run)
         assert_audit_contract(self, result)
@@ -619,6 +636,7 @@ class ResultContractTest(MeasurementAuditTestCase):
                 f"check {name!r} must verify on complete synthetic evidence",
             )
         assert_unavailable(self, result)
+        self.assertEqual(result["checks"]["rtt"]["status"], "unverified")
         self.assertIs(result["ready"], False)
 
     def test_audit_is_read_only(self):
@@ -1005,6 +1023,18 @@ class ReceiverEvidenceTest(MeasurementAuditTestCase):
         self.assertEqual(result["checks"]["goodput"]["status"], "verified")
         self.assertEqual(result["checks"]["packet_loss"]["status"], "verified")
 
+    def test_receiver_disagreement_cannot_be_hidden_by_a_complete_summary(self):
+        run = self._build("m5b-recv-disagree", "receiver")
+        path = run / "raw" / "iperf3_congested_f1.json"
+        report = json.loads(path.read_text(encoding="utf-8"))
+        report["end"]["sum_received"].update(bits_per_second=1.0, lost_percent=0.0)
+        path.write_text(json.dumps(report), encoding="utf-8")
+        result = audit(run)
+        for name in ("goodput", "packet_loss"):
+            with self.subTest(metric=name):
+                self.assertEqual(result["checks"][name]["status"], "invalid")
+                self.assertIn("disagrees with summary", result["checks"][name]["detail"])
+
     def test_receiver_bytes_and_duration_verify_goodput(self):
         # no bits_per_second: goodput must be derivable from receiver bytes
         # and duration.
@@ -1098,13 +1128,13 @@ class ReceiverEvidenceTest(MeasurementAuditTestCase):
 
 
 class RttCheckTest(MeasurementAuditTestCase):
-    def test_pristine_rtt_verifies(self):
-        # finite summary mean/p95 for both phases plus the timestamped
-        # ``ping -D`` reply log.
+    def test_timestamped_replies_without_run_start_stay_unverified(self):
+        # Reply timestamps do not identify the shared trial start.
         run = build_conventional_run(self, run_id="m5b-rtt-001")
         result = audit(run)
         assert_audit_contract(self, result)
-        self.assertEqual(result["checks"]["rtt"]["status"], "verified")
+        self.assertEqual(result["checks"]["rtt"]["status"], "unverified")
+        self.assertIn("run-start", result["checks"]["rtt"]["detail"])
 
     def test_missing_ping_log(self):
         run = build_conventional_run(self, run_id="m5b-rtt-002")
