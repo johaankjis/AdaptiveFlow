@@ -1,0 +1,861 @@
+"""Offline validation of proposed synthetic instrumentation captures (M5C).
+
+Overview
+========
+
+This module defines and validates ``mapleleaf.instrumentation-capture-v1``,
+a lean, versioned, PROPOSED capture contract covering the four evidence
+classes the M5B readiness audit marked ``unavailable``: queue occupancy,
+queue limits (HTB/netem configuration), receiver packet reordering, and
+route-transition packet-delivery evidence.  A *capture document* is one
+JSON object describing what a future collector would record during one
+trial.  This module only VALIDATES such documents offline; it performs no
+collection of its own.
+
+Safety boundary
+===============
+
+* Standard library only; the module imports nothing outside the package
+  and never touches the runner, controller, policy, Mininet, the network,
+  physical interfaces, files, subprocesses or the historical audit
+  (``mapleleaf.measurement_audit``).  ``validate_capture`` is pure: it
+  reads its arguments and returns or raises, mutating nothing.
+* The only accepted ``capture_kind`` is ``"synthetic"``: the contract is
+  scoped to offline SYNTHETIC FIXTURES.  Every metric described by a
+  capture document is and stays synthetic; the diagnostic summary labels
+  them ``"synthetic"`` explicitly and this module never claims a measured,
+  live or verified result.
+* Terminology: a transition's delivery evidence is a *packet delivery gap*
+  -- the monotonic distance from the last successful delivery before rule
+  application to the first delivery after it.  It is NOT a "true outage"
+  and NOT an "install latency"; those words are deliberately absent from
+  the contract.
+
+Time model
+==========
+
+``start_anchor`` persists the shared wall/monotonic clock pair at run
+start.  It is the ONLY time origin: probe observations carry raw wall
+timestamps and queue/rule evidence carries raw monotonic timestamps, and
+the validator converts each to seconds relative to run start by
+subtracting the anchor.  NO ORIGIN IS EVER INFERRED from the recorded
+data -- this is the gap the M5B audit found in historical ping evidence.
+The wall and monotonic scales are never mixed: probe replies are placed in
+workload phases via the wall anchor, while queue samples, transition
+brackets and route rule events are aligned via the monotonic anchor.
+
+Document reference (exact keys, types, units)
+=============================================
+
+Top level (closed key set; no defaults, no imputation -- every key is
+required and unexpected keys are rejected):
+
+``schema``
+    ``"mapleleaf.instrumentation-capture-v1"`` (const).
+``capture_kind``
+    ``"synthetic"`` (const; the only accepted kind at this stage).
+``workload_id``, ``seed``
+    Workload identity echoed from the supplied validated workload; both
+    must match it exactly.
+``start_anchor``
+    ``{"wall_time_s": finite number (unix epoch seconds),
+       "monotonic_s": finite number >= 0 (raw monotonic clock)}``.
+``probe_observations``
+    Non-empty list of ``{"wall_time_s": finite number,
+    "rtt_ms": finite number > 0}`` in strictly increasing wall order
+    (a reply log).  Only successful replies are recorded; failed probes
+    are omitted, never imputed.
+``probe_rtt_by_phase``
+    One entry per workload phase id: ``{"sample_count": integer >= 1,
+    "rtt_mean_ms": finite number > 0, "rtt_p95_ms": finite number > 0}``.
+    The validator recomputes all three from the observations assigned to
+    the phase's half-open window ``[start_s, end_s)`` (start inclusive,
+    end exclusive) relative to the wall anchor; the nearest-rank p95
+    convention matches ``mapleleaf.metrics``.  Disagreement is rejected.
+``queue_capture``
+    ``{"sample_interval_s": finite number > 0,
+       "queues": non-empty list of per-queue records}`` with one record
+    per expected egress queue id, exactly:
+    ``{"queue_id": non-empty string,
+       "htb_rate_bps": integer >= 1 (HTB rate in bit/s),
+       "netem_limit_packets": integer >= 1 (netem queue limit in packets),
+       "occupancy_samples": non-empty list of
+       {"monotonic_s": finite number >= 0,
+        "backlog_bytes": integer >= 0,
+        "backlog_packets": integer >= 0}}``.
+    Samples must be strictly chronological, consecutive gaps must not
+    exceed twice the declared ``sample_interval_s``, and the sample span
+    must cover every workload phase window.  Missing, duplicate or
+    unexpected (overshoot) queue ids are rejected.
+``reordering_by_phase``
+    One entry per workload phase id:
+    ``{"flows": {flow_id: {"received_packets": integer >= 0,
+                           "out_of_order_packets": integer >= 0}},
+      "out_of_order_pct": finite number in [0, 100]}``.
+    The (phase, flow) key set must be exactly the planned workload set;
+    counts are real integers with ``0 <= out_of_order <= received`` and
+    must be written explicitly (a zero is an explicit ``0``, never an
+    omitted key).  Each aggregated phase needs a positive received
+    denominator, and ``out_of_order_pct`` must equal the aggregated ratio
+    ``sum(out_of_order) / sum(received) * 100`` -- an unweighted mean of
+    per-flow percentages is rejected.
+``transitions``
+    List with exactly the expected transition ids, each once:
+    ``{"transition_id": non-empty string,
+       "rule_applied_monotonic_s": finite number >= 0,
+       "last_delivery_before_monotonic_s": finite number >= 0,
+       "first_delivery_after_monotonic_s": finite number >= 0,
+       "packet_delivery_gap_ms": finite number >= 0}``.
+    The monotonic clock order must be strictly
+    ``last_delivery_before < rule_applied < first_delivery_after``
+    (all relative to the monotonic anchor), and ``packet_delivery_gap_ms``
+    must equal ``(first_after - last_before) * 1000``.  Records are keyed
+    by identity and may appear in any list order.
+``route_rule_events``
+    Non-empty chronological list (strictly increasing monotonic times) of
+    ``{"monotonic_s": finite number >= 0,
+       "event_type": one of "route-add" | "route-change" | "route-remove"
+                     | "table-miss" | "other"}``.
+    Events are separated into trial stages by monotonic time against the
+    workload timeline: *initial* is before the first phase ``start_s``,
+    *mid-trial* is ``[first start_s, trial_duration_s)``, and *teardown*
+    is at or after ``trial_duration_s``.  Route-carrying entries (the
+    three route operations) are distinguished from ``table-miss`` and
+    ``other`` entries in the diagnostic summary, and at least one
+    route-carrying entry (the initial route install) is required.
+
+Validation rules
+================
+
+(1) Anchor and probes: shared wall/monotonic start anchor; wall-timestamped
+    probe replies with positive finite RTT ms; at least one reply inside
+    each half-open phase window; claimed mean / nearest-rank p95 / sample
+    count must agree with recomputation; no origin inference.
+(2) Queues: per expected egress queue, HTB rate in bit/s and netem limit
+    in packets as strict integers; strictly chronological occupancy
+    samples in bytes and packets; bounded gaps from the declared sample
+    interval; phase-window coverage; no missing, duplicate or overshoot
+    queues.
+(3) Reordering: exact planned (phase, flow) set; real integer counts with
+    ``0 <= out_of_order <= received``; explicit zeros; positive aggregated
+    received denominator per phase; aggregate ratio
+    ``sum(out_of_order)/sum(received)*100`` required, unweighted per-flow
+    means rejected.
+(4) Transitions: packet delivery gap measured on the monotonic scale from
+    the last delivery before rule application to the first delivery after
+    it, with strict finite clock order; each expected transition id
+    present exactly once.
+(5) Route rule events: strict chronology; closed event-type vocabulary;
+    initial / mid-trial / teardown stage separation against the workload
+    timeline; route-carrying entries distinguished from table-miss and
+    other entries.
+
+``validate_capture`` raises :class:`CaptureValidationError` (a
+:class:`ValueError`) with a contextual message naming the offending
+document path for malformed, incomplete or inconsistent input.  A document
+that passes returns the JSON-native diagnostic summary described in the
+``validate_capture`` docstring.  The JSON Schema in
+``schemas/instrumentation-capture-v1.schema.json`` mirrors the structural
+rules; the cross-field consistency rules (set equality with the external
+plans, recomputed statistics, chronology) are enforced by this module
+offline only.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any, NoReturn
+
+from .workload import WorkloadValidationError, validate_workload
+
+__all__ = [
+    "CaptureValidationError",
+    "CAPTURE_KIND",
+    "ENTRY_KINDS",
+    "EVENT_STAGES",
+    "METRICS_LABEL",
+    "ROUTE_CARRYING_EVENT_TYPES",
+    "ROUTE_EVENT_TYPES",
+    "SCHEMA_NAME",
+    "validate_capture",
+]
+
+SCHEMA_NAME = "mapleleaf.instrumentation-capture-v1"
+CAPTURE_KIND = "synthetic"
+METRICS_LABEL = "synthetic"
+
+ROUTE_CARRYING_EVENT_TYPES = ("route-add", "route-change", "route-remove")
+ROUTE_EVENT_TYPES = (*ROUTE_CARRYING_EVENT_TYPES, "table-miss", "other")
+EVENT_STAGES = ("initial", "mid-trial", "teardown")
+ENTRY_KINDS = ("route-carrying", "table-miss", "other")
+
+_EPS = 1e-9
+_ISCLOSE = {"rel_tol": 1e-9, "abs_tol": 1e-9}
+
+_DOCUMENT_KEYS = (
+    "schema",
+    "capture_kind",
+    "workload_id",
+    "seed",
+    "start_anchor",
+    "probe_observations",
+    "probe_rtt_by_phase",
+    "queue_capture",
+    "reordering_by_phase",
+    "transitions",
+    "route_rule_events",
+)
+_ANCHOR_KEYS = ("wall_time_s", "monotonic_s")
+_PROBE_OBSERVATION_KEYS = ("wall_time_s", "rtt_ms")
+_PROBE_PHASE_SUMMARY_KEYS = ("sample_count", "rtt_mean_ms", "rtt_p95_ms")
+_QUEUE_CAPTURE_KEYS = ("sample_interval_s", "queues")
+_QUEUE_KEYS = ("queue_id", "htb_rate_bps", "netem_limit_packets", "occupancy_samples")
+_OCCUPANCY_SAMPLE_KEYS = ("monotonic_s", "backlog_bytes", "backlog_packets")
+_REORDERING_PHASE_KEYS = ("flows", "out_of_order_pct")
+_REORDERING_FLOW_KEYS = ("received_packets", "out_of_order_packets")
+_TRANSITION_KEYS = (
+    "transition_id",
+    "rule_applied_monotonic_s",
+    "last_delivery_before_monotonic_s",
+    "first_delivery_after_monotonic_s",
+    "packet_delivery_gap_ms",
+)
+_ROUTE_EVENT_KEYS = ("monotonic_s", "event_type")
+
+
+class CaptureValidationError(ValueError):
+    """A capture document failed ``mapleleaf.instrumentation-capture-v1`` validation."""
+
+
+def _fail(message: str) -> NoReturn:
+    raise CaptureValidationError(message)
+
+
+def _type_name(value: Any) -> str:
+    return type(value).__name__
+
+
+def _require_mapping(value: Any, label: str) -> None:
+    if not isinstance(value, dict):
+        _fail(f"{label} must be a JSON object, got {_type_name(value)}")
+
+
+def _require_keys(block: dict[str, Any], label: str, keys: tuple[str, ...]) -> None:
+    missing = [key for key in keys if key not in block]
+    if missing:
+        _fail(f"{label} is missing required key(s): {', '.join(missing)}")
+    unknown = sorted(set(block) - set(keys))
+    if unknown:
+        _fail(f"{label} contains unexpected key(s): {', '.join(unknown)}")
+
+
+def _require_str(value: Any, label: str) -> None:
+    if not isinstance(value, str) or not value:
+        _fail(f"{label} must be a non-empty string, got {value!r}")
+
+
+def _require_int(
+    value: Any,
+    label: str,
+    *,
+    minimum: int | None = None,
+    maximum: int | None = None,
+) -> None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        _fail(f"{label} must be an integer, got {_type_name(value)}")
+    if minimum is not None and value < minimum:
+        _fail(f"{label} must be >= {minimum}, got {value}")
+    if maximum is not None and value > maximum:
+        _fail(f"{label} must be <= {maximum}, got {value}")
+
+
+def _require_number(
+    value: Any,
+    label: str,
+    *,
+    minimum: float | None = None,
+    maximum: float | None = None,
+    exclusive_minimum: float | None = None,
+) -> None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        _fail(f"{label} must be a number, got {_type_name(value)}")
+    if not math.isfinite(value):
+        _fail(f"{label} must be a finite number, got {value!r}")
+    if minimum is not None and value < minimum:
+        _fail(f"{label} must be >= {minimum}, got {value}")
+    if maximum is not None and value > maximum:
+        _fail(f"{label} must be <= {maximum}, got {value}")
+    if exclusive_minimum is not None and value <= exclusive_minimum:
+        _fail(f"{label} must be > {exclusive_minimum}, got {value}")
+
+
+def _require_id_collection(value: Any, name: str, *, allow_empty: bool) -> list[str]:
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple, set, frozenset)):
+        _fail(
+            f"{name} must be a list, tuple or set of identifier strings, "
+            f"got {_type_name(value)}"
+        )
+    ids = list(value)
+    if not ids and not allow_empty:
+        _fail(f"{name} must contain at least one identifier")
+    seen: set[str] = set()
+    for position, item in enumerate(ids):
+        if not isinstance(item, str) or not item:
+            _fail(f"{name}[{position}] must be a non-empty string, got {item!r}")
+        if item in seen:
+            _fail(f"{name} contains duplicate identifier {item!r}")
+        seen.add(item)
+    return ids
+
+
+def _nearest_rank_p95(values: list[float]) -> float:
+    """Nearest-rank 95th percentile (same convention as ``mapleleaf.metrics``)."""
+    ordered = sorted(values)
+    rank = max(1, math.ceil(0.95 * len(ordered)))
+    return ordered[rank - 1]
+
+
+def _validate_start_anchor(document: dict[str, Any]) -> dict[str, Any]:
+    anchor = document["start_anchor"]
+    label = "capture document start_anchor"
+    _require_mapping(anchor, label)
+    _require_keys(anchor, label, _ANCHOR_KEYS)
+    _require_number(anchor["wall_time_s"], f"{label}.wall_time_s")
+    _require_number(anchor["monotonic_s"], f"{label}.monotonic_s", minimum=0)
+    return anchor
+
+
+def _validate_probe_observations(
+    anchor: dict[str, Any], phases: list[dict[str, Any]], observations: Any
+) -> dict[str, list[float]]:
+    label = "capture document probe_observations"
+    if not isinstance(observations, list):
+        _fail(f"{label} must be a list, got {_type_name(observations)}")
+    per_phase: dict[str, list[float]] = {phase["phase_id"]: [] for phase in phases}
+    previous_wall: float | None = None
+    for index, observation in enumerate(observations):
+        entry_label = f"{label}[{index}]"
+        _require_mapping(observation, entry_label)
+        _require_keys(observation, entry_label, _PROBE_OBSERVATION_KEYS)
+        _require_number(observation["wall_time_s"], f"{entry_label}.wall_time_s")
+        _require_number(observation["rtt_ms"], f"{entry_label}.rtt_ms", exclusive_minimum=0.0)
+        wall = observation["wall_time_s"]
+        if previous_wall is not None and wall <= previous_wall:
+            _fail(
+                f"{entry_label}.wall_time_s must strictly increase: a probe reply "
+                f"log cannot run backward"
+            )
+        previous_wall = wall
+        relative_s = wall - anchor["wall_time_s"]
+        if relative_s < -_EPS:
+            _fail(
+                f"{entry_label}.wall_time_s precedes the start anchor; no time "
+                f"origin is inferred from probe data"
+            )
+        for phase in phases:
+            if phase["start_s"] <= relative_s < phase["end_s"]:
+                per_phase[phase["phase_id"]].append(observation["rtt_ms"])
+                break
+    for phase in phases:
+        if not per_phase[phase["phase_id"]]:
+            _fail(
+                f"{label}: no probe reply falls inside phase {phase['phase_id']!r} "
+                f"half-open window [{phase['start_s']}, {phase['end_s']}) relative "
+                f"to the start anchor"
+            )
+    return per_phase
+
+
+def _validate_probe_summary(
+    phases: list[dict[str, Any]],
+    per_phase: dict[str, list[float]],
+    summary: Any,
+) -> None:
+    label = "capture document probe_rtt_by_phase"
+    _require_mapping(summary, label)
+    expected_ids = [phase["phase_id"] for phase in phases]
+    missing = [phase_id for phase_id in expected_ids if phase_id not in summary]
+    unknown = sorted(set(summary) - set(expected_ids))
+    if missing or unknown:
+        _fail(
+            f"{label} keys must be exactly the workload phase ids; "
+            f"missing: {missing}, unexpected: {unknown}"
+        )
+    for phase in phases:
+        phase_id = phase["phase_id"]
+        entry = summary[phase_id]
+        entry_label = f"{label}[{phase_id!r}]"
+        _require_mapping(entry, entry_label)
+        _require_keys(entry, entry_label, _PROBE_PHASE_SUMMARY_KEYS)
+        rtts = per_phase[phase_id]
+        _require_int(entry["sample_count"], f"{entry_label}.sample_count", minimum=1)
+        if entry["sample_count"] != len(rtts):
+            _fail(
+                f"{entry_label}.sample_count ({entry['sample_count']}) disagrees "
+                f"with the {len(rtts)} probe replies assigned to the half-open "
+                f"phase window"
+            )
+        mean = sum(rtts) / len(rtts)
+        _require_number(entry["rtt_mean_ms"], f"{entry_label}.rtt_mean_ms", exclusive_minimum=0.0)
+        if not math.isclose(entry["rtt_mean_ms"], mean, **_ISCLOSE):
+            _fail(
+                f"{entry_label}.rtt_mean_ms ({entry['rtt_mean_ms']}) disagrees with "
+                f"the mean of the phase's probe replies ({mean})"
+            )
+        p95 = _nearest_rank_p95(rtts)
+        _require_number(entry["rtt_p95_ms"], f"{entry_label}.rtt_p95_ms", exclusive_minimum=0.0)
+        if not math.isclose(entry["rtt_p95_ms"], p95, **_ISCLOSE):
+            _fail(
+                f"{entry_label}.rtt_p95_ms ({entry['rtt_p95_ms']}) disagrees with "
+                f"the nearest-rank p95 of the phase's probe replies ({p95})"
+            )
+
+
+def _validate_queue_capture(
+    anchor: dict[str, Any],
+    phases: list[dict[str, Any]],
+    required_queue_ids: list[str],
+    capture: Any,
+) -> tuple[list[str], Any, dict[str, int]]:
+    label = "capture document queue_capture"
+    _require_mapping(capture, label)
+    _require_keys(capture, label, _QUEUE_CAPTURE_KEYS)
+    _require_number(
+        capture["sample_interval_s"], f"{label}.sample_interval_s", exclusive_minimum=0.0
+    )
+    interval = capture["sample_interval_s"]
+    queues = capture["queues"]
+    if not isinstance(queues, list):
+        _fail(f"{label}.queues must be a list, got {_type_name(queues)}")
+    queue_ids: list[str] = []
+    for index, queue in enumerate(queues):
+        entry_label = f"{label}.queues[{index}]"
+        _require_mapping(queue, entry_label)
+        _require_keys(queue, entry_label, _QUEUE_KEYS)
+        _require_str(queue["queue_id"], f"{entry_label}.queue_id")
+        queue_ids.append(queue["queue_id"])
+    duplicates: list[str] = []
+    seen: set[str] = set()
+    for queue_id in queue_ids:
+        if queue_id in seen and queue_id not in duplicates:
+            duplicates.append(queue_id)
+        seen.add(queue_id)
+    missing = sorted(set(required_queue_ids) - set(queue_ids))
+    unexpected = sorted(set(queue_ids) - set(required_queue_ids))
+    if duplicates or missing or unexpected:
+        problems = []
+        if duplicates:
+            problems.append(f"duplicate queue id(s): {sorted(duplicates)}")
+        if missing:
+            problems.append(f"missing queue id(s): {missing}")
+        if unexpected:
+            problems.append(f"unexpected overshoot queue id(s): {unexpected}")
+        _fail(
+            f"{label}.queues must match the required egress queue ids exactly; "
+            f"{'; '.join(problems)}"
+        )
+    sample_counts: dict[str, int] = {}
+    for index, queue in enumerate(queues):
+        entry_label = f"{label}.queues[{index}]"
+        _require_int(queue["htb_rate_bps"], f"{entry_label}.htb_rate_bps", minimum=1)
+        _require_int(queue["netem_limit_packets"], f"{entry_label}.netem_limit_packets", minimum=1)
+        samples = queue["occupancy_samples"]
+        if not isinstance(samples, list) or not samples:
+            _fail(
+                f"{entry_label}.occupancy_samples must be a non-empty list, "
+                f"got {_type_name(samples)}"
+            )
+        previous_relative: float | None = None
+        for position, sample in enumerate(samples):
+            sample_label = f"{entry_label}.occupancy_samples[{position}]"
+            _require_mapping(sample, sample_label)
+            _require_keys(sample, sample_label, _OCCUPANCY_SAMPLE_KEYS)
+            _require_number(sample["monotonic_s"], f"{sample_label}.monotonic_s", minimum=0)
+            _require_int(sample["backlog_bytes"], f"{sample_label}.backlog_bytes", minimum=0)
+            _require_int(sample["backlog_packets"], f"{sample_label}.backlog_packets", minimum=0)
+            relative_s = sample["monotonic_s"] - anchor["monotonic_s"]
+            if relative_s < -_EPS:
+                _fail(
+                    f"{sample_label}.monotonic_s precedes the start anchor; no "
+                    f"time origin is inferred from occupancy samples"
+                )
+            if previous_relative is not None:
+                gap = relative_s - previous_relative
+                if gap <= 0.0:
+                    _fail(
+                        f"{entry_label}: occupancy samples must be strictly "
+                        f"chronological; sample {position} does not follow the "
+                        f"previous sample"
+                    )
+                if gap > 2 * interval + _EPS:
+                    _fail(
+                        f"{entry_label}: occupancy sample gap {gap}s exceeds twice "
+                        f"the declared sample_interval_s {interval}s"
+                    )
+            previous_relative = relative_s
+        first = samples[0]["monotonic_s"] - anchor["monotonic_s"]
+        last = samples[-1]["monotonic_s"] - anchor["monotonic_s"]
+        for phase in phases:
+            if not (first <= phase["start_s"] + _EPS and last >= phase["end_s"] - _EPS):
+                _fail(
+                    f"{entry_label}: occupancy sample span [{first}s, {last}s] does "
+                    f"not cover phase {phase['phase_id']!r} window "
+                    f"[{phase['start_s']}, {phase['end_s']})"
+                )
+        sample_counts[queue["queue_id"]] = len(samples)
+    return sorted(set(queue_ids)), interval, sample_counts
+
+
+def _validate_reordering(
+    phases: list[dict[str, Any]], by_phase: Any
+) -> tuple[dict[str, Any], dict[str, int]]:
+    label = "capture document reordering_by_phase"
+    _require_mapping(by_phase, label)
+    expected_ids = [phase["phase_id"] for phase in phases]
+    missing = [phase_id for phase_id in expected_ids if phase_id not in by_phase]
+    unknown = sorted(set(by_phase) - set(expected_ids))
+    if missing or unknown:
+        _fail(
+            f"{label} keys must be exactly the workload phase ids; "
+            f"missing: {missing}, unexpected: {unknown}"
+        )
+    pct_by_phase: dict[str, Any] = {}
+    received_by_phase: dict[str, int] = {}
+    for phase in phases:
+        phase_id = phase["phase_id"]
+        entry = by_phase[phase_id]
+        entry_label = f"{label}[{phase_id!r}]"
+        _require_mapping(entry, entry_label)
+        _require_keys(entry, entry_label, _REORDERING_PHASE_KEYS)
+        flows = entry["flows"]
+        _require_mapping(flows, f"{entry_label}.flows")
+        planned = [flow["flow_id"] for flow in phase["flows"]]
+        missing_flows = [flow_id for flow_id in planned if flow_id not in flows]
+        unknown_flows = sorted(set(flows) - set(planned))
+        if missing_flows or unknown_flows:
+            _fail(
+                f"{entry_label}.flows keys must be exactly the planned (phase, "
+                f"flow) set; missing: {missing_flows}, unexpected: {unknown_flows}"
+            )
+        received_total = 0
+        out_total = 0
+        for flow_id in planned:
+            counts = flows[flow_id]
+            counts_label = f"{entry_label}.flows[{flow_id!r}]"
+            _require_mapping(counts, counts_label)
+            _require_keys(counts, counts_label, _REORDERING_FLOW_KEYS)
+            received = counts["received_packets"]
+            out_of_order = counts["out_of_order_packets"]
+            _require_int(received, f"{counts_label}.received_packets", minimum=0)
+            _require_int(out_of_order, f"{counts_label}.out_of_order_packets", minimum=0)
+            if out_of_order > received:
+                _fail(
+                    f"{counts_label}: out_of_order_packets ({out_of_order}) exceeds "
+                    f"received_packets ({received}); counts must satisfy "
+                    f"0 <= out_of_order <= received"
+                )
+            received_total += received
+            out_total += out_of_order
+        if received_total <= 0:
+            _fail(
+                f"{entry_label}: aggregated received_packets over the planned "
+                f"flows must be positive, got {received_total}"
+            )
+        weighted_pct = out_total * 100.0 / received_total
+        _require_number(
+            entry["out_of_order_pct"],
+            f"{entry_label}.out_of_order_pct",
+            minimum=0.0,
+            maximum=100.0,
+        )
+        if not math.isclose(entry["out_of_order_pct"], weighted_pct, **_ISCLOSE):
+            _fail(
+                f"{entry_label}.out_of_order_pct ({entry['out_of_order_pct']}) must "
+                f"equal the aggregated ratio sum(out_of_order)/sum(received)*100 = "
+                f"{weighted_pct}; an unweighted per-flow mean is not the aggregate "
+                f"ratio"
+            )
+        pct_by_phase[phase_id] = entry["out_of_order_pct"]
+        received_by_phase[phase_id] = received_total
+    return pct_by_phase, received_by_phase
+
+
+def _validate_transitions(
+    anchor: dict[str, Any], expected_ids: list[str], transitions: Any
+) -> dict[str, Any]:
+    label = "capture document transitions"
+    if not isinstance(transitions, list):
+        _fail(f"{label} must be a list, got {_type_name(transitions)}")
+    gaps: dict[str, Any] = {}
+    for index, transition in enumerate(transitions):
+        entry_label = f"{label}[{index}]"
+        _require_mapping(transition, entry_label)
+        _require_keys(transition, entry_label, _TRANSITION_KEYS)
+        _require_str(transition["transition_id"], f"{entry_label}.transition_id")
+        transition_id = transition["transition_id"]
+        if transition_id in gaps:
+            _fail(
+                f"{entry_label}: transition_id {transition_id!r} appears more than "
+                f"once; each expected transition must be recorded exactly once"
+            )
+        for key in (
+            "rule_applied_monotonic_s",
+            "last_delivery_before_monotonic_s",
+            "first_delivery_after_monotonic_s",
+        ):
+            _require_number(transition[key], f"{entry_label}.{key}", minimum=0)
+        before = transition["last_delivery_before_monotonic_s"]
+        applied = transition["rule_applied_monotonic_s"]
+        after = transition["first_delivery_after_monotonic_s"]
+        if before - anchor["monotonic_s"] < -_EPS:
+            _fail(
+                f"{entry_label}: bracketing delivery times precede the start "
+                f"anchor; no time origin is inferred from transition data"
+            )
+        if not before < applied < after:
+            _fail(
+                f"{entry_label}: the packet delivery gap requires strict "
+                f"monotonic clock order last_delivery_before_monotonic_s "
+                f"({before}) < rule_applied_monotonic_s ({applied}) < "
+                f"first_delivery_after_monotonic_s ({after})"
+            )
+        gap_ms = (after - before) * 1000.0
+        _require_number(
+            transition["packet_delivery_gap_ms"],
+            f"{entry_label}.packet_delivery_gap_ms",
+            minimum=0.0,
+        )
+        if not math.isclose(transition["packet_delivery_gap_ms"], gap_ms, **_ISCLOSE):
+            _fail(
+                f"{entry_label}.packet_delivery_gap_ms "
+                f"({transition['packet_delivery_gap_ms']}) disagrees with the "
+                f"monotonic clock difference ({gap_ms})"
+            )
+        gaps[transition["transition_id"]] = transition["packet_delivery_gap_ms"]
+    missing = sorted(set(expected_ids) - set(gaps))
+    unexpected = sorted(set(gaps) - set(expected_ids))
+    if missing or unexpected:
+        problems = []
+        if missing:
+            problems.append(f"missing: {missing}")
+        if unexpected:
+            problems.append(f"unexpected: {unexpected}")
+        _fail(
+            f"{label} must contain each expected transition id exactly once; "
+            f"{'; '.join(problems)}"
+        )
+    return gaps
+
+
+def _validate_route_events(
+    anchor: dict[str, Any], workload: dict[str, Any], events: Any
+) -> tuple[dict[str, int], dict[str, int], int]:
+    label = "capture document route_rule_events"
+    if not isinstance(events, list) or not events:
+        _fail(
+            f"{label} must be a non-empty list (a trial always records at least "
+            f"the initial route install), got {_type_name(events)}"
+        )
+    first_phase_start = workload["phases"][0]["start_s"]
+    trial_duration = workload["trial_duration_s"]
+    stage_counts = {stage: 0 for stage in EVENT_STAGES}
+    kind_counts = {kind: 0 for kind in ENTRY_KINDS}
+    previous_relative: float | None = None
+    for index, event in enumerate(events):
+        entry_label = f"{label}[{index}]"
+        _require_mapping(event, entry_label)
+        _require_keys(event, entry_label, _ROUTE_EVENT_KEYS)
+        _require_number(event["monotonic_s"], f"{entry_label}.monotonic_s", minimum=0)
+        if event["event_type"] not in ROUTE_EVENT_TYPES:
+            _fail(
+                f"{entry_label}.event_type must be one of {ROUTE_EVENT_TYPES}, "
+                f"got {event['event_type']!r}"
+            )
+        relative_s = event["monotonic_s"] - anchor["monotonic_s"]
+        if relative_s < -_EPS:
+            _fail(
+                f"{entry_label}.monotonic_s precedes the start anchor; no time "
+                f"origin is inferred from route rule events"
+            )
+        if previous_relative is not None and relative_s <= previous_relative:
+            _fail(
+                f"{label} must be chronological with strictly increasing "
+                f"monotonic_s; entry {index} does not follow the previous entry"
+            )
+        previous_relative = relative_s
+        if relative_s < first_phase_start:
+            stage = "initial"
+        elif relative_s < trial_duration:
+            stage = "mid-trial"
+        else:
+            stage = "teardown"
+        stage_counts[stage] += 1
+        if event["event_type"] in ROUTE_CARRYING_EVENT_TYPES:
+            kind_counts["route-carrying"] += 1
+        else:
+            kind_counts[event["event_type"]] += 1
+    if not kind_counts["route-carrying"]:
+        _fail(
+            f"{label} must contain at least one route-carrying entry (the initial "
+            f"route install); only table-miss/other entries are present"
+        )
+    return stage_counts, kind_counts, len(events)
+
+
+def validate_capture(
+    document: Any,
+    *,
+    workload: Any,
+    required_queue_ids: Any,
+    expected_transition_ids: Any,
+) -> dict[str, Any]:
+    """Validate one ``mapleleaf.instrumentation-capture-v1`` document.
+
+    Args:
+        document: The JSON-native capture document to validate.
+        workload: The existing validated ``mapleleaf.workload-v1`` workload
+            document this capture evidences.  It is re-validated here with
+            :func:`mapleleaf.workload.validate_workload` (an existing,
+            precise helper) and the capture must echo its workload identity.
+        required_queue_ids: The expected egress queue ids, supplied from
+            outside by the topology/capture plan.  The capture's queue set
+            must match exactly: no missing, duplicate or overshoot queues.
+        expected_transition_ids: The expected transition ids, supplied from
+            outside by the (mock) decision ledger; may be empty, in which
+            case the capture must record no transitions.
+
+    Returns:
+        A JSON-native diagnostic summary dict::
+
+            {
+              "schema": "mapleleaf.instrumentation-capture-v1",
+              "capture_kind": "synthetic",
+              "metrics_label": "synthetic",
+              "valid": true,
+              "workload_id": <echoed>,
+              "seed": <echoed>,
+              "diagnostics": {
+                "probe_rtt": {
+                  "phase_sample_counts": {phase_id: count},
+                  "probe_observation_count": count},
+                "queue_occupancy": {
+                  "queue_ids": [...],
+                  "sample_interval_s": value,
+                  "occupancy_sample_counts": {queue_id: count}},
+                "packet_reordering": {
+                  "phase_out_of_order_pct": {phase_id: pct},
+                  "phase_received_packets": {phase_id: total}},
+                "transition_packet_delivery_gap": {
+                  "transition_ids": [...],
+                  "packet_delivery_gap_ms": {transition_id: gap_ms}},
+                "route_rule_events": {
+                  "event_count": count,
+                  "stage_counts": {"initial": n, "mid-trial": n, "teardown": n},
+                  "entry_kind_counts": {"route-carrying": n, "table-miss": n,
+                                        "other": n}}}}
+
+        All reported metrics are synthetic; the summary never claims a
+        measured, live or verified result.
+
+    Raises:
+        CaptureValidationError: A :class:`ValueError` subclass raised with
+            a contextual message naming the offending document path for
+            malformed, incomplete or inconsistent input.
+    """
+    if not isinstance(workload, dict):
+        _fail(
+            f"workload must be a validated workload document (JSON object), "
+            f"got {_type_name(workload)}"
+        )
+    try:
+        validate_workload(workload)
+    except WorkloadValidationError as error:
+        raise CaptureValidationError(
+            f"workload is not a valid mapleleaf.workload-v1 document: {error}"
+        ) from error
+    required_queues = _require_id_collection(
+        required_queue_ids, "required_queue_ids", allow_empty=False
+    )
+    expected_transitions = _require_id_collection(
+        expected_transition_ids, "expected_transition_ids", allow_empty=True
+    )
+
+    _require_mapping(document, "capture document")
+    _require_keys(document, "capture document", _DOCUMENT_KEYS)
+    if document["schema"] != SCHEMA_NAME:
+        _fail(
+            f"capture document schema must be {SCHEMA_NAME!r}, "
+            f"got {document['schema']!r}"
+        )
+    if document["capture_kind"] != CAPTURE_KIND:
+        _fail(
+            f"capture document capture_kind must be {CAPTURE_KIND!r} at this "
+            f"stage (the only accepted kind; metrics stay synthetic), "
+            f"got {document['capture_kind']!r}"
+        )
+    _require_str(document["workload_id"], "capture document workload_id")
+    _require_int(document["seed"], "capture document seed", minimum=0)
+    if (
+        document["workload_id"] != workload["workload_id"]
+        or document["seed"] != workload["seed"]
+    ):
+        _fail(
+            f"capture document workload identity (workload_id="
+            f"{document['workload_id']!r}, seed={document['seed']!r}) does not "
+            f"match the supplied workload (workload_id={workload['workload_id']!r}, "
+            f"seed={workload['seed']!r})"
+        )
+
+    phases = workload["phases"]
+    anchor = _validate_start_anchor(document)
+    per_phase_rtts = _validate_probe_observations(
+        anchor, phases, document["probe_observations"]
+    )
+    _validate_probe_summary(phases, per_phase_rtts, document["probe_rtt_by_phase"])
+    queue_ids, interval, sample_counts = _validate_queue_capture(
+        anchor, phases, required_queues, document["queue_capture"]
+    )
+    pct_by_phase, received_by_phase = _validate_reordering(
+        phases, document["reordering_by_phase"]
+    )
+    gaps = _validate_transitions(anchor, expected_transitions, document["transitions"])
+    stage_counts, kind_counts, event_count = _validate_route_events(
+        anchor, workload, document["route_rule_events"]
+    )
+
+    return {
+        "schema": SCHEMA_NAME,
+        "capture_kind": CAPTURE_KIND,
+        "metrics_label": METRICS_LABEL,
+        "valid": True,
+        "workload_id": workload["workload_id"],
+        "seed": workload["seed"],
+        "diagnostics": {
+            "probe_rtt": {
+                "phase_sample_counts": {
+                    phase_id: len(rtts) for phase_id, rtts in per_phase_rtts.items()
+                },
+                "probe_observation_count": len(document["probe_observations"]),
+            },
+            "queue_occupancy": {
+                "queue_ids": queue_ids,
+                "sample_interval_s": interval,
+                "occupancy_sample_counts": sample_counts,
+            },
+            "packet_reordering": {
+                "phase_out_of_order_pct": pct_by_phase,
+                "phase_received_packets": received_by_phase,
+            },
+            "transition_packet_delivery_gap": {
+                "transition_ids": sorted(gaps),
+                "packet_delivery_gap_ms": {
+                    transition_id: gaps[transition_id] for transition_id in sorted(gaps)
+                },
+            },
+            "route_rule_events": {
+                "event_count": event_count,
+                "stage_counts": stage_counts,
+                "entry_kind_counts": kind_counts,
+            },
+        },
+    }
