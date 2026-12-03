@@ -128,18 +128,21 @@ def _link_counters(path: Path, topology: Topology, phases: list[dict[str, Any]],
     return f"All {len(links)} topology links cover each workload phase."
 
 
-def _receiver(path: Path) -> dict[str, Any]:
+def _receiver(path: Path, metric: str) -> dict[str, Any]:
     document = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(document, dict) or document.get("error"):
         raise ValueError(f"{path.name}: iperf3 did not produce a successful report")
     end = document.get("end")
     if isinstance(end, dict):
         receiver = end.get("sum_received")
-        if isinstance(receiver, dict) and receiver.get("sender") is not True:
+        if isinstance(receiver, dict):
             return receiver
         receiver = end.get("sum")
-        if isinstance(receiver, dict) and receiver.get("sender") is not True and (
-                "lost_percent" in receiver or "jitter_ms" in receiver):
+        if isinstance(receiver, dict) and ("lost_percent" in receiver or "jitter_ms" in receiver):
+            # iperf3's legacy UDP sum can mix receiver loss with sender
+            # bytes. It does not establish receiver goodput.
+            if metric == "goodput":
+                raise _Unverified(f"{path.name}: legacy iperf3 sum does not establish receiver goodput")
             return receiver
     raise ValueError(f"{path.name}: no receiver-side iperf3 metrics")
 
@@ -158,7 +161,7 @@ def _check_flows(raw: Path, phases: list[dict[str, Any]], summary: dict[str, Any
         values = []
         for flow_id, flow in rows.items():
             path = raw / f"iperf3_{phase_id}_{flow_id}.json"
-            receiver = _receiver(path)
+            receiver = _receiver(path, metric)
             if metric == "goodput":
                 value = receiver.get("bits_per_second")
                 if value is None and _number(receiver.get("bytes")) and (

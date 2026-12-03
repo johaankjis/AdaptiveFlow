@@ -194,10 +194,13 @@ def _iperf3_document(mode: str, phase: dict, flow: dict) -> dict:
         "seconds": duration_s,
     }
 
-    if mode == "receiver":
+    if mode in ("receiver", "client-role-flag"):
         receiver = {**core, "bits_per_second": goodput_bps, "jitter_ms": 0.25,
                     "lost_percent": loss_pct}
         end = {"sum": dict(receiver), "sum_received": dict(receiver), "sum_sent": sender}
+        if mode == "client-role-flag":
+            for block in end.values():
+                block["sender"] = True
     elif mode == "receiver-bytes-duration":
         end = {"sum_received": {**core, "jitter_ms": 0.25, "lost_percent": loss_pct}}
     elif mode == "sum-markers":
@@ -1044,10 +1047,16 @@ class ReceiverEvidenceTest(MeasurementAuditTestCase):
         self.assertEqual(result["checks"]["goodput"]["status"], "verified")
         self.assertEqual(result["checks"]["packet_loss"]["status"], "verified")
 
-    def test_sum_block_with_receiver_markers_verifies(self):
+    def test_legacy_sum_verifies_loss_but_not_receiver_goodput(self):
         run = self._build("m5b-recv-003", "sum-markers")
         result = audit(run)
         assert_audit_contract(self, result)
+        self.assertEqual(result["checks"]["goodput"]["status"], "unverified")
+        self.assertEqual(result["checks"]["packet_loss"]["status"], "verified")
+
+    def test_client_role_flag_does_not_override_receiver_block(self):
+        run = self._build("m5b-recv-client-flag", "client-role-flag")
+        result = audit(run)
         self.assertEqual(result["checks"]["goodput"]["status"], "verified")
         self.assertEqual(result["checks"]["packet_loss"]["status"], "verified")
 

@@ -42,6 +42,11 @@ greater than twice the declared polling interval. This is an audit check
 for missing telemetry. It is independent of the protocol's statistical
 exclusion rule. RTT replies are checked, but full phase alignment
 requires a shared run-start clock anchor that current artifacts lack.
+The audit uses iperf3's explicit `sum_received` block for receiver
+goodput, regardless of the report's `sender` flag. Legacy UDP `sum`
+blocks can carry receiver loss alongside sender bytes. They can support
+loss when receiver fields agree with the summary, while goodput remains
+unverified.
 Move or copy a complete run directory as a unit. Manifest paths from a
 different checkout are resolved against that copy.
 
