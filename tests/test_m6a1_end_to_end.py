@@ -499,6 +499,69 @@ def trial_runner_with(backend_for, sink=None):
     return run
 
 
+class _NoRealCooldownSleep:
+    """The block runner's ``time`` with a ``sleep`` that must never be called.
+
+    The offline guard watches the block runner's own real-sleep source
+    (``adaptiveflow.block_runner.time.sleep``, its live cooldown default).
+    It does not patch the process-wide ``time.sleep``: CPython's
+    ``subprocess`` calls ``time.sleep`` inside ``Popen.wait(timeout=...)``
+    while a child is still exiting, and every offline trial runs real
+    read-only probes (``probe_git_state``, ``probe_tool_versions``) through
+    ``subprocess.run(..., timeout=10)``. Under host load a process-wide guard
+    therefore fired on those library polls and hard-stopped the block (the
+    intermittent M6A.1 Ubuntu failure).
+    """
+
+    def __init__(self, message):
+        self.message = message
+
+    def sleep(self, seconds):
+        raise AssertionError(f"{self.message} (block runner slept {seconds} s)")
+
+    def __getattr__(self, name):
+        import time as real_time
+        return getattr(real_time, name)
+
+
+def no_real_block_sleep(message="no real sleep offline"):
+    """Guard: the block runner itself must not call ``time.sleep``."""
+    return mock.patch.object(block_runner, "time", _NoRealCooldownSleep(message))
+
+
+def lingering_tool_on_path(test, name):
+    """Put a fake ``name`` on PATH whose process outlives its closed output.
+
+    It prints a version line, closes stdout and stderr, then lingers 50 ms
+    before exiting. ``subprocess.run(..., timeout=...)`` therefore always
+    reaches CPython's ``time.sleep`` poll while reaping it, which makes the
+    otherwise load-dependent race deterministic. Returns the file counting
+    its invocations.
+    """
+    import os
+    tools = Path(tempfile.mkdtemp(prefix=f"m6a1-lingering-{name}-"))
+    test.addCleanup(shutil.rmtree, tools, True)
+    counter = tools / "calls"
+    counter.write_text("0", encoding="utf-8")
+    script = tools / name
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys, time\n"
+        f"path = {str(counter)!r}\n"
+        "n = int(open(path).read() or 0)\n"
+        "open(path, 'w').write(str(n + 1))\n"
+        f"sys.stdout.write('{name} lingering fake 0.0\\n')\n"
+        "sys.stdout.flush()\n"
+        "os.close(1); os.close(2)\n"
+        "time.sleep(0.05)\n",
+        encoding="utf-8")
+    script.chmod(0o755)
+    patcher = mock.patch.dict(os.environ, {"PATH": f"{tools}{os.pathsep}{os.environ['PATH']}"})
+    patcher.start()
+    test.addCleanup(patcher.stop)
+    return counter
+
+
 def quiet_backend(arm, clock):
     return runner.OfflineMockBackend(monotonic_clock=clock, wall_clock=clock.wall, **QUIET)
 
@@ -702,14 +765,48 @@ class BlockRunnerTest(unittest.TestCase):
         for exclusion in log["exclusions"]:
             self.assertTrue(exclusion["reason"].startswith("capture blocked:"), exclusion)
 
-    def test_offline_cooldown_defaults_to_a_recorded_virtual_wait(self):
-        with mock.patch("time.sleep", side_effect=AssertionError("no real sleep offline")):
-            log = block_runner.run_block(
-                seed=VALIDATION_SEED, topology="diamond-v1", output_dir=self.root / "v",
+    def _offline_virtual_block(self, name="v"):
+        with no_real_block_sleep():
+            return block_runner.run_block(
+                seed=VALIDATION_SEED, topology="diamond-v1", output_dir=self.root / name,
                 mode="offline", purpose="non-pilot-validation", git_commit=COMMIT,
                 trial_runner=trial_runner_with(quiet_backend), environment=_FakeEnvironment())
+
+    def test_offline_cooldown_defaults_to_a_recorded_virtual_wait(self):
+        log = self._offline_virtual_block()
+        # The block must have run to completion; a premature stop names its cause.
+        self.assertIsNone(log["hard_stop"], log["hard_stop"])
+        self.assertEqual(log["status"], "eligible", log["exclusions"])
         self.assertEqual(log["cooldown_clock"], "virtual")
         self.assertEqual([c["seconds"] for c in log["cooldowns"]], [30.0] * 4)
+
+    def test_a_probe_child_lingering_past_eof_does_not_stop_the_offline_block(self):
+        """Regression: the intermittent Ubuntu failure, made deterministic.
+
+        Each trial's manifest probes real tool versions through
+        ``subprocess.run(..., timeout=10)``. A probe child that has closed its
+        output but not yet exited makes CPython call ``time.sleep`` while
+        reaping it. A process-wide no-sleep guard turned that library poll
+        into a trial failure, so the block hard-stopped after one cooldown or
+        none. The guard now covers only the block runner's own sleep source.
+        """
+        counter = lingering_tool_on_path(self, "mn")
+        log = self._offline_virtual_block()
+        self.assertGreaterEqual(int(counter.read_text()), 4)   # one probe per trial ran
+        self.assertIsNone(log["hard_stop"], log["hard_stop"])
+        self.assertEqual(log["status"], "eligible", log["exclusions"])
+        self.assertEqual([c["seconds"] for c in log["cooldowns"]], [30.0] * 4)
+
+    def test_the_guard_still_catches_a_real_offline_cooldown_sleep(self):
+        """The scoped guard is not vacuous: had the offline cooldown default
+        been the real ``time.sleep``, the first cooldown would raise."""
+        with mock.patch.object(block_runner, "_virtual_sleep",
+                               lambda seconds: block_runner.time.sleep(seconds)):
+            with self.assertRaisesRegex(AssertionError, "no real sleep offline"):
+                self._offline_virtual_block("regressed")
+        log = json.loads((self.root / "regressed" / "block_log.json").read_text())
+        self.assertEqual(log["status"], "hard-stop")
+        self.assertEqual(len(log["trials"]), 1)
 
 
 # ---------------------------------------------------------------------------
@@ -835,8 +932,11 @@ class LiveConstructionTest(unittest.TestCase):
                 raise RuntimeError("live start refused in tests")
 
         script = block_runner._trial_script()
+        # A fake git that lingers past EOF forces CPython's reaping poll in
+        # run_block's own probe_git_state; the scoped guard must ignore it.
+        counter = lingering_tool_on_path(self, "git")
         with mock.patch.object(script, "_live_backend", lambda: NeverStarts()), \
-                mock.patch("time.sleep", side_effect=AssertionError("no sleep")):
+                no_real_block_sleep("no sleep"):
             log = block_runner.run_block(
                 seed=3001, topology="diamond-v1", output_dir=self.root / "live",
                 mode="live", purpose="pilot", authorized_by="Johaan", git_commit=COMMIT,
@@ -849,6 +949,9 @@ class LiveConstructionTest(unittest.TestCase):
         self.assertEqual((log["execution_mode"], log["evidence_kind"]),
                          ("live-mininet", "live-unvalidated"))
         self.assertEqual(log["authorized_by"], "Johaan")
+        self.assertGreaterEqual(int(counter.read_text()), 2)   # git probes really ran
+        self.assertIn("live start refused in tests", log["hard_stop"]["reason"])
+        self.assertNotIn("no sleep", log["hard_stop"]["reason"])
 
 
 # ---------------------------------------------------------------------------
