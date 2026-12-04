@@ -3,14 +3,42 @@
 Overview
 ========
 
-This module defines and validates ``mapleleaf.instrumentation-capture-v1``,
-a lean, versioned, PROPOSED capture contract covering the four evidence
-classes the M5B readiness audit marked ``unavailable``: queue occupancy,
-queue limits (HTB/netem configuration), receiver packet reordering, and
+This module defines and validates ``mapleleaf.instrumentation-capture-v1``
+and, additively (M5F), ``mapleleaf.instrumentation-capture-v2``, lean,
+versioned, PROPOSED capture contracts covering the four evidence classes
+the M5B readiness audit marked ``unavailable``: queue occupancy, queue
+limits (HTB/netem configuration), receiver packet reordering, and
 route-transition packet-delivery evidence.  A *capture document* is one
-JSON object describing what a future collector would record during one
-trial.  This module only VALIDATES such documents offline; it performs no
-collection of its own.
+JSON object describing what a collector records during one trial.  This
+module only VALIDATES such documents offline; it performs no collection
+of its own.
+
+Schema dispatch and provenance (M5F, additive)
+==============================================
+
+The validator dispatches on the document's ``schema`` key:
+
+* ``mapleleaf.instrumentation-capture-v1`` — the frozen legacy contract.
+  Its documents keep their original meaning and closed key set:
+  ``capture_kind`` ``"synthetic"`` (an offline fixture, accepted with no
+  source statement) or the M5E-era ``"measured"`` (accepted only with a
+  caller-stated ``live-mininet`` source run).
+* ``mapleleaf.instrumentation-capture-v2`` — the additive schema new
+  collected captures use, mirroring
+  ``schemas/instrumentation-capture-v2.schema.json``.  It adds exactly one
+  key over v1, ``fixture_marker``, and agrees with the Python validation
+  about kind and provenance:
+  ``capture_kind`` ``"synthetic"`` names a MARKED synthetic live-format
+  fixture: the ``fixture_marker`` (the run-relative marker file path,
+  e.g. ``"capture/FIXTURE"``) is REQUIRED so the synthetic marker stays
+  visible in every synthetic capture document, and the document takes NO
+  ``source_execution_mode`` statement;
+  ``capture_kind`` ``"measured"`` names an UNMARKED capture of a live run:
+  the ``fixture_marker`` key is FORBIDDEN, the caller must state the
+  source run's ``execution_mode`` is ``live-mininet``, and a model
+  quantity can never be accepted as measured.  A marked fixture can never
+  be measured, and an unmarked synthetic document is accepted only under
+  the frozen legacy v1 schema.
 
 Safety boundary
 ===============
@@ -59,12 +87,20 @@ Top level (closed key set; no defaults, no imputation -- every key is
 required and unexpected keys are rejected):
 
 ``schema``
-    ``"mapleleaf.instrumentation-capture-v1"`` (const).
+    ``"mapleleaf.instrumentation-capture-v1"`` (frozen legacy) or
+    ``"mapleleaf.instrumentation-capture-v2"`` (the additive schema new
+    collected captures use); see the schema dispatch above.
 ``capture_kind``
     ``"synthetic"`` (the fixture kind, accepted with no source statement)
     or ``"measured"`` (accepted ONLY when the caller passes
     ``source_execution_mode="live-mininet"``; a model quantity can never
-    be accepted as measured).
+    be accepted as measured).  Under v2, ``"synthetic"`` requires the
+    ``fixture_marker`` and ``"measured"`` forbids it.
+``fixture_marker``
+    v2 only, additive: the run-relative marker file path (non-empty
+    string, e.g. ``"capture/FIXTURE"``) that visibly marks the source run
+    directory as a synthetic live-format fixture.  Required for
+    ``capture_kind`` ``"synthetic"``, forbidden for ``"measured"``.
 ``workload_id``, ``seed``
     Workload identity echoed from the supplied validated workload; both
     must match it exactly.
@@ -166,11 +202,14 @@ Validation rules
 :class:`ValueError`) with a contextual message naming the offending
 document path for malformed, incomplete or inconsistent input.  A document
 that passes returns the JSON-native diagnostic summary described in the
-``validate_capture`` docstring.  The JSON Schema in
-``schemas/instrumentation-capture-v1.schema.json`` mirrors the structural
-rules; the cross-field consistency rules (set equality with the external
-plans, recomputed statistics, chronology) are enforced by this module
-offline only.
+``validate_capture`` docstring.  The JSON Schemas in
+``schemas/instrumentation-capture-v1.schema.json`` (frozen) and
+``schemas/instrumentation-capture-v2.schema.json`` (additive, the schema
+new collected captures use) mirror the structural rules, including the
+v2 kind/provenance agreement (synthetic requires ``fixture_marker``,
+measured forbids it); the cross-field consistency rules (set equality
+with the external plans, recomputed statistics, chronology) are enforced
+by this module offline only.
 """
 
 from __future__ import annotations
@@ -186,6 +225,7 @@ __all__ = [
     "CAPTURE_KINDS",
     "ENTRY_KINDS",
     "EVENT_STAGES",
+    "FIXTURE_MARKER_KEY",
     "MEASURED_KIND",
     "MEASURED_METRICS_LABEL",
     "METRICS_LABEL",
@@ -193,13 +233,35 @@ __all__ = [
     "ROUTE_CARRYING_EVENT_TYPES",
     "ROUTE_EVENT_TYPES",
     "SCHEMA_NAME",
+    "SCHEMA_NAME_V2",
     "SOURCE_EXECUTION_MODE_LIVE",
+    "SUPPORTED_SCHEMAS",
     "validate_capture",
 ]
 
+#: The frozen legacy capture schema (M5C fixtures, M5E measured documents).
+#: Its documents keep their original meaning and closed key set.
 SCHEMA_NAME = "mapleleaf.instrumentation-capture-v1"
 CAPTURE_KIND = "synthetic"
 METRICS_LABEL = "synthetic"
+
+#: M5F addition: the additive schema new collected captures use
+#: (``mapleleaf.instrumentation-capture-v2``).  It documents both
+#: provenance kinds and the additive ``fixture_marker`` key, mirroring
+#: ``schemas/instrumentation-capture-v2.schema.json``:
+#:
+#: * ``capture_kind`` ``"synthetic"`` names a marked synthetic live-format
+#:   fixture: the ``fixture_marker`` key (the run-relative marker file path,
+#:   e.g. ``"capture/FIXTURE"``) is REQUIRED so the marker stays visible in
+#:   every synthetic capture document, and the document is validated with
+#:   NO ``source_execution_mode`` statement.
+#: * ``capture_kind`` ``"measured"`` names an unmarked capture of a live
+#:   run: the ``fixture_marker`` key is FORBIDDEN and the caller must state
+#:   the source run's ``execution_mode`` is ``live-mininet``.  A marked
+#:   fixture can never be measured.
+SCHEMA_NAME_V2 = "mapleleaf.instrumentation-capture-v2"
+SUPPORTED_SCHEMAS = (SCHEMA_NAME, SCHEMA_NAME_V2)
+FIXTURE_MARKER_KEY = "fixture_marker"
 
 #: M5E addition: the single conditionally accepted non-synthetic kind.
 #: "measured" is accepted only when the caller states the source run's
@@ -242,6 +304,11 @@ _DOCUMENT_KEYS = (
     "transitions",
     "route_rule_events",
 )
+#: v2 adds exactly one key over the frozen v1 set: the additive
+#: ``fixture_marker`` provenance key (required for synthetic documents,
+#: forbidden for measured ones; the presence rule is enforced with the
+#: provenance dispatch below, not as a plain missing-key check).
+_DOCUMENT_KEYS_V2 = (*_DOCUMENT_KEYS, FIXTURE_MARKER_KEY)
 _ANCHOR_KEYS = ("wall_time_s", "monotonic_s")
 _PROBE_OBSERVATION_KEYS = ("wall_time_s", "rtt_ms")
 _PROBE_PHASE_SUMMARY_KEYS = ("sample_count", "rtt_mean_ms", "rtt_p95_ms")
@@ -776,10 +843,17 @@ def validate_capture(
     expected_transition_ids: Any,
     source_execution_mode: str | None = None,
 ) -> dict[str, Any]:
-    """Validate one ``mapleleaf.instrumentation-capture-v1`` document.
+    """Validate one instrumentation capture document (v1 or v2).
 
     Args:
-        document: The JSON-native capture document to validate.
+        document: The JSON-native capture document to validate.  Its
+            ``schema`` key selects the contract: v1 keeps the frozen
+            legacy semantics; v2 (the additive schema new collected
+            captures use) adds the ``fixture_marker`` provenance key and
+            agrees with this validator about kind and provenance (a
+            synthetic v2 document REQUIRES the marker and takes no source
+            statement; a measured v2 document FORBIDS the marker and
+            requires a ``live-mininet`` source statement).
         workload: The existing validated ``mapleleaf.workload-v1`` workload
             document this capture evidences.  It is re-validated here with
             :func:`mapleleaf.workload.validate_workload` (an existing,
@@ -800,13 +874,15 @@ def validate_capture(
         A JSON-native diagnostic summary dict::
 
             {
-              "schema": "mapleleaf.instrumentation-capture-v1",
+              "schema": "mapleleaf.instrumentation-capture-v1"
+                        | "mapleleaf.instrumentation-capture-v2",
               "capture_kind": "synthetic" | "measured",
               "metrics_label": "synthetic" | "measured",
               "valid": true,
               "workload_id": <echoed>,
               "seed": <echoed>,
               "source_execution_mode": "live-mininet",   # measured only
+              "fixture_marker": <marker path>,          # synthetic v2 only
               "diagnostics": {
                 "probe_rtt": {
                   "phase_sample_counts": {phase_id: count},
@@ -858,12 +934,31 @@ def validate_capture(
     )
 
     _require_mapping(document, "capture document")
-    _require_keys(document, "capture document", _DOCUMENT_KEYS)
-    if document["schema"] != SCHEMA_NAME:
+    if "schema" not in document:
+        _fail("capture document is missing required key(s): schema")
+    schema = document["schema"]
+    if schema not in SUPPORTED_SCHEMAS:
         _fail(
-            f"capture document schema must be {SCHEMA_NAME!r}, "
-            f"got {document['schema']!r}"
+            f"capture document schema must be one of {list(SUPPORTED_SCHEMAS)}, "
+            f"got {schema!r}"
         )
+    # The frozen v1 key set is required under BOTH schema versions; v2
+    # additionally permits exactly one additive key, the fixture marker,
+    # whose presence is governed by the provenance dispatch below (a
+    # plain missing-key message would hide WHY the marker is required).
+    if schema == SCHEMA_NAME:
+        _require_keys(document, "capture document", _DOCUMENT_KEYS)
+    else:
+        missing = [key for key in _DOCUMENT_KEYS if key not in document]
+        if missing:
+            _fail(
+                f"capture document is missing required key(s): {', '.join(missing)}"
+            )
+        unknown = sorted(set(document) - set(_DOCUMENT_KEYS_V2))
+        if unknown:
+            _fail(
+                f"capture document contains unexpected key(s): {', '.join(unknown)}"
+            )
     kind = document["capture_kind"]
     if kind not in CAPTURE_KINDS:
         _fail(
@@ -872,6 +967,14 @@ def validate_capture(
             f"got {kind!r}"
         )
     if kind == MEASURED_KIND:
+        if schema == SCHEMA_NAME_V2 and FIXTURE_MARKER_KEY in document:
+            _fail(
+                f"capture document capture_kind {MEASURED_KIND!r} cannot carry "
+                f"the {FIXTURE_MARKER_KEY!r} of a synthetic fixture: "
+                f"{MEASURED_KIND!r} is reserved for unmarked captures with "
+                f"verified {SOURCE_EXECUTION_MODE_LIVE!r} source provenance, "
+                f"and a marked fixture can never be measured"
+            )
         if source_execution_mode != SOURCE_EXECUTION_MODE_LIVE:
             _fail(
                 f"capture document capture_kind {MEASURED_KIND!r} is accepted "
@@ -881,13 +984,27 @@ def validate_capture(
                 f"(got source_execution_mode={source_execution_mode!r})"
             )
         _reject_model_quantities(document, "capture document")
-    elif source_execution_mode is not None:
-        _fail(
-            f"a {CAPTURE_KIND!r} capture is an offline fixture document and "
-            f"takes no source_execution_mode statement "
-            f"(got {source_execution_mode!r}); the synthetic and measured "
-            f"labels are kept strictly separated"
-        )
+    else:
+        if source_execution_mode is not None:
+            _fail(
+                f"a {CAPTURE_KIND!r} capture is an offline fixture document and "
+                f"takes no source_execution_mode statement "
+                f"(got {source_execution_mode!r}); the synthetic and measured "
+                f"labels are kept strictly separated"
+            )
+        if schema == SCHEMA_NAME_V2:
+            if FIXTURE_MARKER_KEY not in document:
+                _fail(
+                    f"a {CAPTURE_KIND!r} capture document under schema "
+                    f"{SCHEMA_NAME_V2!r} must carry the {FIXTURE_MARKER_KEY!r} "
+                    f"of a marked synthetic live-format fixture, so the marker "
+                    f"stays visible in every synthetic capture document; an "
+                    f"unmarked synthetic document is accepted only under the "
+                    f"frozen legacy schema {SCHEMA_NAME!r}"
+                )
+            _require_str(
+                document[FIXTURE_MARKER_KEY], f"capture document {FIXTURE_MARKER_KEY}"
+            )
     _require_str(document["workload_id"], "capture document workload_id")
     _require_int(document["seed"], "capture document seed", minimum=0)
     if (
@@ -918,7 +1035,7 @@ def validate_capture(
     )
 
     summary: dict[str, Any] = {
-        "schema": SCHEMA_NAME,
+        "schema": schema,
         "capture_kind": kind,
         "metrics_label": MEASURED_METRICS_LABEL if kind == MEASURED_KIND else METRICS_LABEL,
         "valid": True,
@@ -951,4 +1068,9 @@ def validate_capture(
     }
     if kind == MEASURED_KIND:
         summary["source_execution_mode"] = SOURCE_EXECUTION_MODE_LIVE
+    elif schema == SCHEMA_NAME_V2:
+        # Synthetic live-format captures keep their marker visible in the
+        # diagnostic summary too (the marker names the run-relative file
+        # that visibly flags the source directory as a synthetic fixture).
+        summary[FIXTURE_MARKER_KEY] = document[FIXTURE_MARKER_KEY]
     return summary

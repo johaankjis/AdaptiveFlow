@@ -1,17 +1,34 @@
-"""Collect one run directory's raw capture files into a capture document (M5E).
+"""Collect one run directory's raw capture files into a capture document (M5E/M5F).
 
 Overview
 ========
 
-This module is the offline half of the M5E live measurement path.  A future
-live collector records raw evidence during one trial of a ``live-mininet``
-run; afterwards, :func:`collect_capture` reads those raw files READ-ONLY
-and assembles a ``mapleleaf.instrumentation-capture-v1`` capture document
-with ``capture_kind`` ``"measured"``, which is then validated by
+This module is the offline half of the M5E/M5F live measurement path.  A
+future live collector records raw evidence during one trial of a
+``live-mininet`` run; afterwards, :func:`collect_capture` reads those raw
+files READ-ONLY and assembles a ``mapleleaf.instrumentation-capture-v2``
+capture document, which is then validated by
 :func:`mapleleaf.measurement_evidence.validate_capture` (with the caller
 stating the source run's ``execution_mode``).  The module performs no
 collection of its own, starts nothing, touches no network or physical
 interface, and never writes into the run directory.
+
+Provenance (M5F)
+================
+
+The capture kind is decided by the SYNTHETIC FIXTURE MARKER, not by the
+caller's label:
+
+* a run directory that carries ``capture/FIXTURE`` (written by the
+  deterministic fixture builder) is a synthetic live-format FIXTURE: its
+  capture is labelled ``synthetic``, the marker is exposed in every
+  readiness and capture output, and the capture can never be labelled
+  ``measured``;
+* ``measured`` is reserved for UNMARKED captures whose source run's
+  ``execution_mode`` is ``live-mininet`` (the caller states the mode and
+  the run's own summary must agree);
+* a present-but-invalid marker file blocks collection with an explicit
+  reason -- never a silent downgrade to a measured capture.
 
 Raw file layout (binding for the future live collector)
 ======================================================
@@ -35,7 +52,11 @@ unavailable historically::
     |   |                                "[<epoch s>] 64 bytes from <ip>:
     |   |                                icmp_seq=<n> ttl=64 time=<rtt> ms"
     |   |                                reply lines (failed probes are
-    |   |                                simply absent), then the trailing
+    |   |                                simply absent; duplicate replies
+    |   |                                carry ping's trailing "(DUP!)"
+    |   |                                marker and are excluded, never
+    |   |                                counted as a received packet or an
+    |   |                                RTT sample), then the trailing
     |   |                                statistics block
     |   |-- iperf3_<phase_id>_<flow_id>.json
     |   |                                one iperf3 receiver (server) JSON
@@ -66,6 +87,24 @@ unavailable historically::
     |                                    shared format the framework's live
     |                                    engine also consumes; unchanged)
     `-- capture/                         NEW: live instrumentation capture
+        |-- FIXTURE                     THE SYNTHETIC FIXTURE MARKER (M5F).
+        |                                Present ONLY in a synthetic
+        |                                live-format fixture run directory
+        |                                (the deterministic fixture
+        |                                builder writes it).  A
+        |                                ``mapleleaf.fixture-marker-v1``
+        |                                JSON document with exactly the
+        |                                keys ``schema`` (const
+        |                                ``mapleleaf.fixture-marker-v1``),
+        |                                ``capture_kind`` (const
+        |                                ``"synthetic"``) and
+        |                                ``description``.  A marked run's
+        |                                capture is labelled ``synthetic``
+        |                                and can never be labelled
+        |                                ``measured``; the marker is
+        |                                exposed in every readiness and
+        |                                capture output.  A live run has
+        |                                NO such file.
         |-- clock_anchor.json            the shared clock anchor captured
         |                                ONCE at run start, AFTER the
         |                                initial route installation is
@@ -81,6 +120,34 @@ unavailable historically::
         |                                               queue ids>],
         |                                 "qdisc_sample_interval_s":
         |                                              <declared interval>}
+        |-- qdisc_<queue_id>.json        NEW (M5F): exact-backlog JSON
+        |                                snapshots, one file per planned
+        |                                egress queue, preferred over the
+        |                                text file below.  One block per
+        |                                sample: the ``# mono <raw
+        |                                monotonic seconds>`` marker line
+        |                                followed by the verbatim JSON the
+        |                                live collector captured -- the
+        |                                array of ``tc -s -j qdisc show dev
+        |                                <if>`` qdisc objects (with FLAT
+        |                                stats keys: ``backlog`` is the
+        |                                EXACT backlog in bytes and
+        |                                ``qlen`` the backlog in packets,
+        |                                as raw integers -- JSON mode never
+        |                                applies the ``Kb``/``Mb`` size
+        |                                rounding of the text form) with the
+        |                                array of ``tc -j -s class show dev
+        |                                <if>`` class objects appended (the
+        |                                HTB rate is a CLASS parameter, so
+        |                                the class objects carry
+        |                                ``options.rate`` -- the same rate
+        |                                evidence the text layout takes
+        |                                from its ``class htb ... rate``
+        |                                line).  Class statistics (the
+        |                                class objects' nested ``stats``)
+        |                                are ignored: the netem sample
+        |                                comes only from the netem qdisc
+        |                                object.
         `-- qdisc_<queue_id>.log         one `tc -s qdisc show` text
                                          snapshot per planned egress queue,
                                          one block per sample, each block
@@ -97,7 +164,23 @@ unavailable historically::
                                          parameter in real ``tc`` output;
                                          ``tc -s qdisc show`` alone does
                                          not print it, so the collector
-                                         snapshots the class line too)
+                                         snapshots the class line too).
+                                         The block may also carry the
+                                         appended ``tc -s class show``
+                                         statistics of the class; those
+                                         class backlog numbers never
+                                         create or replace the netem
+                                         sample.  A netem backlog line in
+                                         iproute2's ROUNDED text form
+                                         (``backlog 4712Kb 12p`` /
+                                         ``backlog 4.6Mb 12p``: sizes at
+                                         and above 1 KiB print as
+                                         ``%gKb``/``%gMb``) blocks
+                                         collection with an explicit
+                                         reason -- the exact byte count is
+                                         lost there and is never
+                                         fabricated; the exact JSON
+                                         snapshot file above is required.
 
 Time model
 ==========
@@ -140,10 +223,16 @@ Readiness result
 :func:`collect_capture` never raises for evidence problems; it returns a
 JSON-native readiness report.  Missing, malformed or inconsistent evidence
 makes the result ``blocked`` with explicit reasons and NOTHING is imputed
-or inferred.  A ``ready`` result carries the measured capture document and
-its ``validate_capture`` diagnostic summary.  Historical-format run
+or inferred.  A ``ready`` result carries the capture document and its
+``validate_capture`` diagnostic summary.  Historical-format run
 directories (no ``capture/`` files, no receiver out-of-order counts, no
 persisted anchor) come out blocked, listing what is missing.
+
+The report carries the provenance fields ``capture_kind`` (``synthetic``
+for a marked fixture, ``measured`` for an unmarked live-mininet source)
+and ``fixture_marker`` (the run-relative marker file path for a marked
+fixture, ``None`` otherwise), so the synthetic marker is visible in every
+readiness output, ready or blocked.
 """
 
 from __future__ import annotations
@@ -158,8 +247,9 @@ from . import metrics
 from .decision_log import read_decision_log
 from .emulation_contracts import ROUTING_POLICY_CONVENTIONAL
 from .measurement_evidence import (
+    CAPTURE_KIND,
     MEASURED_KIND,
-    SCHEMA_NAME as CAPTURE_SCHEMA_NAME,
+    SCHEMA_NAME_V2 as CAPTURE_SCHEMA_NAME_V2,
     SOURCE_EXECUTION_MODE_LIVE,
     validate_capture,
 )
@@ -172,10 +262,14 @@ __all__ = [
     "CAPTURE_PLAN_SCHEMA",
     "CLOCK_OFFSET_TOLERANCE_S",
     "COLLECTION_REPORT_SCHEMA",
+    "FIXTURE_MARKER_REL",
+    "FIXTURE_MARKER_SCHEMA",
     "MONOTONIC_SCALE_LIMIT_S",
     "collect_capture",
     "parse_capture_plan",
     "parse_clock_anchor",
+    "parse_fixture_marker",
+    "parse_qdisc_json_snapshots",
     "parse_qdisc_snapshots",
     "parse_receiver_counts",
 ]
@@ -186,12 +280,25 @@ CLOCK_ANCHOR_REL = "capture/clock_anchor.json"
 CLOCK_ANCHOR_SCHEMA = "mapleleaf.clock-anchor-v1"
 CAPTURE_PLAN_REL = "capture/capture_plan.json"
 CAPTURE_PLAN_SCHEMA = "mapleleaf.capture-plan-v1"
+#: The synthetic live-format fixture marker.  A run directory that carries
+#: this file is a SYNTHETIC FIXTURE (built by the deterministic fixture
+#: builder, never a live run): the collector labels its capture
+#: ``synthetic``, exposes the marker in every readiness and capture
+#: output, and the capture can never be labelled ``measured``.
+FIXTURE_MARKER_REL = "capture/FIXTURE"
+FIXTURE_MARKER_SCHEMA = "mapleleaf.fixture-marker-v1"
 _PING_LOG_REL = "raw/ping.log"
 _RECEIVER_TEMPLATE = "raw/iperf3_{phase_id}_{flow_id}.json"
 _EVENTS_REL = "raw/controller_events.jsonl"
 _DECISION_LOG_REL = "raw/decision_log.jsonl"
 _COUNTERS_REL = "raw/link_counters.jsonl"
 _QDISC_TEMPLATE = "capture/qdisc_{queue_id}.log"
+#: Exact-backlog JSON snapshots (M5F): iproute2's ``tc -s qdisc show``
+#: TEXT output rounds backlog sizes at and above 1 KiB to ``Kb``/``Mb``/``Gb``
+#: (see ``sprint_size`` in iproute2), so the exact integer backlog is
+#: captured from ``tc -s -j qdisc show dev <if>`` JSON instead.  The
+#: collector prefers this file per queue and falls back to the text file.
+_QDISC_JSON_TEMPLATE = "capture/qdisc_{queue_id}.json"
 
 #: Schema of the readiness report returned by :func:`collect_capture`.
 COLLECTION_REPORT_SCHEMA = "mapleleaf.m5e-collection-readiness-v1"
@@ -314,6 +421,42 @@ def parse_capture_plan(source: Any) -> dict[str, Any]:
     return {"queue_ids": list(queue_ids), "qdisc_sample_interval_s": interval}
 
 
+def parse_fixture_marker(source: Any) -> dict[str, Any]:
+    """Parse the synthetic live-format fixture marker (path or mapping).
+
+    Exactly the keys ``schema``, ``capture_kind`` and ``description``:
+    the schema const ``mapleleaf.fixture-marker-v1`` and the capture kind
+    const ``synthetic`` state that the run directory is a SYNTHETIC
+    live-format fixture (built by the deterministic fixture builder, not
+    a live run).  The marker is what visibly separates synthetic
+    live-format fixtures from live captures: a marked run's capture is
+    labelled ``synthetic`` and can never be labelled ``measured``.
+    """
+    document = _load_json_document(source, "fixture marker")
+    expected = {"schema", "capture_kind", "description"}
+    missing = sorted(expected - set(document))
+    unknown = sorted(set(document) - expected)
+    if missing or unknown:
+        raise ValueError(
+            f"fixture marker must have exactly the keys {sorted(expected)}; "
+            f"missing: {missing}, unexpected: {unknown}"
+        )
+    if document["schema"] != FIXTURE_MARKER_SCHEMA:
+        raise ValueError(
+            f"fixture marker schema must be {FIXTURE_MARKER_SCHEMA!r}, "
+            f"got {document['schema']!r}"
+        )
+    if document["capture_kind"] != CAPTURE_KIND:
+        raise ValueError(
+            f"fixture marker capture_kind must be {CAPTURE_KIND!r}; a marked "
+            f"run directory is a synthetic fixture and can never carry "
+            f"capture_kind {document['capture_kind']!r}"
+        )
+    if not isinstance(document["description"], str) or not document["description"]:
+        raise ValueError("fixture marker description must be a non-empty string")
+    return {"capture_kind": CAPTURE_KIND}
+
+
 def _receiver_block(document: dict[str, Any]) -> dict[str, Any]:
     """The receiver-side iperf3 sum, following the repo's shared convention.
 
@@ -361,7 +504,16 @@ _MONO_STAMP = re.compile(r"^#\s*mono\s+(\d+(?:\.\d+)?)\s*$")
 _HTB_QDISC_LINE = re.compile(r"^qdisc\s+htb\s+\d+:")
 _NETEM_QDISC_LINE = re.compile(r"^qdisc\s+netem\s+\S+\s+parent\s+\S+")
 _NETEM_LIMIT = re.compile(r"\blimit\s+(\d+)\b")
+#: Exact text backlog: ``backlog <bytes>b <packets>p`` with the raw integer
+#: byte count iproute2 prints below 1 KiB (or off a KiB boundary).
 _BACKLOG_LINE = re.compile(r"^backlog\s+(\d+)b\s+(\d+)p\b")
+#: Rounded text backlog: iproute2's ``sprint_size`` prints sizes at and
+#: above 1 KiB as ``%gKb`` (within 16 bytes of a KiB multiple) and sizes
+#: at and above 1 MiB as ``%gMb`` (within 1 KiB of a MiB multiple), so
+#: the exact integer byte count is LOST in the text form.
+_BACKLOG_ROUNDED_LINE = re.compile(
+    r"^backlog\s+(\d+(?:\.\d+)?)\s*[KkMmGg]b\s+(\d+)p\b"
+)
 _CLASS_HTB_LINE = re.compile(r"^class\s+htb\s+\S+\s+.*?\brate\s+([\d.]+)([kmg]?)bit", re.IGNORECASE)
 _RATE_UNITS = {"": 1, "k": 1_000, "m": 1_000_000, "g": 1_000_000_000}
 
@@ -383,7 +535,18 @@ def parse_qdisc_snapshots(text: str) -> list[dict[str, Any]]:
     ``# mono <seconds>`` timestamp marker, the HTB qdisc line, the netem
     qdisc line (with its ``limit <packets>`` parameter), the netem stats
     ``backlog <bytes>b <packets>p`` line, and the ``class htb ... rate
-    <R><unit>bit`` line (the HTB rate is a class parameter).
+    <R><unit>bit`` line (the HTB rate is a class parameter).  A block may
+    also carry the appended ``tc -s class show`` statistics of the class
+    (a ``Sent`` line and a class ``backlog`` line): those class backlog
+    numbers never create or replace the netem sample -- the netem sample
+    comes ONLY from the netem qdisc section.
+
+    A netem backlog line in iproute2's ROUNDED text form
+    (``backlog 4712Kb 12p`` / ``backlog 4.6Mb 12p``) is rejected with an
+    explicit reason: the exact integer byte count is lost there, no exact
+    count is fabricated from the rounded value, and the exact-backlog
+    ``tc -s -j qdisc show dev <if>`` JSON snapshot file
+    (:func:`parse_qdisc_json_snapshots`) is required instead.
 
     Returns one ``{"monotonic_s", "htb_rate_bps", "netem_limit_packets",
     "backlog_bytes", "backlog_packets"}`` dict per block, in file order.
@@ -402,7 +565,12 @@ def parse_qdisc_snapshots(text: str) -> list[dict[str, Any]]:
                 "netem_limit": None,
                 "netem_backlog": None,
                 "class_rates": [],
-                "open_qdisc": None,
+                # Which tc section the next stats lines belong to: the
+                # netem sample is attributed only inside the netem qdisc
+                # section; a `class` line switches the section so that
+                # appended class statistics can never create or replace
+                # the netem sample.
+                "open_section": None,
             }
             continue
         if current is None:
@@ -413,22 +581,37 @@ def parse_qdisc_snapshots(text: str) -> list[dict[str, Any]]:
             continue
         if _HTB_QDISC_LINE.match(stripped):
             current["htb_qdisc"] = True
-            current["open_qdisc"] = "htb"
+            current["open_section"] = "htb"
         elif _NETEM_QDISC_LINE.match(stripped):
             limit = _NETEM_LIMIT.search(stripped)
             if limit is None:
                 raise ValueError(f"netem qdisc line without 'limit <packets>': {stripped!r}")
             current["netem_limit"] = int(limit.group(1))
-            current["open_qdisc"] = "netem"
+            current["open_section"] = "netem"
         elif stripped.startswith("qdisc"):
-            current["open_qdisc"] = "other"
+            current["open_section"] = "other"
         elif stripped.startswith("class "):
+            current["open_section"] = "class"
             if stripped.startswith("class htb "):
                 current["class_rates"].append(_parse_htb_rate(stripped))
         else:
             backlog = _BACKLOG_LINE.match(stripped)
-            if backlog is not None and current["open_qdisc"] == "netem":
-                current["netem_backlog"] = (int(backlog.group(1)), int(backlog.group(2)))
+            if backlog is not None:
+                if current["open_section"] == "netem":
+                    current["netem_backlog"] = (int(backlog.group(1)), int(backlog.group(2)))
+                # A backlog line in any other section (the HTB qdisc, an
+                # unrelated qdisc, or the appended class statistics) is
+                # never the netem sample.
+            elif current["open_section"] == "netem" and _BACKLOG_ROUNDED_LINE.match(stripped):
+                raise ValueError(
+                    f"rounded text backlog at mono {current['monotonic_s']}s: "
+                    f"{stripped!r}; iproute2 rounds 'tc -s qdisc show' backlog "
+                    f"sizes at and above 1 KiB to Kb/Mb/Gb and the exact "
+                    f"integer byte count is lost; capture exact JSON "
+                    f"snapshots with 'tc -s -j qdisc show dev <if>' "
+                    f"(capture/qdisc_<queue_id>.json) instead; no exact "
+                    f"count is fabricated from rounded text"
+                )
     if current is None:
         raise ValueError("no '# mono <seconds>' snapshot blocks")
     snapshots.append(_finish_qdisc_snapshot(current))
@@ -462,6 +645,158 @@ def _finish_qdisc_snapshot(block: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _require_exact_int(value: Any, label: str, *, minimum: int) -> int:
+    """Require an exact JSON integer (never a bool, float or string)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{label} must be an exact integer, got {value!r}")
+    if value < minimum:
+        raise ValueError(f"{label} must be >= {minimum}, got {value}")
+    return value
+
+
+def _finish_qdisc_json_snapshot(
+    monotonic_s: float, entries: Any
+) -> dict[str, Any]:
+    """Extract one snapshot's evidence from a ``tc -j`` JSON array."""
+    label = f"JSON qdisc snapshot at mono {monotonic_s}s"
+    if not isinstance(entries, list):
+        raise ValueError(
+            f"{label} did not decode to a JSON array of tc qdisc/class "
+            f"objects, got {type(entries).__name__}"
+        )
+    root_htb = 0
+    netem: dict[str, Any] | None = None
+    htb_classes: list[dict[str, Any]] = []
+    for position, entry in enumerate(entries):
+        entry_label = f"{label}[{position}]"
+        if not isinstance(entry, dict):
+            raise ValueError(f"{entry_label} must be a JSON object, got {type(entry).__name__}")
+        if "kind" in entry:
+            # A qdisc object from `tc -s -j qdisc show dev <if>`.
+            if entry["kind"] == "htb":
+                if entry.get("root") is True:
+                    root_htb += 1
+            elif entry["kind"] == "netem":
+                if netem is not None:
+                    raise ValueError(
+                        f"{label} has multiple netem qdisc objects; the "
+                        f"queue's netem qdisc is ambiguous"
+                    )
+                netem = entry
+        elif "class" in entry:
+            # A class object from `tc -j -s class show dev <if>`; the HTB
+            # rate is a CLASS parameter.  The class object carries its own
+            # statistics too, and those are deliberately NOT read: the
+            # netem sample comes only from the netem qdisc object above.
+            if entry["class"] == "htb":
+                htb_classes.append(entry)
+    problems: list[str] = []
+    if root_htb == 0:
+        problems.append("no root HTB qdisc object (kind 'htb' with root true)")
+    elif root_htb > 1:
+        problems.append("multiple root HTB qdisc objects; the queue's HTB qdisc is ambiguous")
+    if netem is None:
+        problems.append("no netem qdisc object (kind 'netem')")
+    if not htb_classes:
+        problems.append("no HTB class object (class 'htb') with a rate (the HTB rate evidence)")
+    elif len(htb_classes) > 1:
+        problems.append("multiple HTB class objects; the queue's rate is ambiguous")
+    if problems:
+        raise ValueError(f"incomplete tc JSON snapshot at mono {monotonic_s}s: " + "; ".join(problems))
+
+    options = netem["options"] if "options" in netem else None
+    if not isinstance(options, dict) or "limit" not in options:
+        raise ValueError(
+            f"{label}: the netem qdisc object has no options.limit (the "
+            f"netem queue limit in packets)"
+        )
+    netem_limit = _require_exact_int(
+        options["limit"], f"{label}: netem options.limit", minimum=1
+    )
+    for key in ("backlog", "qlen"):
+        if key not in netem:
+            raise ValueError(
+                f"{label}: the netem qdisc object lacks the exact integer "
+                f"stats key {key!r} ({'bytes' if key == 'backlog' else 'packets'}); "
+                f"'tc -s -j qdisc show dev <if>' prints the exact backlog as "
+                f"'backlog' (bytes) and 'qlen' (packets)"
+            )
+    backlog_bytes = _require_exact_int(
+        netem["backlog"], f"{label}: netem stats backlog (exact bytes)", minimum=0
+    )
+    backlog_packets = _require_exact_int(
+        netem["qlen"], f"{label}: netem stats qlen (exact packets)", minimum=0
+    )
+    class_options = htb_classes[0].get("options")
+    if not isinstance(class_options, dict) or "rate" not in class_options:
+        raise ValueError(
+            f"{label}: the HTB class object has no options.rate (the HTB "
+            f"rate in bit/s)"
+        )
+    htb_rate_bps = _require_exact_int(
+        class_options["rate"], f"{label}: HTB class options.rate", minimum=1
+    )
+    return {
+        "monotonic_s": monotonic_s,
+        "htb_rate_bps": htb_rate_bps,
+        "netem_limit_packets": netem_limit,
+        "backlog_bytes": backlog_bytes,
+        "backlog_packets": backlog_packets,
+    }
+
+
+def parse_qdisc_json_snapshots(text: str) -> list[dict[str, Any]]:
+    """Parse one ``capture/qdisc_<queue_id>.json`` snapshot file (M5F).
+
+    Exact-backlog JSON snapshots in the established raw block layout: one
+    block per sample, each block starting with the ``# mono <raw
+    monotonic seconds>`` marker line followed by the verbatim JSON the
+    live collector captured -- the array printed by
+    ``tc -s -j qdisc show dev <if>`` (qdisc objects with FLAT stats keys:
+    ``backlog`` is the exact backlog in BYTES and ``qlen`` the backlog in
+    PACKETS, as raw integers -- JSON mode never applies the ``Kb``/``Mb``
+    size rounding of the text form) followed by the array printed by
+    ``tc -j -s class show dev <if>`` (class objects; the HTB rate is a
+    CLASS parameter, so the class objects provide the same rate evidence
+    the text layout takes from its ``class htb ... rate`` line).
+
+    Appended class statistics (the class objects' nested ``stats``) are
+    deliberately ignored: the netem sample comes only from the netem
+    qdisc object, so class statistics can never create or replace a
+    netem sample.
+
+    Returns one ``{"monotonic_s", "htb_rate_bps", "netem_limit_packets",
+    "backlog_bytes", "backlog_packets"}`` dict per block, in file order --
+    the same snapshot shape as :func:`parse_qdisc_snapshots`.
+    """
+    blocks: list[tuple[float, list[str]]] = []
+    current: tuple[float, list[str]] | None = None
+    for line in text.splitlines():
+        stripped = line.strip()
+        stamp = _MONO_STAMP.match(stripped)
+        if stamp is not None:
+            if current is not None:
+                blocks.append(current)
+            current = (float(stamp.group(1)), [])
+            continue
+        if current is None:
+            if stripped:
+                raise ValueError(
+                    f"qdisc snapshot content before the first '# mono' marker: {stripped!r}"
+                )
+            continue
+        current[1].append(line)
+    if current is None:
+        raise ValueError("no '# mono <seconds>' snapshot blocks")
+    blocks.append(current)
+
+    snapshots: list[dict[str, Any]] = []
+    for monotonic_s, payload_lines in blocks:
+        entries = json.loads("\n".join(payload_lines))
+        snapshots.append(_finish_qdisc_json_snapshot(monotonic_s, entries))
+    return snapshots
+
+
 # ---------------------------------------------------------------------------
 # Collection
 # ---------------------------------------------------------------------------
@@ -475,12 +810,18 @@ def _report(
     reasons: list[str],
     document: dict[str, Any] | None = None,
     validation: dict[str, Any] | None = None,
+    capture_kind: str = MEASURED_KIND,
+    fixture_marker: str | None = None,
 ) -> dict[str, Any]:
     return {
         "schema": COLLECTION_REPORT_SCHEMA,
         "status": "ready" if ready else "blocked",
         "ready": ready,
-        "capture_kind": MEASURED_KIND,
+        "capture_kind": capture_kind,
+        # The synthetic fixture marker (the run-relative marker file
+        # path) is exposed in EVERY readiness report, ready or blocked,
+        # so synthetic live-format provenance is always visible.
+        "fixture_marker": fixture_marker,
         "source_execution_mode": source_execution_mode,
         "run_dir": str(root),
         "reasons": list(reasons),
@@ -657,18 +998,26 @@ def collect_capture(run_dir: str | Path, *, source_execution_mode: str) -> dict[
             created or modified inside it).
         source_execution_mode: The execution mode of the source run, stated
             by the caller.  Only ``"live-mininet"`` may carry the
-            ``"measured"`` capture kind; any other mode blocks collection.
+            ``"measured"`` capture kind; any other mode blocks collection
+            of an unmarked run.  A run directory marked with
+            ``capture/FIXTURE`` collects as a SYNTHETIC fixture regardless:
+            its capture kind is ``"synthetic"``.
 
     Returns:
         A JSON-native readiness report (``mapleleaf.m5e-collection-readiness-v1``):
-        ``{"schema", "status": "ready"|"blocked", "ready", "capture_kind",
-        "source_execution_mode", "run_dir", "reasons": [...],
+        ``{"schema", "status": "ready"|"blocked", "ready", "capture_kind":
+        "synthetic"|"measured" (synthetic iff the run directory carries
+        the fixture marker), "fixture_marker": <run-relative marker path
+        or null>, "source_execution_mode", "run_dir", "reasons": [...],
         "capture": <document or null>, "validation": <the validate_capture
         result or null>}``.  Missing or inconsistent evidence produces
         ``blocked`` with explicit reasons and nothing is imputed or inferred
         (in particular no clock origin is inferred from the data); ``ready``
-        carries the validated measured capture document and its validation
-        summary.
+        carries the validated capture document and its validation summary.
+        The capture document uses the additive
+        ``mapleleaf.instrumentation-capture-v2`` schema and, for a marked
+        fixture, names the marker in its ``fixture_marker`` key so the
+        synthetic provenance is visible in the capture output too.
     """
     root = Path(run_dir)
     if source_execution_mode not in metrics.EXECUTION_MODES:
@@ -680,13 +1029,29 @@ def collect_capture(run_dir: str | Path, *, source_execution_mode: str) -> dict[
         raise ValueError(f"run directory {root} does not exist")
 
     reasons: list[str] = []
-    if source_execution_mode != SOURCE_EXECUTION_MODE_LIVE:
-        reasons.append(
-            f"label: capture_kind {MEASURED_KIND!r} is refused for source "
-            f"execution mode {source_execution_mode!r}; only a source run "
-            f"whose execution_mode is {SOURCE_EXECUTION_MODE_LIVE!r} may be "
-            f"labelled measured"
-        )
+
+    # --- Synthetic live-format fixture marker (M5F) -----------------------
+    # A run directory that carries the marker file is a SYNTHETIC fixture:
+    # its capture is labelled synthetic (and can never be measured).  A
+    # present-but-invalid marker is an explicit error, never a silent
+    # downgrade to an unmarked measured capture.
+    if (root / FIXTURE_MARKER_REL).exists():
+        fixture_marker = FIXTURE_MARKER_REL
+        capture_kind = CAPTURE_KIND
+        try:
+            parse_fixture_marker(root / FIXTURE_MARKER_REL)
+        except _READ_ERRORS as error:
+            reasons.append(f"invalid: {FIXTURE_MARKER_REL} - {error}")
+    else:
+        fixture_marker = None
+        capture_kind = MEASURED_KIND
+        if source_execution_mode != SOURCE_EXECUTION_MODE_LIVE:
+            reasons.append(
+                f"label: capture_kind {MEASURED_KIND!r} is refused for source "
+                f"execution mode {source_execution_mode!r}; only a source run "
+                f"whose execution_mode is {SOURCE_EXECUTION_MODE_LIVE!r} may be "
+                f"labelled measured"
+            )
 
     workload: dict[str, Any] | None = None
     try:
@@ -810,20 +1175,40 @@ def collect_capture(run_dir: str | Path, *, source_execution_mode: str) -> dict[
     queue_snapshots: dict[str, list[dict[str, Any]]] = {}
     if plan is not None:
         for queue_id in plan["queue_ids"]:
-            relative = _QDISC_TEMPLATE.format(queue_id=queue_id)
+            text_relative = _QDISC_TEMPLATE.format(queue_id=queue_id)
+            json_relative = _QDISC_JSON_TEMPLATE.format(queue_id=queue_id)
+            snapshots: list[dict[str, Any]] | None = None
+            relative: str | None = None
             try:
-                snapshots = parse_qdisc_snapshots(
-                    (root / relative).read_text(encoding="utf-8")
+                # Exact JSON snapshots are preferred per queue: iproute2's
+                # 'tc -s qdisc show' text rounds backlog sizes at and above
+                # 1 KiB to Kb/Mb/Gb, so only the JSON form is guaranteed to
+                # carry the exact integer byte count.
+                snapshots = parse_qdisc_json_snapshots(
+                    (root / json_relative).read_text(encoding="utf-8")
                 )
+                relative = json_relative
             except FileNotFoundError:
-                reasons.append(
-                    f"missing: {relative} - no 'tc -s qdisc show' snapshots "
-                    f"for the planned egress queue"
-                )
-                continue
+                try:
+                    snapshots = parse_qdisc_snapshots(
+                        (root / text_relative).read_text(encoding="utf-8")
+                    )
+                    relative = text_relative
+                except FileNotFoundError:
+                    reasons.append(
+                        f"missing: {text_relative} - no 'tc -s qdisc show' "
+                        f"snapshots for the planned egress queue (neither the "
+                        f"exact JSON {json_relative} nor the text "
+                        f"{text_relative} was found)"
+                    )
+                    continue
+                except _READ_ERRORS as error:
+                    reasons.append(f"invalid: {text_relative} - {error}")
+                    continue
             except _READ_ERRORS as error:
-                reasons.append(f"invalid: {relative} - {error}")
+                reasons.append(f"invalid: {json_relative} - {error}")
                 continue
+            assert snapshots is not None and relative is not None
             times = [snapshot["monotonic_s"] for snapshot in snapshots]
             if any(later <= earlier for earlier, later in zip(times, times[1:])):
                 reasons.append(
@@ -945,7 +1330,14 @@ def collect_capture(run_dir: str | Path, *, source_execution_mode: str) -> dict[
         reasons.append(f"invalid: {_COUNTERS_REL} - {error}")
 
     if reasons:
-        return _report(root, source_execution_mode, ready=False, reasons=reasons)
+        return _report(
+            root,
+            source_execution_mode,
+            ready=False,
+            reasons=reasons,
+            capture_kind=capture_kind,
+            fixture_marker=fixture_marker,
+        )
 
     assert workload is not None and anchor is not None and plan is not None
     assert summary is not None and events is not None
@@ -986,7 +1378,14 @@ def collect_capture(run_dir: str | Path, *, source_execution_mode: str) -> dict[
     reasons.extend(transition_reasons)
 
     if reasons:
-        return _report(root, source_execution_mode, ready=False, reasons=reasons)
+        return _report(
+            root,
+            source_execution_mode,
+            ready=False,
+            reasons=reasons,
+            capture_kind=capture_kind,
+            fixture_marker=fixture_marker,
+        )
 
     reordering_by_phase: dict[str, dict[str, Any]] = {}
     for phase in phases:
@@ -1008,8 +1407,11 @@ def collect_capture(run_dir: str | Path, *, source_execution_mode: str) -> dict[
         }
 
     document: dict[str, Any] = {
-        "schema": CAPTURE_SCHEMA_NAME,
-        "capture_kind": MEASURED_KIND,
+        # New collected captures use the additive v2 schema: it documents
+        # both provenance kinds and the fixture marker, agreeing with the
+        # Python validator's kind/provenance dispatch.
+        "schema": CAPTURE_SCHEMA_NAME_V2,
+        "capture_kind": capture_kind,
         "workload_id": workload["workload_id"],
         "seed": workload["seed"],
         "start_anchor": {
@@ -1041,6 +1443,11 @@ def collect_capture(run_dir: str | Path, *, source_execution_mode: str) -> dict[
         "transitions": transitions,
         "route_rule_events": route_rule_events,
     }
+    if fixture_marker is not None:
+        # The synthetic marker stays visible in the capture document
+        # itself: a synthetic live-format capture names the run-relative
+        # marker file that flags its source directory as a fixture.
+        document["fixture_marker"] = fixture_marker
 
     try:
         validation = validate_capture(
@@ -1050,14 +1457,26 @@ def collect_capture(run_dir: str | Path, *, source_execution_mode: str) -> dict[
             expected_transition_ids=[
                 f"swap-{index + 1:03d}" for index in range(len(switch_decisions))
             ],
-            source_execution_mode=source_execution_mode,
+            # A marked fixture's capture is synthetic and takes NO source
+            # statement; only an unmarked (measured) capture carries the
+            # stated source execution mode to the validator.
+            source_execution_mode=(
+                source_execution_mode if capture_kind == MEASURED_KIND else None
+            ),
         )
     except ValueError as error:
         reasons.append(
             f"invalid: the collected capture document failed "
-            f"mapleleaf.instrumentation-capture-v1 validation: {error}"
+            f"{document['schema']} validation: {error}"
         )
-        return _report(root, source_execution_mode, ready=False, reasons=reasons)
+        return _report(
+            root,
+            source_execution_mode,
+            ready=False,
+            reasons=reasons,
+            capture_kind=capture_kind,
+            fixture_marker=fixture_marker,
+        )
 
     return _report(
         root,
@@ -1066,4 +1485,6 @@ def collect_capture(run_dir: str | Path, *, source_execution_mode: str) -> dict[
         reasons=reasons,
         document=document,
         validation=validation,
+        capture_kind=capture_kind,
+        fixture_marker=fixture_marker,
     )

@@ -1,0 +1,299 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "schemas/instrumentation-capture-v2.schema.json",
+  "title": "MapleLeaf instrumentation capture (v2, additive)",
+  "description": "One instrumentation-capture document for a single MapleLeaf trial, covering the evidence classes the M5B readiness audit found unavailable: queue occupancy (exact integer qdisc backlog in bytes and packets, captured from 'tc -s -j qdisc show dev <if>' JSON snapshots because iproute2 text output rounds sizes at and above 1 KiB to Kb/Mb/Gb), queue limits (HTB rate in bit/s, netem limit in packets), receiver packet reordering counts, transition packet-delivery gaps, and route rule events. This v2 schema is ADDITIVE over the frozen schemas/instrumentation-capture-v1.schema.json and documents the two provenance kinds the offline Python validator accepts for captures produced by mapleleaf.measurement_collection.collect_capture: capture_kind 'synthetic' for a marked synthetic live-format fixture (REQUIRED fixture_marker naming the run-relative marker file, e.g. 'capture/FIXTURE'; validated with NO source_execution_mode statement) and capture_kind 'measured' for an UNMARKED capture whose source run's execution_mode the caller states is 'live-mininet' (fixture_marker FORBIDDEN; a model quantity can never be accepted as measured). The kind/provenance rules this JSON Schema expresses agree with mapleleaf.measurement_evidence.validate_capture(document, workload=..., required_queue_ids=..., expected_transition_ids=..., source_execution_mode=...): 'synthetic' requires fixture_marker and takes no source statement; 'measured' forbids fixture_marker and is accepted only with source_execution_mode='live-mininet'. The validator additionally enforces the cross-field rules a JSON Schema cannot express: echo of workload identity, the shared start anchor as the only time origin (no inference), half-open phase-window assignment of probe replies, recomputed mean/nearest-rank-p95/sample-count agreement, exact queue-set equality with the external capture plan, bounded sample gaps and phase coverage, exact planned (phase, flow) reordering sets with sum(out_of_order)/sum(received)*100 aggregation, exact expected transition ids with strict monotonic clock order and gap recomputation, and strictly chronological route rule events with initial/mid-trial/teardown stage separation. Documents under the frozen v1 schema keep their original meaning: 'synthetic' fixtures with no marker and no source statement, plus the M5E-era 'measured' documents accepted with a live-mininet source statement. All units are encoded in the key names: _s seconds (raw clock values, made relative by the anchor), _ms milliseconds, _bps bits per second, _bytes bytes, _packets packets, _pct percent.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "capture_kind",
+    "workload_id",
+    "seed",
+    "start_anchor",
+    "probe_observations",
+    "probe_rtt_by_phase",
+    "queue_capture",
+    "reordering_by_phase",
+    "transitions",
+    "route_rule_events"
+  ],
+  "properties": {
+    "schema": {
+      "const": "mapleleaf.instrumentation-capture-v2",
+      "description": "Capture schema family; v2 is additive over the frozen v1 and is what new collected captures use."
+    },
+    "capture_kind": {
+      "enum": ["synthetic", "measured"],
+      "description": "Provenance label agreeing with the Python validator: 'synthetic' names a marked synthetic live-format fixture (fixture_marker required, no source statement, every metric stays synthetic); 'measured' is reserved for an unmarked capture of a live-mininet source run (fixture_marker forbidden, caller must state the live-mininet source execution mode) and never covers a model quantity."
+    },
+    "fixture_marker": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Run-relative path of the synthetic fixture marker file (e.g. 'capture/FIXTURE') that visibly marks the source run directory as a synthetic live-format fixture. Required exactly when capture_kind is 'synthetic' (the marker must be visible in every synthetic capture document); forbidden when capture_kind is 'measured'."
+    },
+    "workload_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Workload identity echoed from the validated workload document this capture evidences; must match it exactly."
+    },
+    "seed": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Workload seed echoed from the validated workload document; must match it exactly."
+    },
+    "start_anchor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["wall_time_s", "monotonic_s"],
+      "description": "The shared wall/monotonic clock pair recorded at run start. The only time origin: the validator subtracts it from every recorded timestamp and never infers an origin from the data.",
+      "properties": {
+        "wall_time_s": {
+          "type": "number",
+          "description": "Wall-clock time at run start, unix epoch seconds (finite)."
+        },
+        "monotonic_s": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Raw monotonic clock reading at run start (finite, non-negative)."
+        }
+      }
+    },
+    "probe_observations": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Probe reply log in strictly increasing wall order. Only successful replies are recorded; failed probes are omitted, never imputed, and duplicate replies (ping '(DUP!)') are excluded, never counted as a received packet or an RTT sample.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["wall_time_s", "rtt_ms"],
+        "properties": {
+          "wall_time_s": {
+            "type": "number",
+            "description": "Wall-clock reply time, unix epoch seconds (finite)."
+          },
+          "rtt_ms": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": "Round-trip time in milliseconds (positive, finite)."
+          }
+        }
+      }
+    },
+    "probe_rtt_by_phase": {
+      "type": "object",
+      "description": "Claimed per-phase RTT statistics. Keys must be exactly the workload phase ids. Each value is recomputed offline from the probe replies assigned to the phase's half-open window [start_s, end_s) relative to the wall anchor; disagreement is rejected.",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["sample_count", "rtt_mean_ms", "rtt_p95_ms"],
+        "properties": {
+          "sample_count": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Number of probe replies inside the half-open phase window."
+          },
+          "rtt_mean_ms": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": "Arithmetic mean RTT in milliseconds of those replies."
+          },
+          "rtt_p95_ms": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": "Nearest-rank 95th percentile RTT in milliseconds (rank = ceil(0.95 * n) on the sorted sample), the same convention as mapleleaf.metrics."
+          }
+        }
+      }
+    },
+    "queue_capture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sample_interval_s", "queues"],
+      "description": "Per-egress-queue configuration snapshot and occupancy sample series. The queue set must equal the externally supplied required queue ids exactly: no missing, duplicate or overshoot queues. Occupancy samples carry the exact integer backlog from 'tc -s -j qdisc show dev <if>' JSON snapshots of the netem qdisc; appended 'tc -s class show' statistics never create or replace a netem sample.",
+      "properties": {
+        "sample_interval_s": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Declared occupancy sampling interval in seconds; consecutive sample gaps must not exceed twice this value."
+        },
+        "queues": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["queue_id", "htb_rate_bps", "netem_limit_packets", "occupancy_samples"],
+            "properties": {
+              "queue_id": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Egress queue identifier from the topology/capture plan."
+              },
+              "htb_rate_bps": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "HTB class rate in bits per second (exact integer)."
+              },
+              "netem_limit_packets": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "netem queue length limit in packets."
+              },
+              "occupancy_samples": {
+                "type": "array",
+                "minItems": 1,
+                "description": "Strictly chronological backlog samples; the sample span must cover every workload phase window.",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["monotonic_s", "backlog_bytes", "backlog_packets"],
+                  "properties": {
+                    "monotonic_s": {
+                      "type": "number",
+                      "minimum": 0,
+                      "description": "Raw monotonic clock reading at sampling time (finite, non-negative)."
+                    },
+                    "backlog_bytes": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "Exact netem qdisc backlog in bytes (from the JSON snapshot stats 'backlog'; never fabricated from rounded text)."
+                    },
+                    "backlog_packets": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "Exact netem qdisc backlog in packets (from the JSON snapshot stats 'qlen')."
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "reordering_by_phase": {
+      "type": "object",
+      "description": "Receiver reordering counts. Keys must be exactly the workload phase ids, and the flow keys inside each phase must be exactly the planned (phase, flow) set. Counts are real integers written explicitly (a zero is an explicit 0, never an omitted key), satisfy 0 <= out_of_order_packets <= received_packets, and each aggregated phase needs a positive total received count. out_of_order_pct must equal sum(out_of_order)/sum(received)*100; an unweighted per-flow mean is rejected.",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["flows", "out_of_order_pct"],
+        "properties": {
+          "flows": {
+            "type": "object",
+            "description": "Per-flow receiver counts, keyed by planned flow id.",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["received_packets", "out_of_order_packets"],
+              "properties": {
+                "received_packets": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "Packets received for the flow in the phase."
+                },
+                "out_of_order_packets": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "Packets observed out of order at the receiver (explicit 0 when none)."
+                }
+              }
+            }
+          },
+          "out_of_order_pct": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 100,
+            "description": "Aggregated phase reordering percentage: sum(out_of_order)/sum(received)*100 over the planned flows."
+          }
+        }
+      }
+    },
+    "transitions": {
+      "type": "array",
+      "description": "Route-transition packet-delivery evidence. Terminology: 'packet delivery gap' (not a true outage, not an install latency). The transition ids must match the externally expected ids exactly, each once; records are keyed by identity and may appear in any list order. The bracketing delivery times and the rule application time are raw monotonic readings with strict order last_delivery_before < rule_applied < first_delivery_after, and packet_delivery_gap_ms must equal (first_after - last_before) * 1000.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "transition_id",
+          "rule_applied_monotonic_s",
+          "last_delivery_before_monotonic_s",
+          "first_delivery_after_monotonic_s",
+          "packet_delivery_gap_ms"
+        ],
+        "properties": {
+          "transition_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Transition identifier from the (mock) decision ledger."
+          },
+          "rule_applied_monotonic_s": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Raw monotonic clock reading when the new route rule was applied (finite)."
+          },
+          "last_delivery_before_monotonic_s": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Raw monotonic clock reading of the last successful delivery strictly before rule application (finite)."
+          },
+          "first_delivery_after_monotonic_s": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Raw monotonic clock reading of the first successful delivery strictly after rule application (finite)."
+          },
+          "packet_delivery_gap_ms": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Packet delivery gap in milliseconds: monotonic distance from the last delivery before rule application to the first delivery after it."
+          }
+        }
+      }
+    },
+    "route_rule_events": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Chronological rule log. Initial includes times at or before the run-start anchor. Mid-trial uses elapsed (0, trial_duration_s) and teardown begins at trial_duration_s. Route-carrying operations are counted separately by stage and an initial route-add is required.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["monotonic_s", "event_type"],
+        "properties": {
+          "monotonic_s": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Raw monotonic clock reading of the event (finite, non-negative)."
+          },
+          "event_type": {
+            "enum": ["route-add", "route-change", "route-remove", "table-miss", "other"],
+            "description": "Closed event-type vocabulary; the three route operations carry a route, table-miss and other entries do not."
+          }
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {"capture_kind": {"const": "synthetic"}},
+        "required": ["capture_kind"]
+      },
+      "then": {
+        "required": ["fixture_marker"],
+        "description": "A synthetic live-format capture must visibly carry its fixture marker (the additive provenance key of v2)."
+      }
+    },
+    {
+      "if": {
+        "properties": {"capture_kind": {"const": "measured"}},
+        "required": ["capture_kind"]
+      },
+      "then": {
+        "not": {"required": ["fixture_marker"]},
+        "description": "'measured' is reserved for unmarked captures with verified live-mininet source provenance; a marked fixture can never be measured."
+      }
+    }
+  ]
+}

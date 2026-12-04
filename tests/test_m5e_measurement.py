@@ -5,12 +5,18 @@ directory:
 
 * ``mapleleaf.measurement_collection.collect_capture(run_dir,
   source_execution_mode=...)`` reads a run directory READ-ONLY, assembles
-  a ``mapleleaf.instrumentation-capture-v1`` capture document with
-  ``capture_kind`` ``"measured"`` from the raw capture files (shared clock
-  anchor, ``ping -D`` probe log, iperf3 receiver JSON per (phase, flow)
-  with received and out-of-order counts, ``tc -s qdisc show`` snapshots,
-  controller rule events and the decision log) and validates it with
-  ``mapleleaf.measurement_evidence.validate_capture``.
+  a ``mapleleaf.instrumentation-capture-v2`` capture document from the raw
+  capture files (shared clock anchor, ``ping -D`` probe log, iperf3
+  receiver JSON per (phase, flow) with received and out-of-order counts,
+  ``tc -s qdisc show`` snapshots, controller rule events and the decision
+  log) and validates it with
+  ``mapleleaf.measurement_evidence.validate_capture``.  The capture kind
+  is decided by the SYNTHETIC FIXTURE MARKER: the committed fixture (and
+  every ``build_live_run`` product) carries ``capture/FIXTURE``, so its
+  capture is labelled ``synthetic`` and the marker is exposed in every
+  readiness and capture output; ``measured`` is reserved for UNMARKED
+  live-mininet run directories (a marker-removed copy of the fixture
+  stands in for one in the tests).
 * The wall and monotonic clock scales are never mixed: wall-epoch values
   written into monotonic fields are blocked, never converted, and no clock
   origin is inferred from the data.
@@ -32,7 +38,10 @@ holds representative raw files in the exact formats a future live
 collector must write (real ``ping -D`` output with a ``PING ...`` banner;
 real ``tc -s qdisc show`` HTB and netem blocks with ``backlog Nb Np``;
 iperf3 receiver JSON with ``out_of_order`` counts) and is byte-identical
-to a fresh build by this file's ``build_live_run``.
+to a fresh build by this file's ``build_live_run``.  The fixture is a
+SYNTHETIC live-format fixture and is visibly MARKED as such: it carries
+the ``capture/FIXTURE`` marker document, so it can never be collected or
+labelled ``measured``.
 
 Safety framing (unchanged from the earlier milestones): every fixture
 here is generated locally in per-test temporary directories or committed
@@ -85,6 +94,30 @@ from test_m5c_measurement_evidence import _synthetic_capture  # noqa: E402
 
 #: The committed representative live-format fixture run directory.
 FIXTURE_RUN_DIR = TESTS_DIR / "fixtures" / "m5e_capture" / "live-run-001"
+
+#: The synthetic live-format fixture marker: a run directory carrying
+#: ``capture/FIXTURE`` is a SYNTHETIC fixture (built by ``build_live_run``
+#: below), never a live run.  The collector labels its capture
+#: ``synthetic`` and exposes the marker in every readiness and capture
+#: output; ``measured`` stays reserved for unmarked live-mininet runs.
+FIXTURE_MARKER_REL = "capture/FIXTURE"
+FIXTURE_MARKER_TEXT = (
+    json.dumps(
+        {
+            "schema": "mapleleaf.fixture-marker-v1",
+            "capture_kind": "synthetic",
+            "description": (
+                "Synthetic live-format fixture built deterministically by "
+                "tests/test_m5e_measurement.py::build_live_run. This "
+                "directory is not a live-mininet run; every metric derived "
+                "from it stays synthetic."
+            ),
+        },
+        indent=2,
+        sort_keys=True,
+    )
+    + "\n"
+)
 
 #: Synthetic fixture constants (deterministic; never a measured claim).
 SEED = 7
@@ -582,7 +615,12 @@ def build_live_run(root, *, run_id: str = "live-run-001",
     """Write one complete live-format run directory under ``<root>/<run_id>``.
 
     The committed fixture ``tests/fixtures/m5e_capture/live-run-001`` is a
-    byte-identical product of this function (default arguments).
+    byte-identical product of this function (default arguments).  The
+    directory is a SYNTHETIC live-format fixture and is visibly marked as
+    such: the builder writes the fixture marker ``capture/FIXTURE``, so
+    the collector labels the run's capture ``synthetic`` (never
+    ``measured``) and the marker stays visible in every readiness and
+    capture output.
     """
     root = Path(root)
     run_dir = root / run_id
@@ -658,6 +696,9 @@ def build_live_run(root, *, run_id: str = "live-run-001",
         (capture_dir / f"qdisc_{queue_id}.log").write_text(
             _qdisc_log_text(queue_id), encoding="utf-8"
         )
+    (run_dir / FIXTURE_MARKER_REL).write_text(
+        FIXTURE_MARKER_TEXT, encoding="utf-8"
+    )
     return run_dir
 
 
@@ -734,6 +775,18 @@ class M5ETestCase(unittest.TestCase):
         """A writable copy of the committed live-format fixture run."""
         copied = self.tmp / FIXTURE_RUN_DIR.name
         shutil.copytree(FIXTURE_RUN_DIR, copied)
+        return copied
+
+    def unmarked_fixture_copy(self) -> Path:
+        """A writable copy of the fixture with the marker REMOVED.
+
+        The committed fixture is a marked synthetic fixture (its capture
+        is labelled ``synthetic``); removing ``capture/FIXTURE`` turns the
+        copy into what a real unmarked live-mininet run directory looks
+        like, which is the only shape that may collect as ``measured``.
+        """
+        copied = self.fixture_copy()
+        (copied / FIXTURE_MARKER_REL).unlink()
         return copied
 
 
@@ -849,16 +902,22 @@ class ReadyCollectionTest(M5ETestCase):
         report = collect(FIXTURE_RUN_DIR)
         self.assertTrue(report["ready"])
         self.assertEqual(report["status"], "ready")
-        self.assertEqual(report["capture_kind"], "measured")
+        # The committed fixture is MARKED (capture/FIXTURE): its capture is
+        # synthetic, never measured, and the marker is visible in the
+        # readiness report.
+        self.assertEqual(report["capture_kind"], "synthetic")
+        self.assertEqual(report["fixture_marker"], FIXTURE_MARKER_REL)
         self.assertEqual(report["reasons"], [])
         capture = report["capture"]
-        self.assertEqual(capture["schema"], "mapleleaf.instrumentation-capture-v1")
-        self.assertEqual(capture["capture_kind"], "measured")
+        self.assertEqual(capture["schema"], "mapleleaf.instrumentation-capture-v2")
+        self.assertEqual(capture["capture_kind"], "synthetic")
+        self.assertEqual(capture["fixture_marker"], FIXTURE_MARKER_REL)
         self.assertEqual(capture["workload_id"], WORKLOAD["workload_id"])
         self.assertEqual(capture["seed"], SEED)
         validation = report["validation"]
-        self.assertEqual(validation["metrics_label"], "measured")
-        self.assertEqual(validation["source_execution_mode"], "live-mininet")
+        self.assertEqual(validation["metrics_label"], "synthetic")
+        self.assertEqual(validation["fixture_marker"], FIXTURE_MARKER_REL)
+        self.assertNotIn("source_execution_mode", validation)
         diagnostics = validation["diagnostics"]
         self.assertEqual(
             diagnostics["queue_occupancy"]["queue_ids"], sorted(QUEUE_IDS)
@@ -901,18 +960,34 @@ class ReadyCollectionTest(M5ETestCase):
             {"swap-001": 500.0, "swap-002": 500.0},
         )
 
-    def test_ready_capture_revalidates_as_measured_with_live_source(self):
+    def test_ready_capture_revalidates_as_synthetic_without_source(self):
+        """The marked fixture's capture is synthetic: no source statement.
+
+        A synthetic capture takes NO ``source_execution_mode`` statement
+        (the synthetic and measured labels are strictly separated); the
+        M5F test file covers the unmarked (measured) path.
+        """
         report = collect(FIXTURE_RUN_DIR)
         summary = validate_capture(
             report["capture"],
             workload=read_workload(FIXTURE_RUN_DIR / "workload.json"),
             required_queue_ids=QUEUE_IDS,
             expected_transition_ids=("swap-001", "swap-002"),
-            source_execution_mode=SOURCE_EXECUTION_MODE_LIVE,
         )
         self.assertTrue(summary["valid"])
-        self.assertEqual(summary["metrics_label"], "measured")
-        self.assertEqual(summary["source_execution_mode"], "live-mininet")
+        self.assertEqual(summary["capture_kind"], "synthetic")
+        self.assertEqual(summary["metrics_label"], "synthetic")
+        self.assertEqual(summary["fixture_marker"], FIXTURE_MARKER_REL)
+        self.assertNotIn("source_execution_mode", summary)
+        with self.assertRaises(ValueError) as caught:
+            validate_capture(
+                report["capture"],
+                workload=read_workload(FIXTURE_RUN_DIR / "workload.json"),
+                required_queue_ids=QUEUE_IDS,
+                expected_transition_ids=("swap-001", "swap-002"),
+                source_execution_mode=SOURCE_EXECUTION_MODE_LIVE,
+            )
+        self.assertIn("strictly separated", str(caught.exception))
 
     def test_route_rule_events_map_onto_the_capture_vocabulary(self):
         report = collect(FIXTURE_RUN_DIR)
@@ -1498,7 +1573,9 @@ class BlockedEvidenceTest(M5ETestCase):
         self.assertNotIn("contradicts the stated source execution mode", text)
 
     def test_offline_dry_run_source_refuses_the_measured_label(self):
-        run_dir = self.fixture_copy()
+        # The label refusal belongs to UNMARKED runs; the marked fixture
+        # is synthetic and covered by the M5F tests.
+        run_dir = self.unmarked_fixture_copy()
         report = collect(run_dir, mode="offline-dry-run")
         self.assertFalse(report["ready"])
         text = reasons_text(report)
@@ -1513,12 +1590,19 @@ class BlockedEvidenceTest(M5ETestCase):
 # ---------------------------------------------------------------------------
 
 
-class LabelSeparationTest(unittest.TestCase):
+class LabelSeparationTest(M5ETestCase):
     """``synthetic`` stays the fixture kind; ``measured`` needs a live source."""
 
     def _measured_document(self):
-        report = collect(FIXTURE_RUN_DIR)
+        # The committed fixture is MARKED (synthetic); ``measured`` is
+        # reserved for an UNMARKED live-mininet run directory, so the
+        # measured document is collected from a marker-removed copy.
+        run_dir = self.unmarked_fixture_copy()
+        report = collect(run_dir)
         self.assertTrue(report["ready"])
+        self.assertEqual(report["capture_kind"], "measured")
+        self.assertIsNone(report["fixture_marker"])
+        self.assertNotIn("fixture_marker", report["capture"])
         return report["capture"]
 
     def test_measured_kind_requires_a_live_mininet_source_statement(self):
@@ -1626,16 +1710,22 @@ class CollectCliTest(M5ETestCase):
         self.assertEqual(readiness["status"], "ready")
         self.assertEqual(readiness["capture_document"], "capture.json")
         self.assertIsNone(readiness["capture"])
+        # The marked fixture collects as SYNTHETIC and the CLI readiness
+        # report exposes the marker.
+        self.assertEqual(readiness["capture_kind"], "synthetic")
+        self.assertEqual(readiness["fixture_marker"], FIXTURE_MARKER_REL)
         capture = json.loads((output / "capture.json").read_text(encoding="utf-8"))
-        self.assertEqual(capture["capture_kind"], "measured")
+        self.assertEqual(capture["capture_kind"], "synthetic")
+        self.assertEqual(capture["fixture_marker"], FIXTURE_MARKER_REL)
         summary = validate_capture(
             capture,
             workload=read_workload(FIXTURE_RUN_DIR / "workload.json"),
             required_queue_ids=QUEUE_IDS,
             expected_transition_ids=("swap-001", "swap-002"),
-            source_execution_mode=SOURCE_EXECUTION_MODE_LIVE,
         )
-        self.assertEqual(summary["metrics_label"], "measured")
+        self.assertEqual(summary["metrics_label"], "synthetic")
+        self.assertEqual(summary["fixture_marker"], FIXTURE_MARKER_REL)
+        self.assertNotIn("source_execution_mode", summary)
 
     def test_blocked_run_exits_2_with_reasons_and_no_capture(self):
         run_dir = self.fixture_copy()
@@ -1685,13 +1775,29 @@ class CollectCliTest(M5ETestCase):
         self.assertEqual(snapshot_tree(FIXTURE_RUN_DIR), before)
 
     def test_offline_source_mode_exits_2_with_label_reason(self):
+        # The label refusal belongs to an UNMARKED run collected with a
+        # non-live source mode (the marked fixture is synthetic and never
+        # hits the measured-label refusal).
+        run_dir = self.unmarked_fixture_copy()
         output = self.tmp / "out"
-        result = self._run_cli(FIXTURE_RUN_DIR, output, mode="offline-dry-run")
+        result = self._run_cli(run_dir, output, mode="offline-dry-run")
         self.assertEqual(result.returncode, 2)
         readiness = json.loads((output / "readiness.json").read_text(encoding="utf-8"))
         self.assertFalse(readiness["ready"])
         self.assertTrue(any(reason.startswith("label:")
                            for reason in readiness["reasons"]))
+
+    def test_marked_fixture_cli_report_exposes_synthetic_provenance(self):
+        output = self.tmp / "out"
+        result = self._run_cli(FIXTURE_RUN_DIR, output)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        readiness = json.loads((output / "readiness.json").read_text(encoding="utf-8"))
+        self.assertEqual(readiness["capture_kind"], "synthetic")
+        self.assertEqual(readiness["fixture_marker"], FIXTURE_MARKER_REL)
+        # The printed readiness JSON exposes the synthetic provenance too.
+        printed = json.loads(result.stdout)
+        self.assertEqual(printed["capture_kind"], "synthetic")
+        self.assertEqual(printed["fixture_marker"], FIXTURE_MARKER_REL)
 
 
 if __name__ == "__main__":

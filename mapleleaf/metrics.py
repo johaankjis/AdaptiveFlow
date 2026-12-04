@@ -223,9 +223,16 @@ _REPLY_LINE = re.compile(
     r"^\s*(?:\[(?P<stamp>\d+(?:\.\d+)?)\]\s+)?.*?"
     r"icmp_seq=(?P<seq>\d+).*?time=(?P<rtt>[\d.]+)\s*ms"
 )
+#: Duplicate-reply marker: real ping appends ``" (DUP!)"`` to a reply line
+#: when the same probe sequence number was answered more than once
+#: (iputils ping prints the marker after the ``time=... ms`` field).  A
+#: duplicate reply is NOT another received packet and NOT another RTT
+#: sample: it is excluded from the samples and from the received count.
+_DUP_REPLY_MARKER = re.compile(r"\(DUP!\)")
 _PING_SUMMARY = re.compile(
     r"(?P<tx>\d+)\s+packets?\s+transmitted,\s+(?P<rx>\d+)\s+(?:packets\s+)?"
-    r"received(?:,\s+(?P<loss>[\d.]+)%\s+packet loss)?"
+    r"received(?:,\s*\+?(?P<dups>\d+)\s+duplicates?)?"
+    r"(?:,\s+(?P<loss>[\d.]+)%\s+packet\s+loss)?"
 )
 
 
@@ -267,12 +274,30 @@ def parse_ping_output(
     times relative to run start are taken from the ``-D`` timestamps minus
     ``run_start_epoch_s`` when both are available, otherwise from
     ``icmp_seq``-based interpolation with ``probe_interval_s``.
+
+    Duplicate replies (a reply line carrying ping's ``"(DUP!)"`` marker, or
+    the ``+N duplicates`` clause of the statistics block) are duplicates of
+    an already-counted probe sequence number: a duplicate NEVER adds a
+    received packet or an RTT sample.  ``(DUP!)`` lines are excluded from
+    ``samples`` and every statistic derived from them, and ping's summary
+    ``received`` count already excludes its ``+N duplicates`` (iputils
+    counts duplicates in a separate ``nrepeats`` counter), so ``received``
+    is the count of uniquely received probes either way.  The result
+    carries the number of skipped duplicate reply lines under
+    ``duplicate_replies``.  Inputs without duplicates parse exactly as
+    before.
     """
     samples: list[dict[str, Any]] = []
+    duplicate_replies = 0
     first_stamp: float | None = None
     for line in text.splitlines():
         match = _REPLY_LINE.search(line)
         if not match:
+            continue
+        if _DUP_REPLY_MARKER.search(line):
+            # A duplicate reply is not a received packet and not an RTT
+            # sample; it is counted and skipped.
+            duplicate_replies += 1
             continue
         stamp = float(match.group("stamp")) if match.group("stamp") else None
         sample = {
@@ -291,6 +316,9 @@ def parse_ping_output(
         summary = _PING_SUMMARY.search(line)
         if summary:
             transmitted = int(summary.group("tx"))
+            # iputils' summary "received" count excludes duplicates (they
+            # are reported separately as "+N duplicates"), so no
+            # adjustment is made: duplicates never add a received packet.
             received = int(summary.group("rx"))
             if summary.group("loss") is not None:
                 loss_pct = float(summary.group("loss"))
@@ -307,6 +335,7 @@ def parse_ping_output(
         "transmitted": transmitted,
         "received": received,
         "loss_pct": loss_pct,
+        "duplicate_replies": duplicate_replies,
         "rtt_min_ms": None,
         "rtt_avg_ms": None,
         "rtt_max_ms": None,
