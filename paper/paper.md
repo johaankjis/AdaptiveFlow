@@ -44,7 +44,7 @@ MapleLeaf's baseline topology `diamond-v1` (`scenarios/diamond-v1.json`) connect
 
 ### 3.1 Reactive Oscillation Mechanism
 
-MapleLeaf's reactive baseline (`mapleleaf/reactive.py`) polls link utilization every $\Delta = 0.5\text{ s}$, evacuating above $\theta_{\text{high}} = 0.8$ and returning to $r_0$ when active utilization drops below $\theta_{\text{low}} = 0.5$ after $\tau_d = 2.0\text{ s}$. Because **the return condition inspects the active route rather than $r_0$'s counterfactual load**, moving $14.7\text{ Mbit/s}$ to the $100\text{ Mbit/s}$ alternate drops active utilization to $\approx 0.15 < 0.5$. After $2.0\text{ s}$, the controller returns to `s2`–`s4`, re-saturates it, and repeats—producing $15$ operator-reported route changes in $20\text{ s}$ of congestion (`m3.2-run-006/007`).
+MapleLeaf's reactive baseline (`mapleleaf/reactive.py`) polls link utilization every $\Delta = 0.5\text{ s}$, evacuating above $\theta_{\text{high}} = 0.8$ and returning to $r_0$ when active utilization drops below $\theta_{\text{low}} = 0.5$ after $\tau_d = 2.0\text{ s}$. Because **the return condition inspects the active route rather than $r_0$'s counterfactual load**, moving $14.7\text{ Mbit/s}$ to the $100\text{ Mbit/s}$ alternate drops active utilization to $\approx 0.15 < 0.5$. After $2.0\text{ s}$, the controller returns to `s2`–`s4`, re-saturates it, and repeats. The operator-reported recorded summary for `m3.2-run-006/007` lists $15$ route changes; the recordings in the repository do not say how they are distributed over the trial.
 
 ### 3.2 Four Core Challenges
 
@@ -198,7 +198,7 @@ Only conventional (`m2b-run-001/002`) and reactive (`m3.2-run-006/007`) policies
 |Conventional|`m2b-run-001/002`|Calibration|$31.70$|$0$|$34.33$|$0$|
 |Reactive|`m3.2-run-006/007`|Evaluation|$0.0$ *(reported $0\%$)*|$15$|$16.51$|$13$|
 
-**Mandatory caveats (`RECORDED_M4B`):** (1) Loss is congested-phase UDP loss; (2) whether each summary is a single trial or the mean of two runs was not stated; (3) per-run uncongested loss, goodput, and RTT reside only on Ubuntu; (4) runs occurred in separate sessions ($N = 2$ per policy), barring statistical inference; and (5) `m3.2-run-006/007` manifests await read-only audit on Ubuntu (`docs/m5c-instrumentation-readiness.md`). Still, live static routing suffers $31.70\%$ congested loss, live reactive routing eliminates loss ($0\%$) with $15$ changes in $20\text{ s}$, and M4B's fluid model over-predicted both ($+2.63\text{ pp}$ conventional; $+16.51\text{ pp}$ reactive).
+**Mandatory caveats (`RECORDED_M4B`):** (1) Loss is congested-phase UDP loss; (2) whether each summary is a single trial or the mean of two runs was not stated; (3) per-run uncongested loss, goodput, and RTT reside only on Ubuntu; (4) there are only two recorded runs per policy, which rules out statistical inference; and (5) `m3.2-run-006/007` manifests await read-only audit on Ubuntu (`docs/m5c-instrumentation-readiness.md`). Still, live static routing suffers $31.70\%$ congested loss, live reactive routing reports $0\%$ congested-phase loss with $15$ recorded route changes, and M4B's fluid model over-predicted both ($+2.63\text{ pp}$ conventional; $+16.51\text{ pp}$ reactive).
 
 ### 7.2 Queue-Aware Model Validation and Swap-Outage Inference
 

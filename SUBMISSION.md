@@ -13,8 +13,8 @@ final commit below.
 | Integration branch | `m6a2-submission` |
 | Base commit | `244f4d15fdb0c93d0a96844c7214d63b42d24f6b` (M6A.1) |
 | Contract commit | `368e2d2` (M6A.2 submission contract) |
-| Final submission commit | `<FINAL SHA: filled in by the manager>` |
-| Approved by | `<Johaan, date: filled in on approval>` |
+| Final submission commit | the reviewed head of `m6a2-submission`. Git cannot record a commit's own hash inside it, so the exact SHA is stated in the approval and push record |
+| Approved by | pending Johaan's approval (2026-12-04) |
 
 ## What is included
 
@@ -27,9 +27,11 @@ final commit below.
 | Front page, architecture, reproducibility, evidence index | `README.md`, `docs/architecture.md`, `docs/reproducibility.md`, `docs/evidence-index.md` |
 | Design notes, milestone reports, runbooks | `docs/`, `ROADMAP.md` |
 | Dependency pins | `requirements-emulation.txt`, `requirements-visualization.txt` |
-| Operator validation log (Track A) | `docs/m6a2-operator-log.md`, if committed by the manager |
-| Measured-data analysis (Track B) | `adaptiveflow/measured_analysis.py`, `scripts/run_m6a2_analysis.py`, `tests/test_m6a2_analysis.py`, `analysis/`, if integrated |
-| Paper (Track C) | `paper/`, if integrated |
+| Environment verifier for Ubuntu 24.04 and 26.04 LTS | `scripts/verify_ubuntu_env.py` (the operator host now runs Ubuntu 26.04.1 LTS with OS-Ken 5.0.0) |
+| Measured-data analysis (Track B) | `adaptiveflow/measured_analysis.py`, `scripts/run_m6a2_analysis.py`, `tests/test_m6a2_analysis.py` |
+| Operator-reported recorded summary (measured, descriptive) | `analysis/historical-recorded-summary.{json,md}` |
+| Regenerated simulated M4C outputs and figures | `analysis/simulated/` (labelled simulated) |
+| Paper (Track C) | `paper/paper.md`, `paper/references.md`, `paper/claims-ledger.md`, `paper/README.md` |
 
 ## What is excluded
 
@@ -38,9 +40,11 @@ final commit below.
   now ignores. The copies in `/tmp/mdemo-study-artifacts` on the
   development host are synthetic fixtures, not the recordings
   ([evidence index](docs/evidence-index.md#the-copies-in-tmpmdemo-study-artifacts-are-not-measured)).
-- **Generated outputs.** Simulated study outputs, offline trial outputs
-  and rendered figures are regenerated, not committed
-  ([reproducibility](docs/reproducibility.md)).
+- **Generated outputs.** Offline trial outputs are regenerated, not
+  committed ([reproducibility](docs/reproducibility.md)). The exception is
+  the M4C simulated outputs and figures in `analysis/simulated/`: they are
+  committed so the paper's simulated results have a fixed copy, and they can
+  be regenerated with `scripts/run_m4c.py`.
 - **Environments and private files.** `.venv/`, caches, keys and local
   settings (see `.gitignore`).
 
@@ -79,8 +83,9 @@ commit:
 - The registered prospective study (pilot and formal) has not been run. No
   statistical significance is claimed.
 - AdaptiveFlow's integration with the controller and runner is verified
-  offline only. M6A.2 operator validation results, if any, are in
-  `docs/m6a2-operator-log.md`.
+  offline only. No M6A.2 live operator validation was completed before this
+  candidate; the Ubuntu host's read-only environment check passed every
+  functional check, and only the OS-version check needed the 26.04 fix.
 - Simulated results depend on fluid and queue models whose comparison with
   the recorded aggregates was not blind.
 - The full list is in the [README](README.md#limitations) and the

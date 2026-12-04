@@ -95,3 +95,10 @@ This ledger maps **every numerical claim** in `paper/paper.md` to its exact repo
 | §6.2 | Historical Ubuntu host software versions | Ubuntu `24.04.5`, kernel `7.0.0-44`, Mininet `2.3.0-1.1`, OVS `3.3.9`, OpenFlow `1.3`, `iperf3 3.16`, `os-ken==5.0.0` | `docs/m6a1-ubuntu-tool-compatibility.md`; `docs/m5b-measurement-readiness.md` | `protocol/design constant` | Operator host environment |
 | §6.3, §7.6, §8.2–8.3 | Prospective protocol + Amendment 1 parameters | Pilot `n_p=3` (`df=2`, `3001–3003`), primary `3001–3020`, reserve `3021–3040`, non-pilot validation `9001`/`9002`; offered congested rates `13.20–14.70`, `12.75–14.90`, `13.45–15.05`, `12.75–15.05` Mbit/s; `30 s` cooldown; arm positions `4/7/5/4`, `8/1/6/5`, `6/3/6/5`, `2/9/3/6`; `N ∈ [10, 20]`, `z_0.99=2.326`, `z_0.80=0.842`, `Δ_k ∈ {5, 5, 1}`, `80%` nominal power; `5` (or `3`) hypotheses, `α=0.05`, `0.01` (`m≥7`, `2^-7=0.0078125`), `0.05/3` (`m≥6`); `24`-cell `S5` (`±3 pp`, `±30%`/`±1`, `±25%`); `15 kB` HTB burst; `9` acceptance criteria; `2026-12-04` approval date | `docs/m4c-experimental-protocol.md` (L68–145); `docs/m4c-protocol-amendment-1.md` (L5, L51, L197, L412, L419, L449–453); `docs/m4c-model-refinement.md` §8 (L257); `docs/m6a1-operator-runbook.md` §5 (L89–190) | `protocol/design constant` | Prospective trials not yet run |
 | §3.2, §4.4, §6.3 | Cross-version numerical reproducibility | CPython `3.12+` Neumaier summation; `23` initial diffs on Python `3.14.4`; `2,880` files across `480` mock runs byte-identical on Python `3.11.2` and `3.14.10` | `docs/m4c-recorded-validation.md` (L34); `docs/m5f-numerical-reproducibility.md` (L13, L20, L49, L88–89) | `protocol/design constant` | Verified offline |
+
+## Manager integration corrections (2026-12-04)
+
+- Removed "15 route changes in 20 s of congestion": `RECORDED_M4B` gives 15
+  recorded route changes for the reactive runs but not when they occurred.
+- Removed "runs occurred in separate sessions": no source states this. The
+  caveat now says only that there are two recorded runs per policy.
