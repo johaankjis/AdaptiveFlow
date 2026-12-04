@@ -1,1 +1,18 @@
 __pycache__/
+*.py[cod]
+
+# Local environments and run outputs. Recorded Mininet runs live under
+# artifacts/ on the operator's Ubuntu host and are never committed
+# (docs/evidence-index.md).
+.venv/
+artifacts/
+
+# Private files that must never be committed.
+.env
+.env.*
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+credentials.json
+.claude/settings.local.json
