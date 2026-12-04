@@ -235,6 +235,7 @@ __all__ = [
     "ROUTE_EVENT_TYPES",
     "SCHEMA_NAME",
     "SCHEMA_NAME_V2",
+    "SCHEMA_NAME_V3",
     "SOURCE_EXECUTION_MODE_LIVE",
     "SUPPORTED_SCHEMAS",
     "validate_capture",
@@ -261,7 +262,13 @@ METRICS_LABEL = "synthetic"
 #:   the source run's ``execution_mode`` is ``live-mininet``.  A marked
 #:   fixture can never be measured.
 SCHEMA_NAME_V2 = "mapleleaf.instrumentation-capture-v2"
-SUPPORTED_SCHEMAS = (SCHEMA_NAME, SCHEMA_NAME_V2)
+#: M6A.1 addition: the additive v3 schema.  It carries everything v2
+#: documents carry, plus exactly one additive key ``m6a1_diagnostics``
+#: (first-switch phase, controller-poll summary, per-phase probe coverage,
+#: duplicate-reply accounting and receiver flow metrics), mirroring
+#: ``schemas/instrumentation-capture-v3.schema.json``.
+SCHEMA_NAME_V3 = "mapleleaf.instrumentation-capture-v3"
+SUPPORTED_SCHEMAS = (SCHEMA_NAME, SCHEMA_NAME_V2, SCHEMA_NAME_V3)
 FIXTURE_MARKER_KEY = "fixture_marker"
 
 #: M5E addition: the single conditionally accepted non-synthetic kind.
@@ -310,6 +317,9 @@ _DOCUMENT_KEYS = (
 #: forbidden for measured ones; the presence rule is enforced with the
 #: provenance dispatch below, not as a plain missing-key check).
 _DOCUMENT_KEYS_V2 = (*_DOCUMENT_KEYS, FIXTURE_MARKER_KEY)
+#: v3 (M6A.1) adds exactly one key over v2: the additive
+#: ``m6a1_diagnostics`` block (required under v3).
+_DOCUMENT_KEYS_V3 = (*_DOCUMENT_KEYS_V2, "m6a1_diagnostics")
 _ANCHOR_KEYS = ("wall_time_s", "monotonic_s")
 _PROBE_OBSERVATION_KEYS = ("wall_time_s", "rtt_ms")
 _PROBE_PHASE_SUMMARY_KEYS = ("sample_count", "rtt_mean_ms", "rtt_p95_ms")
@@ -785,6 +795,130 @@ def _validate_transitions(
     return gaps
 
 
+#: First-switch-phase vocabulary (amendment 6.5).
+FIRST_SWITCH_PHASES = ("none", "uncongested", "congested", "inter-phase")
+_M6A1_KEYS = ("first_switch_phase", "controller_poll", "probe_coverage", "duplicate_replies", "receiver_flow_metrics")
+_POLL_SUMMARY_KEYS = ("poll_count", "nominal_interval_s", "error_polls", "max_interval_s", "mean_interval_s", "span")
+_PROBE_COVERAGE_KEYS = ("expected_replies", "received_replies", "lost_replies")
+_FLOW_METRIC_KEYS = ("goodput_bps", "loss_pct")
+
+
+def _validate_m6a1_diagnostics(
+    phases: list[dict[str, Any]], diagnostics: Any
+) -> None:
+    """Validate the additive M6A.1 diagnostics block of a v3 document."""
+    label = "capture document m6a1_diagnostics"
+    _require_mapping(diagnostics, label)
+    _require_keys(diagnostics, label, _M6A1_KEYS)
+    first_switch_phase = diagnostics["first_switch_phase"]
+    if first_switch_phase not in FIRST_SWITCH_PHASES:
+        _fail(
+            f"{label}.first_switch_phase must be one of {FIRST_SWITCH_PHASES}, "
+            f"got {first_switch_phase!r}"
+        )
+    poll = diagnostics["controller_poll"]
+    if poll is not None:
+        entry_label = f"{label}.controller_poll"
+        _require_mapping(poll, entry_label)
+        _require_keys(poll, entry_label, _POLL_SUMMARY_KEYS)
+        _require_int(poll["poll_count"], f"{entry_label}.poll_count", minimum=1)
+        _require_number(poll["nominal_interval_s"], f"{entry_label}.nominal_interval_s", exclusive_minimum=0.0)
+        _require_int(poll["error_polls"], f"{entry_label}.error_polls", minimum=0)
+        for key in ("max_interval_s", "mean_interval_s"):
+            if poll[key] is not None:
+                _require_number(poll[key], f"{entry_label}.{key}", exclusive_minimum=0.0)
+        span = poll["span"]
+        if not isinstance(span, list) or len(span) != 2:
+            _fail(f"{entry_label}.span must be a two-element list")
+        for index, value in enumerate(span):
+            _require_number(value, f"{entry_label}.span[{index}]")
+    coverage = diagnostics["probe_coverage"]
+    _require_mapping(coverage, f"{label}.probe_coverage")
+    expected_ids = [phase["phase_id"] for phase in phases]
+    missing = [phase_id for phase_id in expected_ids if phase_id not in coverage]
+    unknown = sorted(set(coverage) - set(expected_ids))
+    if missing or unknown:
+        _fail(
+            f"{label}.probe_coverage keys must be exactly the workload phase "
+            f"ids; missing: {missing}, unexpected: {unknown}"
+        )
+    for phase in phases:
+        entry_label = f"{label}.probe_coverage[{phase['phase_id']!r}]"
+        entry = coverage[phase["phase_id"]]
+        _require_mapping(entry, entry_label)
+        _require_keys(entry, entry_label, _PROBE_COVERAGE_KEYS)
+        expected = entry["expected_replies"]
+        received = entry["received_replies"]
+        lost = entry["lost_replies"]
+        if expected is not None:
+            _require_int(expected, f"{entry_label}.expected_replies", minimum=0)
+        _require_int(received, f"{entry_label}.received_replies", minimum=0)
+        if lost is not None:
+            _require_int(lost, f"{entry_label}.lost_replies", minimum=0)
+        if expected is not None and lost is not None and lost != expected - received:
+            _fail(
+                f"{entry_label}.lost_replies ({lost}) must equal expected "
+                f"{expected} minus received {received}; nothing is imputed"
+            )
+    _require_int(
+        diagnostics["duplicate_replies"], f"{label}.duplicate_replies", minimum=0
+    )
+    metrics = diagnostics["receiver_flow_metrics"]
+    _require_mapping(metrics, f"{label}.receiver_flow_metrics")
+    missing = [phase_id for phase_id in expected_ids if phase_id not in metrics]
+    unknown = sorted(set(metrics) - set(expected_ids))
+    if missing or unknown:
+        _fail(
+            f"{label}.receiver_flow_metrics keys must be exactly the workload "
+            f"phase ids; missing: {missing}, unexpected: {unknown}"
+        )
+    for phase in phases:
+        phase_id = phase["phase_id"]
+        entry_label = f"{label}.receiver_flow_metrics[{phase_id!r}]"
+        entry = metrics[phase_id]
+        _require_mapping(entry, entry_label)
+        _require_keys(entry, entry_label, ("flows", "aggregate"))
+        flows = entry["flows"]
+        _require_mapping(flows, f"{entry_label}.flows")
+        planned = [flow["flow_id"] for flow in phase["flows"]]
+        missing_flows = [flow_id for flow_id in planned if flow_id not in flows]
+        unknown_flows = sorted(set(flows) - set(planned))
+        if missing_flows or unknown_flows:
+            _fail(
+                f"{entry_label}.flows keys must be exactly the planned "
+                f"(phase, flow) set; missing: {missing_flows}, unexpected: "
+                f"{unknown_flows}"
+            )
+        goodputs = []
+        losses = []
+        for flow_id in planned:
+            counts = flows[flow_id]
+            counts_label = f"{entry_label}.flows[{flow_id!r}]"
+            _require_mapping(counts, counts_label)
+            _require_keys(counts, counts_label, _FLOW_METRIC_KEYS)
+            _require_number(counts["goodput_bps"], f"{counts_label}.goodput_bps", minimum=0.0)
+            _require_number(counts["loss_pct"], f"{counts_label}.loss_pct", minimum=0.0, maximum=100.0)
+            goodputs.append(counts["goodput_bps"])
+            losses.append(counts["loss_pct"])
+        aggregate = entry["aggregate"]
+        agg_label = f"{entry_label}.aggregate"
+        _require_mapping(aggregate, agg_label)
+        _require_keys(aggregate, agg_label, ("goodput_bps", "loss_pct"))
+        total_goodput = sequential_float_sum(goodputs)
+        if not math.isclose(aggregate["goodput_bps"], total_goodput, **_ISCLOSE):
+            _fail(
+                f"{agg_label}.goodput_bps ({aggregate['goodput_bps']}) must equal "
+                f"the sum of the per-flow goodputs ({total_goodput})"
+            )
+        mean_loss = sequential_float_sum(losses) / len(losses)
+        if not math.isclose(aggregate["loss_pct"], mean_loss, **_ISCLOSE):
+            _fail(
+                f"{agg_label}.loss_pct ({aggregate['loss_pct']}) must equal the "
+                f"arithmetic mean of the per-flow receiver loss percentages "
+                f"({mean_loss}); the registered aggregate, amendment 5.1"
+            )
+
+
 def _validate_route_events(
     anchor: dict[str, Any], workload: dict[str, Any], events: Any
 ) -> dict[str, Any]:
@@ -950,12 +1084,16 @@ def validate_capture(
     if schema == SCHEMA_NAME:
         _require_keys(document, "capture document", _DOCUMENT_KEYS)
     else:
+        # v2/v3 key sets.  The fixture marker's presence rule is governed
+        # by the provenance dispatch below, never a plain key-set
+        # mismatch (the v2 design: a missing-key message would hide WHY).
+        allowed = _DOCUMENT_KEYS_V3 if schema == SCHEMA_NAME_V3 else _DOCUMENT_KEYS_V2
         missing = [key for key in _DOCUMENT_KEYS if key not in document]
         if missing:
             _fail(
                 f"capture document is missing required key(s): {', '.join(missing)}"
             )
-        unknown = sorted(set(document) - set(_DOCUMENT_KEYS_V2))
+        unknown = sorted(set(document) - set(allowed))
         if unknown:
             _fail(
                 f"capture document contains unexpected key(s): {', '.join(unknown)}"
@@ -968,7 +1106,7 @@ def validate_capture(
             f"got {kind!r}"
         )
     if kind == MEASURED_KIND:
-        if schema == SCHEMA_NAME_V2 and FIXTURE_MARKER_KEY in document:
+        if schema in (SCHEMA_NAME_V2, SCHEMA_NAME_V3) and FIXTURE_MARKER_KEY in document:
             _fail(
                 f"capture document capture_kind {MEASURED_KIND!r} cannot carry "
                 f"the {FIXTURE_MARKER_KEY!r} of a synthetic fixture: "
@@ -993,15 +1131,16 @@ def validate_capture(
                 f"(got {source_execution_mode!r}); the synthetic and measured "
                 f"labels are kept strictly separated"
             )
-        if schema == SCHEMA_NAME_V2:
+        if schema in (SCHEMA_NAME_V2, SCHEMA_NAME_V3):
             if FIXTURE_MARKER_KEY not in document:
                 _fail(
                     f"a {CAPTURE_KIND!r} capture document under schema "
-                    f"{SCHEMA_NAME_V2!r} must carry the {FIXTURE_MARKER_KEY!r} "
-                    f"of a marked synthetic live-format fixture, so the marker "
-                    f"stays visible in every synthetic capture document; an "
-                    f"unmarked synthetic document is accepted only under the "
-                    f"frozen legacy schema {SCHEMA_NAME!r}"
+                    f"{SCHEMA_NAME_V2!r} or {SCHEMA_NAME_V3!r} must carry the "
+                    f"{FIXTURE_MARKER_KEY!r} of a marked synthetic live-format "
+                    f"fixture, so the marker stays visible in every synthetic "
+                    f"capture document; an unmarked synthetic document is "
+                    f"accepted only under the frozen legacy schema "
+                    f"{SCHEMA_NAME!r}"
                 )
             _require_str(
                 document[FIXTURE_MARKER_KEY], f"capture document {FIXTURE_MARKER_KEY}"
@@ -1034,6 +1173,12 @@ def validate_capture(
     gaps = _validate_transitions(
         anchor, workload["trial_duration_s"], expected_transitions, document["transitions"]
     )
+    if schema == SCHEMA_NAME_V3 and "m6a1_diagnostics" not in document:
+        _fail(
+            "capture document is missing required key(s): m6a1_diagnostics"
+        )
+    if schema == SCHEMA_NAME_V3:
+        _validate_m6a1_diagnostics(phases, document["m6a1_diagnostics"])
 
     summary: dict[str, Any] = {
         "schema": schema,

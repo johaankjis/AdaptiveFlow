@@ -1,0 +1,109 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "schemas/instrumentation-capture-v3.schema.json",
+  "title": "MapleLeaf instrumentation capture (v3, additive)",
+  "description": "One instrumentation-capture document for a single MapleLeaf trial under the M6A.1 layout. This v3 schema is ADDITIVE over schemas/instrumentation-capture-v2.schema.json: it carries every v2 key with the same meaning and provenance rules (capture_kind 'synthetic' requires fixture_marker and no source statement; 'measured' forbids fixture_marker and requires the caller to state a live-mininet source), plus exactly one additive key m6a1_diagnostics. m6a1_diagnostics carries the M6A.1 evidence-class diagnostics: the first-switch phase (amendment 6.5), the controller poll-loop summary against the nominal 0.5 s cadence, per-phase probe coverage and lost replies, the duplicate-reply accounting (ping 'DUP!' replies are excluded from received counts and RTT samples), and the receiver-side flow metrics (per-flow goodput and loss percentages with the registered aggregate, the arithmetic mean of per-flow receiver loss percentages, amendment 5.1). The Python validator additionally enforces the cross-field rules a JSON Schema cannot express: the registered aggregate loss must equal the arithmetic mean of the per-flow loss percentages, the aggregate goodput must equal the order-defined sum of the per-flow goodputs, and lost_replies must equal expected minus received replies with nothing imputed.",
+  "type": "object",
+  "additionalProperties": false,
+  "allOf": [
+    {"$ref": "instrumentation-capture-v2.schema.json"},
+    {
+      "required": ["m6a1_diagnostics"],
+      "properties": {
+        "schema": {"const": "mapleleaf.instrumentation-capture-v3"}
+      }
+    }
+  ],
+  "properties": {
+    "schema": {
+      "const": "mapleleaf.instrumentation-capture-v3",
+      "description": "Capture schema family; v3 is additive over v2 and is what M6A.1-layout collected captures use."
+    },
+    "m6a1_diagnostics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["first_switch_phase", "controller_poll", "probe_coverage", "duplicate_replies", "receiver_flow_metrics"],
+      "properties": {
+        "first_switch_phase": {
+          "enum": ["none", "uncongested", "congested", "inter-phase"],
+          "description": "The phase of the first accepted switch-route decision (amendment 6.5): 'none' when the trial made no route switches."
+        },
+        "controller_poll": {
+          "oneOf": [
+            {"type": "null"},
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["poll_count", "nominal_interval_s", "error_polls", "max_interval_s", "mean_interval_s", "span"],
+              "properties": {
+                "poll_count": {"type": "integer", "minimum": 1},
+                "nominal_interval_s": {"type": "number", "exclusiveMinimum": 0},
+                "error_polls": {"type": "integer", "minimum": 0},
+                "max_interval_s": {"type": ["number", "null"], "exclusiveMinimum": 0},
+                "mean_interval_s": {"type": ["number", "null"], "exclusiveMinimum": 0},
+                "span": {
+                  "type": "array",
+                  "minItems": 2,
+                  "maxItems": 2,
+                  "items": {"type": "number"}
+                }
+              }
+            }
+          ],
+          "description": "Summary of raw/controller_polls.jsonl: poll count, the nominal interval, the number of error polls, the maximum and mean actual interval, and the poll span relative to the monotonic anchor. Null when no controller poll log exists (conventional arm)."
+        },
+        "probe_coverage": {
+          "type": "object",
+          "description": "Per-phase probe coverage: expected replies from the probe interval, received replies actually parsed, and lost replies (expected minus received; null when the probe interval is unknown). Nothing is imputed: failed probes are simply absent.",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["expected_replies", "received_replies", "lost_replies"],
+            "properties": {
+              "expected_replies": {"type": ["integer", "null"], "minimum": 0},
+              "received_replies": {"type": "integer", "minimum": 0},
+              "lost_replies": {"type": ["integer", "null"], "minimum": 0}
+            }
+          }
+        },
+        "duplicate_replies": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Number of duplicate probe replies (ping '(DUP!)' lines). A duplicate is never a received packet and never an RTT sample."
+        },
+        "receiver_flow_metrics": {
+          "type": "object",
+          "description": "Receiver-side per-flow metrics from the iperf3 server (receiver) reports: goodput in bit/s and loss percentage per flow, plus the registered aggregate (goodput is the order-defined sum of per-flow goodputs; loss is the arithmetic mean of per-flow receiver loss percentages, amendment 5.1).",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["flows", "aggregate"],
+            "properties": {
+              "flows": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["goodput_bps", "loss_pct"],
+                  "properties": {
+                    "goodput_bps": {"type": "number", "minimum": 0},
+                    "loss_pct": {"type": "number", "minimum": 0, "maximum": 100}
+                  }
+                }
+              },
+              "aggregate": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["goodput_bps", "loss_pct"],
+                "properties": {
+                  "goodput_bps": {"type": "number", "minimum": 0},
+                  "loss_pct": {"type": "number", "minimum": 0, "maximum": 100}
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
