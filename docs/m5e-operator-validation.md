@@ -96,9 +96,13 @@ Expected: exit 0, simulated documents printed.
 Expected: `exit=2` with the M6A refusal message.
 
 ```sh
-.venv/bin/python3 -B scripts/collect_m5e_capture.py --run-dir artifacts/m3.2-run-006 --output /tmp/m5e-capture-006 --source-execution-mode live-mininet; echo "exit=$?"
+.venv/bin/python3 -B scripts/collect_m5e_capture.py --run-dir artifacts/m3.2-run-006 --output /tmp/m5e-capture-006 --source-execution-mode live-mininet
 ```
 
-Expected: `exit=2`, a `readiness.json` listing the missing evidence (no
-clock anchor, no queue samples), and the run directory unchanged. The output
-path must not exist.
+The optional historical check requires a local `artifacts/m3.2-run-006`
+directory containing the original Ubuntu run. Choose a fresh output path.
+For a historical-format run with its original summary and without an M5E
+capture plan, expect exit `2` and `readiness.json` with `ready: false` and
+the `no capture plan` reason for `capture/capture_plan.json`. The input
+directory is read-only. The M5F regression uses a synthetic directory with
+the historical layout so the check can run independently of local artifacts.
