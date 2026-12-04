@@ -54,7 +54,7 @@ from mapleleaf.topology import Topology, load_topology
 from mapleleaf.workload import ENDPOINT_DST, ENDPOINT_SRC, generate_workload
 
 from .network import FluidNetwork
-from .queueing import QueueingNetwork
+from .queueing import FRAME_FACTOR, QueueingNetwork
 from .simulator import simulate, summarize
 from .study import ABLATIONS, POLICIES
 
@@ -157,15 +157,18 @@ def _bottleneck_bps(topology: Topology) -> int:
 
 
 def _demand(workload: Mapping[str, Any], dt_s: float):
-    """Constant-rate phases of the workload on a ``dt_s`` grid (as ``scenarios``)."""
+    """Map planned UDP payload rates to the M4C frame-bit rate grid."""
     def steps(seconds: float) -> int:
-        return int(round(seconds / dt_s))
+        step = round(seconds / dt_s)
+        if not math.isclose(step * dt_s, seconds, rel_tol=0.0, abs_tol=1e-9):
+            raise ValueError("dt_s must align to the workload phase boundaries")
+        return step
 
     demand = [0.0] * steps(workload["trial_duration_s"])
     phases = []
     for phase in workload["phases"]:
         for k in range(steps(phase["start_s"]), steps(phase["end_s"])):
-            demand[k] = float(phase["total_offered_rate_bps"])
+            demand[k] = phase["total_offered_rate_bps"] * FRAME_FACTOR
         phases.append((phase["phase_id"], float(phase["start_s"]), float(phase["end_s"])))
     return tuple(demand), tuple(phases)
 
@@ -173,9 +176,10 @@ def _demand(workload: Mapping[str, Any], dt_s: float):
 class _Recorder:
     """Records every decision of the wrapped registered policy, unchanged."""
 
-    def __init__(self, policy: Any, policy_id: str, dt_s: float) -> None:
+    def __init__(self, policy: Any, policy_id: str, registered_arm: str) -> None:
         self._policy = policy
         self._policy_id = policy_id
+        self._registered_arm = registered_arm
         self.name = policy.name
         self.records: list[dict[str, Any]] = []
 
@@ -189,6 +193,7 @@ class _Recorder:
         self.records.append({
             "schema": DECISION_SCHEMA,
             "policy_id": self._policy_id,
+            "registered_arm": self._registered_arm,
             "sequence": len(self.records) + 1,
             "time_s": float(observation.now_s),
             "action": "switch-route" if route != before else "hold",
@@ -228,8 +233,8 @@ def run_mock_experiment(
         model: ``"queue"`` (default) or ``"fluid"``.
         dt_s: Control interval in seconds.
         switch_outage_s: Modelled forwarding outage after a route switch.
-        output_dir: When given, the documents are written there (created if
-            needed); otherwise nothing is written.
+        output_dir: When given, create a new directory for the documents.
+            Existing paths are refused. Otherwise nothing is written.
 
     Returns:
         ``{"configuration", "decision_log", "execution", "summary", "manifest",
@@ -251,6 +256,9 @@ def run_mock_experiment(
     if isinstance(switch_outage_s, bool) or not isinstance(switch_outage_s, (int, float)) or not (
             math.isfinite(switch_outage_s) and switch_outage_s >= 0):
         raise ValueError(f"switch_outage_s must be finite and non-negative, got {switch_outage_s!r}")
+    directory = Path(output_dir) if output_dir is not None else None
+    if directory is not None and (directory.exists() or directory.is_symlink()):
+        raise FileExistsError(f"mock output directory already exists: {directory}")
     topology_path = Path(topology_path)
     topology = load_topology(topology_path)
     workload = generate_workload(seed, bottleneck_bps=_bottleneck_bps(topology))
@@ -269,6 +277,7 @@ def run_mock_experiment(
         "dt_s": float(dt_s),
         "switch_outage_s": float(switch_outage_s),
         "measurement_noise": 0.0,
+        "rate_basis": "ethernet-frame-bits",
         "topology_id": topology.topology_id,
         "topology_sha256": sha256_file(topology_path),
         "workload_id": workload["workload_id"],
@@ -284,7 +293,7 @@ def run_mock_experiment(
     try:
         network = QueueingNetwork(topology) if model == "queue" else FluidNetwork(topology)
         policy = entry["_factory"](network, topology)
-        recorder = _Recorder(policy, policy_id, float(dt_s))
+        recorder = _Recorder(policy, policy_id, entry["registered_arm"])
         initial_route = list(recorder.current_route)
         result = simulate(network, recorder, demand, dt_s=float(dt_s),
                           switch_outage_s=float(switch_outage_s), measurement_noise=0.0, seed=0)
@@ -365,9 +374,8 @@ def run_mock_experiment(
     }
     documents[MANIFEST] = _json_bytes(manifest)
 
-    if output_dir is not None:
-        directory = Path(output_dir)
-        directory.mkdir(parents=True, exist_ok=True)
+    if directory is not None:
+        directory.mkdir(parents=True)
         for name, data in documents.items():
             (directory / name).write_bytes(data)
 
@@ -416,7 +424,8 @@ def verify_mock_run(run_dir: "str | os.PathLike[str]") -> dict[str, Any]:
             return done("missing", f"{MANIFEST} is absent")
         if manifest.get("schema") != MANIFEST_SCHEMA or manifest.get("schema_version") != 1:
             return done("invalid", f"unsupported manifest schema {manifest.get('schema')!r}")
-        if manifest.get("evidence_kind") != EVIDENCE_KIND or manifest.get("measured") is not False:
+        if (manifest.get("evidence_kind") != EVIDENCE_KIND or manifest.get("measured") is not False
+                or manifest.get("execution_mode") != EXECUTION_MODE or manifest.get("backend") != "none"):
             return done("invalid", "manifest does not mark the run as simulated, unmeasured")
         policy_id = manifest.get("policy_id")
         if policy_id not in ARMS or manifest.get("registered_arm") != ARMS[policy_id][
@@ -424,6 +433,8 @@ def verify_mock_run(run_dir: "str | os.PathLike[str]") -> dict[str, Any]:
             return done("invalid", f"unregistered arm identity {policy_id!r}")
         report.update(policy_id=policy_id, registered_arm=manifest["registered_arm"])
         listed = {a["path"]: a for a in manifest["artifacts"]}
+        if len(listed) != len(manifest["artifacts"]):
+            return done("invalid", "duplicate manifest artifact")
         for name, artifact in listed.items():
             if name not in DOCUMENTS:
                 return done("invalid", f"unexpected manifest artifact {name!r}")
@@ -441,27 +452,44 @@ def verify_mock_run(run_dir: "str | os.PathLike[str]") -> dict[str, Any]:
         records = [json.loads(line) for line in
                    (root / "decision_log.jsonl").read_text(encoding="utf-8").splitlines()]
         documents = [configuration, execution, *records]
+        summary = None
         if "summary.json" in listed:
-            documents.append(json.loads((root / "summary.json").read_text(encoding="utf-8")))
-        if any(d.get("policy_id") != policy_id for d in documents):
+            summary = json.loads((root / "summary.json").read_text(encoding="utf-8"))
+            documents.append(summary)
+        if any((d.get("policy_id"), d.get("registered_arm"))
+               != (policy_id, manifest["registered_arm"]) for d in documents):
             return done("invalid", "policy identity disagrees across documents")
+        run_fields = ("experiment_id", "run_id", "topology_id", "workload_id", "seed",
+                      "evidence_kind")
+        run_documents = (configuration,) if summary is None else (configuration, summary)
+        if any(any(document[field] != manifest[field] for field in run_fields)
+               for document in run_documents):
+            return done("invalid", "run identity or evidence label disagrees across documents")
+        if (configuration.get("execution_mode") != EXECUTION_MODE or configuration.get("backend") != "none"
+                or (summary is not None and summary.get("measured") is not False)):
+            return done("invalid", "configuration or summary does not mark the run as simulated")
         if execution.get("status") != manifest.get("execution_status"):
             return done("invalid", "manifest and execution status disagree")
         if execution["status"] == "failed":
             if "summary.json" in listed:
                 return done("invalid", "a failed execution has a summary")
             return done("failed", f"simulated execution failed: {execution.get('error')}")
-        if execution["status"] != "verified" or "summary.json" not in listed:
+        if execution["status"] != "verified" or summary is None:
             return done("invalid", f"execution status {execution.get('status')!r} "
                                    "without a summary")
         switches = sum(r["action"] == "switch-route" for r in records)
         expected_outcome = "route-switch" if switches else "no-switch"
-        if (not records or len(records) != execution["decision_record_count"]
+        if (not records or any(record.get("action") not in ("hold", "switch-route")
+                               for record in records)
+                or len(records) != execution["decision_record_count"]
                 or len(records) != execution["steps_executed"]
                 or execution["steps_executed"] != execution["steps_planned"]
                 or switches != execution["route_change_count"]
                 or execution["outcome"] != expected_outcome
-                or documents[-1].get("outcome") != expected_outcome):
+                or summary.get("outcome") != expected_outcome
+                or summary.get("route_change_count") != switches
+                or summary["metrics"]["policy"] != policy_id
+                or summary["metrics"]["route_changes"] != switches):
             return done("invalid", "decision log, execution record and summary disagree")
         report["outcome"] = expected_outcome
         return done("verified", f"{len(records)} simulated decisions, {switches} route "

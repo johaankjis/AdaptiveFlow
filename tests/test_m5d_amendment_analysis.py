@@ -623,6 +623,9 @@ class BlockReplacementSchedulingTest(unittest.TestCase):
             )
         with self.assertRaises(ValueError):
             aa.plan_block_replacements(10, excluded_blocks=[(3015, "diamond-v1")])
+        for reserve in ((3041,), (3022, 3021), (3021, 3021)):
+            with self.subTest(reserve=reserve), self.assertRaisesRegex(ValueError, "registered reserve"):
+                aa.plan_block_replacements(10, reserve_seeds=reserve)
 
 
 class S5PredictionScoringTest(unittest.TestCase):
@@ -748,6 +751,14 @@ class S5PredictionScoringTest(unittest.TestCase):
         self.assertEqual(res["unscored_cells"][0]["topology"], "diamond-v1")
         self.assertEqual(res["unscored_cells"][0]["arm"], "reactive")
         self.assertEqual(res["unscored_cells"][0]["metric"], "congested_p95_rtt_ms")
+
+    def test_requires_both_models_and_zero_fluid_delay(self):
+        predicted = self._load_frozen_predicted_means()
+        with self.assertRaisesRegex(ValueError, "one queue model and one fluid model"):
+            aa.score_s5_predictions({}, predicted, models=("queue", "queue"))
+        predicted["fluid"][("diamond-v1", "conventional")]["p95_queue_delay_ms"] = 1.0
+        with self.assertRaisesRegex(ValueError, "fluid queue delay is invalid"):
+            aa.score_s5_predictions({}, predicted)
 
 
 if __name__ == "__main__":

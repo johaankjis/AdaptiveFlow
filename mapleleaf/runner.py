@@ -575,12 +575,9 @@ def run_experiment(
         raise ValueError(f"unknown routing policy: {routing_policy!r}")
     if execution_mode not in metrics.EXECUTION_MODES:
         raise ValueError(f"execution_mode must be one of {metrics.EXECUTION_MODES}")
-    output_dir = Path(output_dir)
-    raw_dir = output_dir / "raw"
-    raw_dir.mkdir(parents=True, exist_ok=True)
-
     topology = load_topology(topology_path)
     plan = _resolve_route_plan(topology, route_plan)
+    configured_policy_id = _configured_policy_id(routing_policy, plan)
     expected_route = shortest_path(topology, ENDPOINT_SRC, ENDPOINT_DST)
     if expected_route is None:
         raise ValueError(
@@ -597,6 +594,9 @@ def run_experiment(
             bottleneck_link_id = f"{min(u, v)}-{max(u, v)}"
 
     workload = generate_workload(seed, bottleneck_bps=bottleneck_capacity)
+    output_dir = Path(output_dir)
+    raw_dir = output_dir / "raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
     workload_path = output_dir / "workload.json"
     route_plan_path = output_dir / "route_plan.json"
     write_workload(workload_path, workload)
@@ -802,12 +802,11 @@ def run_experiment(
     # summary, the execution record and the manifest.  ``route_plan.json`` is
     # the static initial-forwarding plan (always built by the shortest-path
     # planner); it stays fingerprinted provenance, never the policy identity.
-    configured_policy_id = _configured_policy_id(routing_policy, plan)
     decision_summary = None
     if routing_policy == ROUTING_POLICY_REACTIVE:
         decision_summary = _summarize_decision_log(decision_log_file)
     policy_execution = {
-        "configured_policy": routing_policy,
+        "configured_policy": configured_policy_id,
         "execution_verified": _policy_execution_verified(
             routing_policy, decision_summary, controller_summary
         ),

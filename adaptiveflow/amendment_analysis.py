@@ -728,6 +728,7 @@ def plan_block_replacements(
     * The current primary seed's topology pair completes before queued
       replacements run in FIFO exclusion order from ``reserve_seeds``
       (default ``3021..3040``), each using frozen ``adaptiveflow.m4c.arm_order``.
+      Synthetic exhaustion cases may supply an ordered prefix of that pool.
     * Exhausting ``reserve_seeds`` when a replacement is still required stops
       execution immediately (``status="reserve-depleted"``, ``halted=True``).
     """
@@ -740,14 +741,12 @@ def plan_block_replacements(
         )
 
     reserve_list = list(reserve_seeds)
-    if len(reserve_list) != len(set(reserve_list)):
-        raise ValueError("reserve_seeds must not contain duplicates")
     if any(isinstance(s, bool) or not isinstance(s, int) for s in reserve_list):
         raise TypeError("reserve_seeds must contain ints")
+    if reserve_list != list(RESERVE_SEEDS[:len(reserve_list)]):
+        raise ValueError("reserve_seeds must be an ordered prefix of the registered reserve")
 
     primary_list = list(range(PRIMARY_SEEDS[0], PRIMARY_SEEDS[0] + target_n))
-    if set(primary_list) & set(reserve_list):
-        raise ValueError("primary seeds and reserve_seeds must be disjoint")
 
     excluded_set: set[tuple[int, str]] = set()
     for item in excluded_blocks:
@@ -872,8 +871,8 @@ def score_s5_predictions(
     * Measured reordering and modeled ``reorder_exposed_pct`` never enter S5.
     """
     model_list = list(models)
-    if not model_list:
-        raise ValueError("models must be non-empty")
+    if len(model_list) != 2 or set(model_list) != {"queue", "fluid"}:
+        raise ValueError("S5 requires exactly one queue model and one fluid model")
     for model in model_list:
         if model not in predicted_cells:
             raise ValueError(f"predicted_cells is missing model {model!r}")
@@ -911,6 +910,8 @@ def score_s5_predictions(
                                 meas_row["uncongested_mean_rtt_ms"],
                                 f"measured[{cell_key}][uncongested_mean_rtt_ms]",
                             )
+                            if base_rtt <= 0.0:
+                                reasons.append("non-positive measured uncongested RTT baseline")
 
                 model_preds: dict[str, float] = {}
                 for model in model_list:
@@ -930,6 +931,8 @@ def score_s5_predictions(
                             delay_ms = _to_finite_float(
                                 raw_delay, f"predicted[{model}][{cell_key}][p95_queue_delay_ms]"
                             )
+                            if delay_ms < 0.0 or (model == "fluid" and delay_ms != 0.0):
+                                raise ValueError(f"{model} queue delay is invalid for {cell_key}: {delay_ms}")
                         if base_rtt is not None:
                             model_preds[model] = base_rtt + delay_ms
                     else:

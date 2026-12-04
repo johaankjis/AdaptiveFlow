@@ -187,7 +187,9 @@ class RunnerManifestIdentityTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "does not match the configured"):
             self._run("mismatch", ROUTING_POLICY_CONVENTIONAL, backend,
                       route_plan=RoutePlan.from_dict(plan))
-        self.assertEqual(backend.stop_calls, 1)
+        self.assertIsNone(backend.plan)
+        self.assertEqual(backend.stop_calls, 0)
+        self.assertFalse((self.root / "mismatch").exists())
 
 
 class MockExperimentTest(unittest.TestCase):
@@ -336,6 +338,35 @@ class MockExperimentTest(unittest.TestCase):
                 self.assertFalse(out.exists())
         with self.assertRaisesRegex(ValueError, "model"):
             run_mock_experiment("adaptiveflow-r1", seed=1, model="emulated")
+        with self.assertRaisesRegex(ValueError, "align to the workload"):
+            run_mock_experiment("adaptiveflow-r1", seed=1, dt_s=0.7)
+
+    def test_existing_output_is_refused_and_preserved(self):
+        run = self.root / "preserve"
+        run.mkdir()
+        (run / "manifest.json").write_text("original artifact\n", encoding="utf-8")
+        before = _snapshot(run)
+        with self.assertRaises(FileExistsError):
+            run_mock_experiment("adaptiveflow-r1", seed=1, output_dir=run)
+        self.assertEqual(_snapshot(run), before)
+
+    def test_even_fingerprinted_decisions_must_name_the_registered_arm(self):
+        run = self.root / "wrong-arm"
+        run_mock_experiment("adaptiveflow-r1", seed=1, output_dir=run)
+        path = run / "decision_log.jsonl"
+        records = [json.loads(line) for line in path.read_text().splitlines()]
+        records[0]["registered_arm"] = "reactive"
+        data = "".join(json.dumps(record) + "\n" for record in records).encode()
+        path.write_bytes(data)
+        manifest = run / "manifest.json"
+        document = json.loads(manifest.read_text())
+        for artifact in document["artifacts"]:
+            if artifact["path"] == path.name:
+                artifact.update(size_bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+        manifest.write_text(json.dumps(document), encoding="utf-8")
+        report = verify_mock_run(run)
+        self.assertEqual(report["status"], "invalid")
+        self.assertIn("policy identity", report["detail"])
 
     def test_mock_path_never_activates_a_backend(self):
         with mock.patch.object(runner, "_load_live_backend",
