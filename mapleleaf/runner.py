@@ -163,11 +163,18 @@ def probe_tool_versions(extra_tools: Mapping[str, str] | None = None) -> dict[st
 class _MockManagedProcess:
     """ManagedProcess whose wait() returns deterministic synthetic output."""
 
-    def __init__(self, host_id: str, command: tuple[str, ...], output: str) -> None:
+    def __init__(self, host_id: str, command: tuple[str, ...],
+                 output: "str | Callable[[], str]") -> None:
         self.host_id = host_id
         self.command = command
-        self.output = output
+        self._output = output
         self.terminated = False
+
+    @property
+    def output(self) -> str:
+        """The process output; a callable output is produced at wait time
+        (the mock iperf3 server reports on the client that reached it)."""
+        return self._output() if callable(self._output) else self._output
 
     def wait(self, timeout_s: float | None = None) -> HostCommandResult:
         started = time.time()
@@ -188,8 +195,8 @@ class _MockManagedProcess:
         self.terminated = True
 
 
-def _mock_iperf_client_json(rate_bps: int, duration_s: int, packet_size: int) -> str:
-    """Deterministic iperf3 UDP client JSON for a synthetic flow."""
+def _mock_iperf_sums(rate_bps: int, duration_s: int, packet_size: int):
+    """Deterministic synthetic sender and receiver sums of one UDP flow."""
     packets_sent = max(1, int(rate_bps * duration_s / (8 * packet_size)))
     loss_pct = 0.0 if rate_bps <= 2_500_000 else min(
         45.0, (rate_bps - 2_500_000) / rate_bps * 100.0
@@ -211,6 +218,38 @@ def _mock_iperf_client_json(rate_bps: int, duration_s: int, packet_size: int) ->
         "jitter_ms": 0.125,
         "lost_percent": loss_pct,
     }
+    return sent, received
+
+
+def _mock_iperf_receiver_json(rate_bps: int, duration_s: int, packet_size: int,
+                              port: int) -> str:
+    """Deterministic iperf3 UDP SERVER (receiver) JSON for a synthetic flow.
+
+    The layout the M6A.1 collector parses (``end.sum_received`` with integer
+    ``packets`` and ``out_of_order``, as in
+    ``tests/fixtures/m6a1_capture/live-run-002/raw/iperf3_server_*.json``);
+    the numbers are the receiver side of :func:`_mock_iperf_client_json` for
+    the same flow, so the client cross-check agrees.  Synthetic, never
+    measured.
+    """
+    _, received = _mock_iperf_sums(rate_bps, duration_s, packet_size)
+    received = dict(received, out_of_order=0)
+    stream = {k: received[k] for k in ("bytes", "jitter_ms", "lost_percent",
+                                         "out_of_order", "packets", "seconds")}
+    return json.dumps({
+        "start": {
+            "connected": [{"local_port": port}],
+            "test_start": {"protocol": "UDP", "duration": duration_s,
+                           "target_bitrate": rate_bps, "blksize": packet_size},
+        },
+        "end": {"streams": [{"udp": stream}], "sum_received": received,
+                "sum": dict(received)},
+    }, sort_keys=True)
+
+
+def _mock_iperf_client_json(rate_bps: int, duration_s: int, packet_size: int) -> str:
+    """Deterministic iperf3 UDP client JSON for a synthetic flow."""
+    sent, received = _mock_iperf_sums(rate_bps, duration_s, packet_size)
     return json.dumps({
         "start": {"test_start": {
             "protocol": "UDP", "duration": duration_s,
@@ -220,14 +259,14 @@ def _mock_iperf_client_json(rate_bps: int, duration_s: int, packet_size: int) ->
     })
 
 
-def _mock_ping_text(args: Sequence[str]) -> str:
+def _mock_ping_text(args: Sequence[str], wall_clock: Callable[[], float] = time.time) -> str:
     try:
         interval = float(args[args.index("-i") + 1])
     except (ValueError, IndexError):
         interval = 0.5
     dst_ip = args[-1]
     duration_s = TRIAL_DURATION_S
-    start_epoch = time.time() - interval
+    start_epoch = wall_clock() - interval
     count = max(1, int(duration_s / interval))
     lines = [f"PING {dst_ip} ({dst_ip}) 56(84) bytes of data."]
     rtts = []
@@ -249,37 +288,13 @@ def _mock_ping_text(args: Sequence[str]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _mock_integrated_bytes(elapsed_s: float, on_route: bool) -> float:
-    """Bytes sent on a route link by time ``elapsed_s`` (piecewise rates)."""
-    if not on_route:
-        return 0.0
-    total = 0.0
-    for start, end, rate in ((10.0, 30.0, 6_000_000), (40.0, 60.0, 12_000_000)):
-        if elapsed_s <= start:
-            continue
-        total += rate * (min(elapsed_s, end) - start) / 8.0
-    return total
-
-
-def _mock_dropped_bytes(
-    elapsed_s: float, on_route: bool, is_bottleneck: bool, capacity: int
-) -> float:
-    if not on_route or not is_bottleneck:
-        return 0.0
-    start, end, rate = 40.0, 60.0, 12_000_000
-    if elapsed_s <= start:
-        return 0.0
-    active = min(elapsed_s, end) - start
-    excess_bps = max(0, rate - capacity)
-    return excess_bps * active / 8.0
-
-
-def _plan_route_links(plan: RoutePlan) -> frozenset[str]:
+def _static_route(plan: RoutePlan) -> tuple[str, ...] | None:
+    """The managed h1->h2 route the static plan installs (or None)."""
     for key in sorted(plan.routes):
         route = plan.routes[key]
         if route and route[0] == ENDPOINT_SRC and route[-1] == ENDPOINT_DST:
-            return frozenset(f"{min(a, b)}-{max(a, b)}" for a, b in zip(route, route[1:]))
-    return frozenset()
+            return tuple(route)
+    return None
 
 
 #: Offline-mock stand-ins for ``tc -V`` / ``ip -V`` and the queue layout.
@@ -289,6 +304,26 @@ _MOCK_NETEM_LIMIT_PACKETS = 1000
 _MOCK_PACKET_BYTES = 1500
 #: Spacing of the synthetic flow-mod events of one route change (seconds).
 _MOCK_FLOW_MOD_STEP_S = 0.0001
+#: Spacing of the synthetic start events (switch connections, initial rules)
+#: on an injected clock; they end just before the trial origin (seconds).
+_MOCK_START_EVENT_STEP_S = 0.01
+#: Offline-mock answers of the read-only version probes (M6A.1).  Every
+#: value names the offline mock: these are never measured tool versions.
+_MOCK_VERSION_OUTPUTS: dict[tuple[str, ...], str] = {
+    ("ovs-vsctl", "--version"): "ovs-vsctl (Open vSwitch) offline-mock",
+    ("iperf3", "--version"): "iperf 3 (offline mock)",
+    ("tc", "-V"): _MOCK_TC_VERSION,
+    ("mn", "--version"): "mininet offline-mock",
+    ("osken-manager", "--version"): "osken-manager offline-mock",
+    ("nproc",): "2",
+}
+#: Offline-mock environment files (M6A.1 environment snapshot).
+_MOCK_ENVIRONMENT_TEXT: dict[str, str] = {
+    "/proc/version": "Linux version offline-mock (synthetic environment)\n",
+    "/etc/os-release": 'NAME="offline-mock"\nID=offline-mock\n',
+    "/proc/loadavg": "0.00 0.00 0.00 1/1 1\n",
+    "/proc/meminfo": "MemTotal: 0 kB\nMemFree: 0 kB\n",
+}
 
 
 def _mock_offered_rate_bps(t_s: float, uncongested_bps: float, congested_bps: float) -> float:
@@ -330,6 +365,56 @@ def _mock_route_rates(plan: RoutePlan, route: Sequence[str] | None, offered_bps:
             key = (downstream.interface_name, "rx_bytes")
             rates[key] = rates.get(key, 0.0) + rate
     return rates, pressure
+
+
+class _MockTrafficModel:
+    """The offline mock's one fluid traffic model (M6A.1 phase 2b, task 3).
+
+    Cumulative ``tx_bytes``/``rx_bytes`` (and egress drops) of every port
+    binding, integrated from the managed h1->h2 aggregate carried on the
+    route that is CURRENTLY INSTALLED.  The policy loop's counters (what the
+    engine sees) and ``raw/link_counters.jsonl`` both read this model, so an
+    offline capture is internally consistent: a route change moves the
+    traffic in both.  Integration steps are expected on the runner's poll
+    grid (multiples of the poll interval); the offered rate is piecewise
+    constant on that grid, so the midpoint rate of each step is exact.
+    """
+
+    def __init__(self, plan: RoutePlan, uncongested_bps: float, congested_bps: float,
+                 route: Sequence[str] | None) -> None:
+        self._plan = plan
+        self._uncongested_bps = uncongested_bps
+        self._congested_bps = congested_bps
+        self.active_route: tuple[str, ...] | None = None if route is None else tuple(route)
+        self.time_s = 0.0
+        self.counters = {(name, counter): 0.0
+                         for name in dict.fromkeys(b.interface_name for b in plan.port_bindings)
+                         for counter in ("tx_bytes", "rx_bytes", "tx_dropped")}
+        self.pressure: dict[str, float] = {}
+
+    def integrate(self, start_s: float, end_s: float) -> None:
+        """Integrate one step ``[start_s, end_s]`` on the active route."""
+        offered = _mock_offered_rate_bps(
+            (start_s + end_s) / 2.0, self._uncongested_bps, self._congested_bps)
+        rates, self.pressure = _mock_route_rates(self._plan, self.active_route, offered)
+        for key, rate in rates.items():
+            self.counters[key] += rate * (end_s - start_s) / 8.0
+        for interface, ratio in sorted(self.pressure.items()):
+            if ratio > 1.0:
+                # The excess over the egress capacity is dropped there.
+                capacity = next(b.capacity_bps for b in self._plan.port_bindings
+                                if b.interface_name == interface)
+                excess_bps = ratio * capacity - capacity
+                self.counters[(interface, "tx_dropped")] += excess_bps * (end_s - start_s) / 8.0
+        self.time_s = end_s
+
+    def advance_to(self, t_s: float) -> None:
+        """Integrate from the model time up to trial time ``t_s`` (one step)."""
+        if t_s > self.time_s + 1e-12:
+            self.integrate(self.time_s, t_s)
+
+    def value(self, interface: str, counter: str) -> int:
+        return int(self.counters.get((interface, counter), 0.0))
 
 
 class _MockPolicyController:
@@ -380,11 +465,11 @@ class _MockPolicyController:
         self.forwarding = CandidateRuleForwarding(self._apply)
         self.engine = build_policy_engine(
             plan, config, self.forwarding, nominal_interval_s=self.interval_s)
-        self.active_route: tuple[str, ...] | None = tuple(self.engine.current_route)
+        # The engine starts on the static plan route, which the backend's
+        # traffic model already carries (checked by build_policy_engine).
+        self.traffic = backend._traffic
+        self.traffic.active_route = tuple(self.engine.current_route)
         self._interfaces = snapshot_interfaces(plan)
-        self._counters = {(name, counter): 0.0 for name in self._interfaces
-                          for counter in ("tx_bytes", "rx_bytes")}
-        self.pressure: dict[str, float] = {}
         self._now_mono = 0.0
         self._now_wall = 0.0
         self._seq = 0
@@ -423,29 +508,29 @@ class _MockPolicyController:
             lines.append(json.dumps(event.to_dict()) + "\n")
         with open(self._events_path, "a", encoding="utf-8") as fh:
             fh.writelines(lines)
-        self.active_route = tuple(route) if install else None
+        self.traffic.active_route = tuple(route) if install else None
 
     # -- telemetry -----------------------------------------------------------
 
     def _snapshot(self) -> dict[str, dict[str, int]]:
         snapshot = {
-            name: {counter: int(self._counters[(name, counter)])
+            name: {counter: self.traffic.value(name, counter)
                    for counter in ("tx_bytes", "rx_bytes")}
             for name in self._interfaces
         }
         fault = self._backend.controller_snapshot_filter
         return snapshot if fault is None else fault(snapshot, self.loop.poll_count)
 
-    def _integrate(self, start_s: float, end_s: float) -> None:
-        offered = _mock_offered_rate_bps(
-            (start_s + end_s) / 2.0, self._backend.uncongested_rate_bps,
-            self._backend.congested_rate_bps)
-        rates, self.pressure = _mock_route_rates(self._plan, self.active_route, offered)
-        for key, rate in rates.items():
-            self._counters[key] += rate * (end_s - start_s) / 8.0
+    @property
+    def active_route(self) -> tuple[str, ...] | None:
+        return self.traffic.active_route
+
+    @property
+    def pressure(self) -> dict[str, float]:
+        return self.traffic.pressure
 
     def interface_bytes(self, name: str) -> int:
-        return int(self._counters.get((name, "tx_bytes"), 0.0))
+        return self.traffic.value(name, "tx_bytes")
 
     # -- the poll schedule ---------------------------------------------------
 
@@ -455,12 +540,14 @@ class _MockPolicyController:
 
         if self.origin is None:
             self.origin = float(origin)
-            self._wall_origin = float(self._backend._wall())
+            # The wall reading paired with the origin (as the clock anchor).
+            self._wall_origin = float(self._backend._wall()) - (
+                float(self._backend._clock()) - self.origin)
         while self.failed is None and self.next_poll * self.interval_s <= elapsed_s + 1e-9:
             k = self.next_poll
             t = k * self.interval_s
             if k > 0:
-                self._integrate(t - self.interval_s, t)
+                self.traffic.advance_to(t)
             self._now_mono = self.origin + t
             self._now_wall = self._wall_origin + t
             self._seq = 0
@@ -505,8 +592,15 @@ class OfflineMockBackend:
         self.plan: RoutePlan | None = None
         self.stop_calls = 0
         self._monotonic = 0.0
+        #: With an injected monotonic clock (the runner's) the start events
+        #: are stamped on it, so they share the trial's timebase and the
+        #: clock anchor's wall/monotonic offset (M6A.1 capture).  Without
+        #: one the historical synthetic stamps are kept unchanged.
+        self._clock_injected = monotonic_clock is not None
         self._clock = monotonic_clock or (lambda: time.monotonic())
         self._wall = wall_clock or (lambda: time.time())
+        self._traffic: _MockTrafficModel | None = None
+        self._clients_by_port: dict[int, tuple[int, int, int]] = {}
         self.controller_poll_interval_s = controller_poll_interval_s
         self.controller_snapshot_filter = controller_snapshot_filter
         self.routing_policy = ROUTING_POLICY_CONVENTIONAL
@@ -538,17 +632,23 @@ class OfflineMockBackend:
         self.plan = plan
         self.routing_policy = routing_policy
         self._policy_controller = None
+        self._clients_by_port = {}
+        self._traffic = _MockTrafficModel(
+            plan, self.uncongested_rate_bps, self.congested_rate_bps, _static_route(plan))
         self._monotonic = 1.0
+        stamps = self._start_event_stamps(len(plan.switch_dpids) + len(plan.flow_rules))
         events: list[ControllerEvent] = []
         for dpid in sorted(plan.switch_dpids.values()):
+            wall, mono = next(stamps)
             events.append(ControllerEvent(
-                timestamp_s=time.time(), monotonic_s=self._next_monotonic(),
+                timestamp_s=wall, monotonic_s=mono,
                 event_type="switch_connected", dpid=dpid, switch_id=None,
                 detail={"dpid": dpid},
             ))
         for rule in plan.flow_rules:
+            wall, mono = next(stamps)
             events.append(ControllerEvent(
-                timestamp_s=time.time(), monotonic_s=self._next_monotonic(),
+                timestamp_s=wall, monotonic_s=mono,
                 event_type="flow_mod_install", dpid=rule.dpid,
                 switch_id=rule.switch_id, detail={"priority": rule.priority},
             ))
@@ -586,9 +686,63 @@ class OfflineMockBackend:
             encoding="utf-8",
         )
 
+    def _start_event_stamps(self, count: int):
+        """``(wall, monotonic)`` stamps of the start events, in order.
+
+        With the runner's clock injected, the events end just BEFORE the
+        current reading (the initial installation precedes the trial origin
+        and shares the anchor's wall/monotonic offset).  Otherwise the
+        historical stamps (real wall time, synthetic monotonic) are kept.
+        """
+        if not self._clock_injected:
+            for _ in range(count):
+                yield time.time(), self._next_monotonic()
+            return
+        mono, wall = float(self._clock()), float(self._wall())
+        for index in range(count):
+            back = _MOCK_START_EVENT_STEP_S * (count - index)
+            yield wall - back, mono - back
+
     def wait_for_switches(self, timeout_s: float = 15.0) -> tuple[int, ...]:
         assert self.plan is not None
         return tuple(sorted(self.plan.switch_dpids.values()))
+
+    def run_version_probe(self, argv: Sequence[str], *, timeout_s: float) -> HostCommandResult:
+        """Deterministic synthetic tool versions (M6A.1 environment snapshot).
+
+        The same allow-list as the live backend's read-only version-probe
+        runner (:data:`mapleleaf.mininet_adapter.VERSION_PROBE_COMMANDS`);
+        every string says it is an offline mock, never a measured version.
+        """
+        from mapleleaf.mininet_adapter import check_version_probe
+
+        command = check_version_probe(argv)
+        stamp = self._clock()
+        return HostCommandResult(
+            host_id="root", command=command, returncode=0,
+            stdout=_MOCK_VERSION_OUTPUTS[command] + "\n", stderr="",
+            started_s=stamp, ended_s=stamp,
+        )
+
+    def read_environment_text(self, path: str) -> str:
+        """Synthetic ``/proc``/``/sys``/``/etc/os-release`` text (offline mock).
+
+        The same path allow-list as the live backend; an allowed path with no
+        synthetic value raises :class:`FileNotFoundError` (recorded as an
+        unreadable field, never dropped).
+        """
+        from mapleleaf.mininet_adapter import check_environment_path
+
+        checked = check_environment_path(path)
+        if checked.startswith("/sys/devices/system/cpu/"):
+            cpu = int(checked.split("/")[5][len("cpu"):])
+            if cpu < int(_MOCK_VERSION_OUTPUTS[("nproc",)]):
+                return "offline-mock\n"
+            raise FileNotFoundError(checked)
+        try:
+            return _MOCK_ENVIRONMENT_TEXT[checked]
+        except KeyError:
+            raise FileNotFoundError(checked) from None
 
     def run_host_command(self, host_id, command, *, timeout_s=None):
         started = time.time()
@@ -671,17 +825,13 @@ class OfflineMockBackend:
         controller = self._policy_controller
         if controller is not None:
             pressure = controller.pressure.get(interface, 0.0)
-            sent = controller.interface_bytes(interface)
         else:
             assert self.plan is not None
-            route = next((self.plan.routes[k] for k in sorted(self.plan.routes)
-                          if self.plan.routes[k][0] == ENDPOINT_SRC
-                          and self.plan.routes[k][-1] == ENDPOINT_DST), None)
             offered = _mock_offered_rate_bps(
                 self._last_elapsed_s, self.uncongested_rate_bps, self.congested_rate_bps)
-            _, pressures = _mock_route_rates(self.plan, route, offered)
+            _, pressures = _mock_route_rates(self.plan, _static_route(self.plan), offered)
             pressure = pressures.get(interface, 0.0)
-            sent = 0
+        sent = 0 if self._traffic is None else self._traffic.value(interface, "tx_bytes")
         backlog = _MOCK_NETEM_LIMIT_PACKETS if pressure > 1.0 else 0
         return sent, backlog
 
@@ -690,43 +840,58 @@ class OfflineMockBackend:
 
     def start_host_process(self, host_id: str, command: Sequence[str]):
         args = list(command)
+        output: "str | Callable[[], str]"
         if args[:1] == ["ping"]:
-            output = _mock_ping_text(args)
+            output = _mock_ping_text(args, self._wall)
         elif "-u" in args and "-c" in args:
-            output = _mock_iperf_client_json(
-                int(float(args[args.index("-b") + 1])),
-                int(args[args.index("-t") + 1]),
-                int(args[args.index("-l") + 1]),
-            )
+            rate, duration, size = (int(float(args[args.index("-b") + 1])),
+                                    int(args[args.index("-t") + 1]),
+                                    int(args[args.index("-l") + 1]))
+            if "-p" in args:
+                self._clients_by_port[int(args[args.index("-p") + 1])] = (rate, duration, size)
+            output = _mock_iperf_client_json(rate, duration, size)
+        elif args[:2] == ["iperf3", "-s"] and "-p" in args:
+            port = int(args[args.index("-p") + 1])
+            output = lambda: self._mock_server_output(port)  # noqa: E731 - lazy
         else:
             output = ""
         return _MockManagedProcess(host_id, tuple(args), output)
 
+    def _mock_server_output(self, port: int) -> str:
+        """The receiver report of the client that reached ``port`` (or none)."""
+        client = self._clients_by_port.get(port)
+        if client is None:
+            return ""   # no client reached this server: no receiver report
+        return _mock_iperf_receiver_json(*client, port=port)
+
     def read_link_counters(self, elapsed_s: float) -> tuple[LinkCounterSample, ...]:
-        assert self.plan is not None
+        """Every port binding's counters from the one traffic model (M6A.1).
+
+        ``tx_bytes`` on the upstream port and ``rx_bytes`` on the downstream
+        port of each hop of the route INSTALLED at the time (the policy
+        loop's route for a dynamic arm), the excess over an egress capacity
+        as ``tx_dropped``: the same counters the policy loop reads.
+        """
+        assert self.plan is not None and self._traffic is not None
         self._last_elapsed_s = float(elapsed_s)
         if self._policy_controller is not None:
             self._policy_controller.advance(self._clock() - elapsed_s, elapsed_s)
-        route_links = _plan_route_links(self.plan)
+        self._traffic.advance_to(float(elapsed_s))
+        traffic = self._traffic
         samples = []
         for binding in self.plan.port_bindings:
-            on_route = binding.link_id in route_links
-            is_bottleneck = binding.capacity_bps == min(
-                b.capacity_bps for b in self.plan.port_bindings
-                if b.link_id == binding.link_id
-            )
-            tx_bytes = int(_mock_integrated_bytes(elapsed_s, on_route))
-            tx_dropped = int(_mock_dropped_bytes(
-                elapsed_s, on_route, is_bottleneck, binding.capacity_bps))
+            name = binding.interface_name
+            tx_bytes, rx_bytes = traffic.value(name, "tx_bytes"), traffic.value(name, "rx_bytes")
             samples.append(LinkCounterSample(
                 elapsed_s=elapsed_s,
                 link_id=binding.link_id,
                 endpoints=binding.link_endpoints,
-                interface_name=binding.interface_name,
+                interface_name=name,
                 capacity_bps=binding.capacity_bps,
-                tx_bytes=tx_bytes, rx_bytes=0,
-                tx_packets=tx_bytes // 1024, rx_packets=0,
-                tx_dropped=tx_dropped, rx_dropped=0,
+                tx_bytes=tx_bytes, rx_bytes=rx_bytes,
+                tx_packets=tx_bytes // _MOCK_PACKET_BYTES,
+                rx_packets=rx_bytes // _MOCK_PACKET_BYTES,
+                tx_dropped=traffic.value(name, "tx_dropped"), rx_dropped=0,
             ))
         return tuple(samples)
 
@@ -877,6 +1042,150 @@ def run_smoke_test(
     return result
 
 
+#: ``capture/FIXTURE`` description of every run that is not live-mininet.
+OFFLINE_FIXTURE_DESCRIPTION = (
+    "Offline mock-backend run (offline-dry-run); every metric is simulated or "
+    "synthetic, never measured."
+)
+#: Per-trial capture failures (``capture/capture_errors.jsonl``, one per line).
+CAPTURE_ERROR_SCHEMA = "mapleleaf.capture-error-v1"
+CAPTURE_ERRORS_REL = "capture/capture_errors.jsonl"
+
+
+def _no_root_command(argv: Sequence[str], *, timeout_s: float):
+    raise RuntimeError("the backend offers no root-namespace command runner (run_root_command)")
+
+
+def _no_version_probe(argv: Sequence[str], *, timeout_s: float):
+    raise RuntimeError("the backend offers no read-only version-probe runner")
+
+
+def _no_environment_reader(path: str) -> str:
+    raise RuntimeError("the backend offers no environment file reader")
+
+
+class _TrialCapture:
+    """The M6A.1 capture of one trial (contract 3.4), through capture_writer.
+
+    Every producer is :mod:`mapleleaf.capture_writer` (worker B's module) fed
+    with the backend's injected runners: ``run_root_command`` for the qdisc
+    samples (``tc``/``ip`` only), ``run_version_probe`` and
+    ``read_environment_text`` for the environment snapshots.  A backend that
+    lacks one of them yields recorded errors / unreadable fields, never a
+    fabricated value.
+    """
+
+    def __init__(self, run_dir: Path, plan: RoutePlan, backend, *, execution_mode: str,
+                 poll_interval_s: float, clock: Callable[[], float]) -> None:
+        # Lazy: keeps the runner module's own import closure unchanged.
+        from mapleleaf import capture_writer
+        from mapleleaf.policy_loop import snapshot_interfaces
+
+        self._writer = capture_writer
+        self.run_dir = Path(run_dir)
+        self.execution_mode = execution_mode
+        self.poll_interval_s = float(poll_interval_s)
+        self.queue_interfaces = capture_writer.planned_queue_interfaces(plan)
+        #: Exactly the interfaces the policy loop reads: every port binding.
+        self.planned_interfaces = list(snapshot_interfaces(plan))
+        self.nominal_controller_poll_interval_s = float(getattr(
+            backend, "controller_poll_interval_s", DEFAULT_CONTROLLER_POLL_INTERVAL_S))
+        self._sampler = capture_writer.QdiscSampler(
+            self.run_dir, self.queue_interfaces,
+            run_root_command=getattr(backend, "run_root_command", None) or _no_root_command,
+            monotonic_clock=clock)
+        self._version_probe = getattr(backend, "run_version_probe", None) or _no_version_probe
+        self._read_text = (getattr(backend, "read_environment_text", None)
+                           or _no_environment_reader)
+        self.errors: list[dict[str, Any]] = []
+        self._anchored = False
+
+    def before_start(self) -> None:
+        """Fixture marker (non-live), capture plan and ``before`` snapshot."""
+        if self.execution_mode != "live-mininet":
+            self._writer.write_fixture_marker(self.run_dir, OFFLINE_FIXTURE_DESCRIPTION)
+        self._writer.write_capture_plan(
+            self.run_dir,
+            queue_ids=list(self.queue_interfaces),
+            qdisc_sample_interval_s=self.poll_interval_s,
+            layout_version="m6a1",
+            planned_interfaces=self.planned_interfaces,
+            nominal_controller_poll_interval_s=self.nominal_controller_poll_interval_s,
+        )
+        self._writer.write_environment_snapshot(
+            self.run_dir, "before", run_root_command=self._version_probe,
+            read_text=self._read_text)
+
+    def anchor(self, *, wall_time_s: float, monotonic_s: float) -> None:
+        """Write the clock anchor; exactly once per trial."""
+        if self._anchored:
+            raise RuntimeError("the clock anchor is written exactly once per trial")
+        self._writer.write_clock_anchor(
+            self.run_dir, wall_time_s=wall_time_s, monotonic_s=monotonic_s)
+        self._anchored = True
+
+    def sample_queues(self, elapsed_s: float) -> None:
+        """One qdisc sample of every planned queue; a failure is recorded.
+
+        ``QdiscSampler`` is all-or-nothing, so a failed sample writes no
+        partial data; the trial keeps running (its controller, workload and
+        probes are unaffected) and the failure makes the capture incomplete.
+        """
+        try:
+            self._sampler.sample()
+        except Exception as error:  # noqa: BLE001 - CaptureError or a runner failure
+            self._record("qdisc-sample", elapsed_s, error)
+
+    def after_teardown(self) -> None:
+        """The ``after`` snapshot; never masks the trial's own outcome."""
+        try:
+            self._writer.write_environment_snapshot(
+                self.run_dir, "after", run_root_command=self._version_probe,
+                read_text=self._read_text)
+        except Exception as error:  # noqa: BLE001 - recorded, never raised from finally
+            self._record("environment-after", None, error)
+
+    def _record(self, stage: str, elapsed_s: float | None, error: Exception) -> None:
+        entry = {
+            "schema": CAPTURE_ERROR_SCHEMA,
+            "stage": stage,
+            "elapsed_s": elapsed_s,
+            "error": f"{type(error).__name__}: {error}",
+        }
+        self.errors.append(entry)
+        path = self.run_dir / CAPTURE_ERRORS_REL
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(entry, sort_keys=True) + "\n")
+
+
+
+def _canonical_link_samples(samples: Sequence[LinkCounterSample],
+                            plan: RoutePlan | None = None) -> list[LinkCounterSample]:
+    """One interface per link for the link-utilisation statistics.
+
+    ``raw/link_counters.jsonl`` may carry every port binding (both ends of a
+    core link, as the policy loop reads them); the per-link statistics use
+    the interface on the lexically smallest switch endpoint, the live
+    backend's canonical choice (``tx`` leaves that switch, ``rx`` arrives
+    at it).  Links whose canonical interface is absent keep all samples.
+    """
+    if plan is None:
+        return list(samples)
+    canonical: dict[str, tuple[str, str]] = {}
+    for binding in plan.port_bindings:
+        current = canonical.get(binding.link_id)
+        if current is None or binding.switch_id < current[0]:
+            canonical[binding.link_id] = (binding.switch_id, binding.interface_name)
+    present = {(s.link_id, s.interface_name) for s in samples}
+    return [
+        s for s in samples
+        if s.link_id not in canonical
+        or (s.link_id, canonical[s.link_id][1]) not in present
+        or s.interface_name == canonical[s.link_id][1]
+    ]
+
+
 def _event_plan(workload: Mapping[str, Any], poll_interval_s: float):
     events: list[tuple[float, int, str, Any]] = []
     trial_duration = float(workload["trial_duration_s"])
@@ -914,6 +1223,7 @@ def run_experiment(
     clock: Callable[[], float] | None = None,
     sleeper: Callable[[float], None] | None = None,
     policy_engine: str | None = None,
+    wall_clock: Callable[[], float] | None = None,
 ) -> dict[str, Any]:
     """Execute one full trial and write artifacts, summary.json, manifest.json.
 
@@ -930,6 +1240,22 @@ def run_experiment(
     (decision log, poll log ``raw/controller_polls.jsonl``, coverage and
     flow-mod corroboration), recorded in ``policy_verification.json``.  A
     trial whose teardown is not clean is never verified.
+
+    M6A.1 capture wiring (contract 3.4): before the backend starts, the
+    capture plan (``layout_version`` ``m6a1``) and the ``before``
+    environment snapshot are written; at the trial origin ``t0`` the wall
+    and monotonic clocks are read together and the clock anchor is written
+    once (``t0`` is also the origin of the poll elapsed times, of the probe
+    phase assignment, and lies in the policy loop's monotonic clock domain);
+    at every poll the planned egress queues are sampled through the
+    backend's ``run_root_command``; the iperf3 server (receiver) JSON is
+    kept as ``raw/iperf3_server_<phase>_<flow>.json``; after teardown the
+    ``after`` environment snapshot is written.  A run that is not
+    ``live-mininet`` gets the synthetic fixture marker.  A failed qdisc
+    sample (``CaptureError``) does not stop the trial: it is recorded in
+    ``capture/capture_errors.jsonl`` and in the result's ``capture_errors``,
+    and such a capture is incomplete.  ``wall_clock`` defaults to the
+    clock's paired ``.wall`` reading when it has one, else ``time.time``.
     """
     external_engine = _check_routing_policy(routing_policy, policy_engine)
     if execution_mode not in metrics.EXECUTION_MODES:
@@ -962,8 +1288,13 @@ def run_experiment(
     route_plan_path.write_text(
         json.dumps(plan.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
+    if wall_clock is None:
+        wall_clock = getattr(clock, "wall", None) or time.time
     clock = clock if clock is not None else time.monotonic
     sleeper = sleeper if sleeper is not None else time.sleep
+    capture = _TrialCapture(output_dir, plan, backend, execution_mode=execution_mode,
+                            poll_interval_s=poll_interval_s, clock=clock)
+    capture.before_start()
     events_file = raw_dir / "controller_events.jsonl"
     ready_file = raw_dir / "controller_ready.json"
     ping_log_path = raw_dir / "ping.log"
@@ -998,8 +1329,10 @@ def run_experiment(
             **start_kwargs,
         )
         backend.wait_for_switches()
+        # The shared trial origin: both clocks read together, anchored once.
         t0 = clock()
-        t0_epoch = time.time()
+        t0_epoch = wall_clock()
+        capture.anchor(wall_time_s=t0_epoch, monotonic_s=t0)
 
         dst_ip = plan.hosts[ENDPOINT_DST].ip
         ping_proc = backend.start_host_process(
@@ -1007,6 +1340,8 @@ def run_experiment(
 
         client_procs: dict[tuple[str, str], Any] = {}
         server_procs: dict[tuple[str, str], Any] = {}
+        #: The flow each iperf3 server (receiver) serves, by (phase, port).
+        server_flows: dict[tuple[str, str], str] = {}
 
         with open(counters_path, "w", encoding="utf-8") as counters_fh:
             def wait_until(target_s: float) -> None:
@@ -1023,10 +1358,12 @@ def run_experiment(
                     for sample in backend.read_link_counters(elapsed_s):
                         counters_fh.write(json.dumps(sample.to_dict()) + "\n")
                     counters_fh.flush()
+                    capture.sample_queues(elapsed_s)
                 elif kind == "server_prepare":
                     phase_id = payload["phase_id"]
                     for flow in payload["flows"]:
                         skey = (phase_id, str(flow["dst_port"]))
+                        server_flows.setdefault(skey, flow["flow_id"])
                         if skey not in server_procs:
                             server_procs[skey] = backend.start_host_process(
                                 ENDPOINT_DST,
@@ -1036,6 +1373,7 @@ def run_experiment(
                     phase_id = payload["phase_id"]
                     for flow in payload["flows"]:
                         skey = (phase_id, str(flow["dst_port"]))
+                        server_flows.setdefault(skey, flow["flow_id"])
                         if skey not in server_procs:
                             server_procs[skey] = backend.start_host_process(
                                 ENDPOINT_DST,
@@ -1075,14 +1413,22 @@ def run_experiment(
                         })
                     for skey in [k for k in list(server_procs) if k[0] == phase_id]:
                         sproc = server_procs.pop(skey)
+                        server_result = None
                         try:
-                            sproc.wait(timeout_s=5.0)
+                            server_result = sproc.wait(timeout_s=5.0)
                         except subprocess.TimeoutExpired:
                             sproc.terminate()
                             try:
-                                sproc.wait(timeout_s=2.0)
+                                server_result = sproc.wait(timeout_s=2.0)
                             except subprocess.TimeoutExpired:
                                 sproc.kill()
+                        # M6A.1 decision 5: keep the receiver's own report.
+                        # An empty report is not written: the collector then
+                        # names the missing receiver report explicitly.
+                        if server_result is not None and server_result.stdout:
+                            (raw_dir / f"iperf3_server_{phase_id}_"
+                             f"{server_flows[skey]}.json").write_text(
+                                server_result.stdout, encoding="utf-8")
                 elif kind == "trial_end":
                     ping_proc.terminate()
                     try:
@@ -1093,6 +1439,7 @@ def run_experiment(
                     ping_log_path.write_text(ping_result.stdout, encoding="utf-8")
     finally:
         teardown_report = backend.stop()
+        capture.after_teardown()
 
     # -- Post-processing: parse artifacts into the summary -------------------
     phase_windows = [
@@ -1106,7 +1453,8 @@ def run_experiment(
         run_start_epoch_s=t0_epoch,
     )
     link_utilization = metrics.compute_link_utilization(
-        metrics.parse_link_counters_jsonl(counters_path), phase_windows)
+        _canonical_link_samples(metrics.parse_link_counters_jsonl(counters_path), plan),
+        phase_windows)
 
     phases_block: dict[str, dict[str, Any]] = {}
     for phase in workload["phases"]:
@@ -1249,6 +1597,9 @@ def run_experiment(
             json.dumps(verification, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         artifact_paths.append(verification_path)
     artifact_paths += [raw_dir / name for name in sorted(p.name for p in raw_dir.iterdir())]
+    # The M6A.1 capture/ files are NOT manifest artifacts: the M5B provenance
+    # audit resolves only top-level and raw/ paths, and the capture is
+    # collected and validated separately (mapleleaf.measurement_collection).
     manifest = build_manifest(
         experiment_id=experiment_id,
         run_id=run_id,
@@ -1286,6 +1637,7 @@ def run_experiment(
         "observed_schedule": observed,
         "policy_execution": policy_execution,
         "policy_verification": verification,
+        "capture_errors": list(capture.errors),
     }
 
 

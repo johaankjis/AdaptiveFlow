@@ -86,7 +86,9 @@ __all__ = [
     "build_controller_plan_document",
     "build_route_plan",
     "candidate_route_plans",
+    "check_environment_path",
     "check_root_command",
+    "check_version_probe",
     "canonical_link_interfaces",
     "check_teardown_hygiene",
     "find_name_conflicts",
@@ -758,6 +760,59 @@ def check_root_command(argv: Sequence[str]) -> tuple[str, ...]:
     return command
 
 
+#: The read-only version probes of the M6A.1 environment snapshot
+#: (``mapleleaf.capture_writer.write_environment_snapshot``): exactly these
+#: argument vectors and nothing else.  ``nproc`` gives the CPU count that
+#: selects the per-CPU governor files.
+VERSION_PROBE_COMMANDS: tuple[tuple[str, ...], ...] = (
+    ("iperf3", "--version"),
+    ("mn", "--version"),
+    ("nproc",),
+    ("osken-manager", "--version"),
+    ("ovs-vsctl", "--version"),
+    ("tc", "-V"),
+)
+#: Exact files the environment snapshot reads (plus the per-CPU governors).
+ENVIRONMENT_TEXT_PATHS: tuple[str, ...] = (
+    "/etc/os-release",
+    "/proc/loadavg",
+    "/proc/meminfo",
+    "/proc/version",
+)
+_GOVERNOR_PATH = re.compile(r"^/sys/devices/system/cpu/cpu(0|[1-9][0-9]{0,3})/cpufreq/scaling_governor$")
+
+
+def check_version_probe(argv: Sequence[str]) -> tuple[str, ...]:
+    """Allow-list of the read-only version-probe runner (M6A.1).
+
+    Separate from :func:`check_root_command` (``tc``/``ip`` only): the only
+    commands accepted are exactly :data:`VERSION_PROBE_COMMANDS`.  Returns
+    the command as a tuple; raises :class:`ValueError` otherwise.
+    """
+    if isinstance(argv, (str, bytes)) or not isinstance(argv, Sequence):
+        raise ValueError("version probe must be an argument sequence, not a string")
+    command = tuple(argv)
+    if command not in VERSION_PROBE_COMMANDS:
+        raise ValueError(
+            f"version probe {list(command)!r} is not allowed; only "
+            f"{[list(c) for c in VERSION_PROBE_COMMANDS]} may run"
+        )
+    return command
+
+
+def check_environment_path(path: str) -> str:
+    """Allow-list of the environment snapshot's file reads (M6A.1)."""
+    if not isinstance(path, str) or (
+        path not in ENVIRONMENT_TEXT_PATHS and _GOVERNOR_PATH.fullmatch(path) is None
+    ):
+        raise ValueError(f"environment path {path!r} is not an allowed snapshot file")
+    return path
+
+
+def _default_text_reader(path: str) -> str:
+    return Path(path).read_text(encoding="utf-8", errors="replace")
+
+
 def _default_command_runner(argv: Sequence[str], timeout_s: float) -> tuple[int, str, str]:
     proc = subprocess.run(
         list(argv),
@@ -793,6 +848,7 @@ class MininetBackend:
         sysfs_net_root: "str | os.PathLike[str]" = "/sys/class/net",
         command_runner: Callable[[Sequence[str], float], tuple[int, str, str]] | None = None,
         popen_factory: Callable[[str, Sequence[str]], Any] | None = None,
+        text_reader: Callable[[str], str] | None = None,
     ) -> None:
         self.osken_bin = osken_bin
         self.ready_timeout_s = ready_timeout_s
@@ -800,6 +856,7 @@ class MininetBackend:
         self.host_stop_timeout_s = host_stop_timeout_s
         self.sysfs_net_root = Path(sysfs_net_root)
         self._run = command_runner or _default_command_runner
+        self._read_text = text_reader or _default_text_reader
         self._popen_factory = popen_factory
         self._reset_state()
         self._last_report: TeardownReport | None = None
@@ -1109,6 +1166,35 @@ class MininetBackend:
             stdout=_decode(out), stderr=_decode(err),
             started_s=started, ended_s=time.monotonic(),
         )
+
+    def run_version_probe(
+        self, argv: Sequence[str], *, timeout_s: float
+    ) -> HostCommandResult:
+        """Run one read-only version probe (M6A.1 environment snapshot).
+
+        Only the exact argument vectors of :data:`VERSION_PROBE_COMMANDS`
+        run (``ValueError`` otherwise, before anything runs); they go
+        through the injected ``command_runner``.  A timeout is return code
+        124 and a program that is not installed is 127: the snapshot then
+        records the field as unreadable with that reason.
+        """
+        command = check_version_probe(argv)
+        started = time.monotonic()
+        try:
+            rc, out, err = self._run(list(command), float(timeout_s))
+        except subprocess.TimeoutExpired:
+            rc, out, err = 124, "", f"[mapleleaf] timed out after {timeout_s}s\n"
+        except OSError as exc:
+            rc, out, err = 127, "", f"[mapleleaf] {type(exc).__name__}: {exc}\n"
+        return HostCommandResult(
+            host_id="root", command=command, returncode=int(rc),
+            stdout=_decode(out), stderr=_decode(err),
+            started_s=started, ended_s=time.monotonic(),
+        )
+
+    def read_environment_text(self, path: str) -> str:
+        """Read one allowed ``/proc``, ``/sys`` or ``/etc/os-release`` file."""
+        return self._read_text(check_environment_path(path))
 
     def start_host_process(
         self,

@@ -271,6 +271,15 @@ class StubAppStartupTest(unittest.TestCase):
         with mock.patch.object(self.mod, "is_listening", lambda host, port: True):
             self.hub.spawned[0]()
 
+    def _connect_all_switches(self):
+        # M6A.1 phase 2b (manager-authorised): the policy loop now starts
+        # polling only after every planned switch has connected (controller
+        # startup-race fix), so these loop tests connect the switches first.
+        for dpid in self.app.engine.dpids():
+            self.app.switch_features_handler(
+                types.SimpleNamespace(msg=types.SimpleNamespace(datapath=_SwapDatapath(dpid)))
+            )
+
     def _run_poll(self, iterations, counter_for):
         """Run the reactive poll loop for ``iterations`` with fake sysfs."""
         tick = {"i": 0, "t": 0.0}
@@ -317,6 +326,7 @@ class StubAppStartupTest(unittest.TestCase):
         self.assertTrue(self.app._candidate_rules)
         self._announce_ready()
         self.assertEqual(self._event_types()[EVENT_CONTROLLER_READY], 1)
+        self._connect_all_switches()
         with self.assertRaises(_Stop):
             self._run_poll(3, lambda name, i: i * 1000)  # idle links
         self.assertNotIn(EVENT_REACTIVE_LOOP_ERROR, self._event_types())
@@ -324,12 +334,17 @@ class StubAppStartupTest(unittest.TestCase):
 
     def test_reactive_missing_telemetry_is_an_error_event_not_execution(self):
         self._boot(ROUTING_POLICY_REACTIVE)
+        self._connect_all_switches()
         with self.assertRaises(self.mod.ControllerPlanError) as ctx:
             self._run_poll(3, lambda name, i: None)  # no switch interfaces
         self.assertTrue(str(ctx.exception).startswith(MISSING_TELEMETRY_PREFIX))
         types_seen = self._event_types()
         self.assertEqual(types_seen[EVENT_REACTIVE_LOOP_ERROR], 1)
-        self.assertNotIn(EVENT_FLOW_MOD_INSTALL, types_seen)
+        # M6A.1 phase 2b: the switches are connected first (their initial
+        # rules are flow_mod_install events); no ROUTE change was installed.
+        events = [json.loads(line) for line in self.events.read_text(encoding="utf-8").splitlines()]
+        self.assertFalse([e for e in events if e["event_type"] == EVENT_FLOW_MOD_INSTALL
+                          and "route" in e["detail"]])
         self.assertFalse(self.decisions.exists())
 
     def test_reactive_congestion_swaps_rules_on_the_right_switches(self):
@@ -522,8 +537,12 @@ class StartupScriptSubprocessTest(unittest.TestCase):
                 startup.LOOP_NOT_APPLICABLE,
             )
             reactive = by_policy["reactive"]
+            # M6A.1 phase 2b (manager-authorised startup-race fix): no switch
+            # connects in this startup-only check, so the policy loop waits
+            # (bounded, 15 s) for the planned switches instead of polling
+            # missing interfaces; within the 2 s hold no loop error occurs.
             self.assertEqual(
-                reactive["reactive_loop"]["status"], startup.LOOP_HALTED_MISSING_TELEMETRY
+                reactive["reactive_loop"]["status"], startup.LOOP_NO_ERROR_OBSERVED
             )
             self.assertIs(reactive["reactive_execution_verified"], False)
             self.assertNotIn(EVENT_FLOW_MOD_INSTALL, reactive["event_types"])
