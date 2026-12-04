@@ -47,6 +47,7 @@ live run by itself.
 
 from __future__ import annotations
 
+import functools
 import importlib.util
 import json
 import os
@@ -55,7 +56,6 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from mapleleaf import capture_writer
 from mapleleaf.decision_log import read_decision_log
 from mapleleaf.emulation_contracts import (
     ENV_ROUTING_POLICY,
@@ -65,7 +65,7 @@ from mapleleaf.emulation_contracts import (
 from mapleleaf.manifest import read_manifest
 from mapleleaf.measurement_collection import collect_capture
 from mapleleaf.policy_loop import read_poll_log
-from mapleleaf.runner import probe_git_state
+from mapleleaf.runner import probe_git_state, write_environment_snapshot_for
 
 from .m4c import PROTOCOL, arm_order
 
@@ -80,6 +80,8 @@ __all__ = [
     "TOPOLOGIES",
     "block_exit_code",
     "check_block_request",
+    "check_purpose",
+    "purpose_note",
     "default_trial_runner",
     "run_block",
 ]
@@ -145,10 +147,24 @@ def check_block_request(
     *, seed: int, topology: str, mode: str, purpose: str, authorized_by: str | None
 ) -> None:
     """Purpose gating (contract decision 4); raises :class:`BlockRefusal`."""
-    if purpose not in PURPOSES:
-        raise BlockRefusal(f"purpose must be one of {list(PURPOSES)}, got {purpose!r}")
     if topology not in TOPOLOGIES:
         raise BlockRefusal(f"topology must be one of {sorted(TOPOLOGIES)}, got {topology!r}")
+    check_purpose(seed=seed, mode=mode, purpose=purpose, authorized_by=authorized_by)
+
+
+def check_purpose(*, seed: int, mode: str, purpose: str, authorized_by: str | None) -> None:
+    """The shared purpose and seed gate (contract decision 4).
+
+    Used by the block runner, the session runner and
+    ``scripts/run_m6a_trial.py`` alike; raises :class:`BlockRefusal`:
+
+    * ``non-pilot-validation`` accepts only seeds outside 3001-3040, in
+      either mode;
+    * ``pilot`` and ``formal`` accept only protocol seeds 3001-3040, only
+      with ``mode == "live"`` and a non-empty ``authorized_by``.
+    """
+    if purpose not in PURPOSES:
+        raise BlockRefusal(f"purpose must be one of {list(PURPOSES)}, got {purpose!r}")
     if mode not in MODES:
         raise BlockRefusal(f"mode must be one of {list(MODES)}, got {mode!r}")
     if isinstance(seed, bool) or not isinstance(seed, int):
@@ -190,21 +206,36 @@ def _trial_script() -> Any:
     return _trial_module
 
 
+def purpose_note(purpose: str, authorized_by: str | None) -> str:
+    """The purpose stamp of a trial's manifest notes and report."""
+    note = f"m6a1 purpose: {purpose}"
+    if authorized_by:
+        note += f"; authorized by: {authorized_by}"
+    return note
+
+
 def default_trial_runner(
-    arm: str, run_dir: Path, *, seed: int, topology_path: Path, mode: str, git_commit: str
+    arm: str, run_dir: Path, *, seed: int, topology_path: Path, mode: str, git_commit: str,
+    purpose: str = PURPOSE_NON_PILOT, authorized_by: str | None = None,
 ) -> "tuple[dict[str, Any], Any]":
     """Run one trial (``arm`` is the runner policy ID) through the trial
     script's runner call.
 
     Offline: the offline mock backend on a fresh virtual clock (the script's
     own offline set-up).  Live: :class:`mapleleaf.mininet_adapter.MininetBackend`
-    on the real clocks (needs root on the Ubuntu emulation host).
+    on the real clocks (needs root on the Ubuntu emulation host).  The
+    purpose gate is checked again here (it raises :class:`BlockRefusal`),
+    and the purpose is stamped into the trial's manifest notes.
     """
     from mapleleaf.runner import OfflineMockBackend, run_experiment
 
+    check_purpose(seed=seed, mode=mode, purpose=purpose, authorized_by=authorized_by)
     script = _trial_script()
     argv = ["--arm", arm, "--seed", str(seed), "--topology", str(topology_path),
-            "--output-dir", str(run_dir), "--mode", mode, "--git-commit", git_commit]
+            "--output-dir", str(run_dir), "--mode", mode, "--git-commit", git_commit,
+            "--purpose", purpose]
+    if authorized_by is not None:
+        argv += ["--authorized-by", authorized_by]
     try:
         args = script.build_parser().parse_args(argv)
     except SystemExit as exit_:
@@ -334,7 +365,9 @@ def run_block(
     if not _COMMIT_RE.fullmatch(commit):
         raise BlockRefusal(f"cannot determine a valid git commit (got {commit!r}); "
                            "pass --git-commit")
-    trial_runner = trial_runner or default_trial_runner
+    if trial_runner is None:
+        trial_runner = functools.partial(default_trial_runner, purpose=purpose,
+                                         authorized_by=authorized_by)
     environment = environment if environment is not None else _default_environment(mode)
     if sleeper is None:
         sleeper = time.sleep if mode == "live" else _virtual_sleep
@@ -373,10 +406,7 @@ def run_block(
     }
 
     def snapshot(stage: str) -> None:
-        path = capture_writer.write_environment_snapshot(
-            output_dir, stage,
-            run_root_command=getattr(environment, "run_version_probe"),
-            read_text=getattr(environment, "read_environment_text"))
+        path = write_environment_snapshot_for(output_dir, stage, environment)
         log["environment"][stage] = str(path.relative_to(output_dir))
 
     snapshot("before")

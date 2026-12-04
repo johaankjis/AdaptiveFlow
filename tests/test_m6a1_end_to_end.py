@@ -112,7 +112,9 @@ TRANSITION_REASON = re.compile(
     r"|incomplete: transition swap-\d+ has no probe delivery bracket .*)$")
 
 
-def run_cli(out, arm, topology="diamond-v1", *, seed=SEED, backend_factory=None):
+def run_cli(out, arm, topology="diamond-v1", *, seed=VALIDATION_SEED, backend_factory=None):
+    # Review finding 6: the trial script's default purpose
+    # (non-pilot-validation) refuses protocol seeds 3001-3040.
     stdout = io.StringIO()
     with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(io.StringIO()):
         code = trial_script.main(
@@ -921,7 +923,10 @@ class StartupRaceTest(unittest.TestCase):
         clock, connected = self._drive(app, connect_after=5)
         polls = read_poll_log(app.polls)
         self.assertEqual(len(polls), 4)
-        self.assertGreater(polls[0]["monotonic_s"], connected[0])
+        # M6A.1 review finding 3: the warm-up poll runs at loop entry, i.e.
+        # right when the wait sees every switch (never before).
+        self.assertGreaterEqual(polls[0]["monotonic_s"], connected[0])
+        self.assertEqual(polls[1]["monotonic_s"] - polls[0]["monotonic_s"], 0.5)
         self.assertFalse([e for e in self._events(app)
                           if e["event_type"].endswith("loop_error")])
 

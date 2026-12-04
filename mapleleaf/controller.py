@@ -1039,16 +1039,33 @@ else:
             loop = self._engine_loop
             error_event = loop_error_event_type(config)
 
-            def _poll() -> None:  # pragma: no cover - live-only polling loop
-                # M6A.1 phase 2b: never poll before every planned switch has
-                # connected (startup race); refuse after a bounded wait.
-                if not self._await_planned_switches(error_event):
-                    return
-                while True:
-                    _hub.sleep(self.REACTIVE_POLL_S)
-                    run_policy_poll(loop, self.event_log, error_event=error_event)
+            def _poll() -> None:  # the live poll greenlet
+                self._run_policy_polls(loop, error_event)
 
             _hub.spawn(_poll)
+
+        def _run_policy_polls(self, loop, error_event: str, *, max_polls=None) -> None:
+            """The live poll greenlet (M6A.1 review finding 3).
+
+            Never polls before every planned switch has connected (the
+            startup race; refuses after a bounded wait).  Then the warm-up
+            poll runs IMMEDIATELY and later polls follow on the fixed
+            ``REACTIVE_POLL_S`` grid of
+            :func:`mapleleaf.policy_loop.run_poll_schedule`, so the first
+            decision lands one interval after loop entry (see that
+            function for the exact relation to the runner's ``t0``).  A
+            failed poll is reported as an event and ends the greenlet.
+            ``max_polls`` bounds the polls (tests only).
+            """
+            from mapleleaf.policy_loop import run_poll_schedule
+
+            if not self._await_planned_switches(error_event):
+                return
+            run_poll_schedule(
+                lambda: run_policy_poll(loop, self.event_log, error_event=error_event),
+                sleep=_hub.sleep, monotonic=time.monotonic,
+                interval_s=self.REACTIVE_POLL_S, max_polls=max_polls,
+            )
 
         def _await_planned_switches(self, error_event: str) -> bool:
             """Wait (bounded) for switch features from every planned DPID.
@@ -1060,12 +1077,16 @@ else:
             missing interface after the switches connected is still a hard
             telemetry error of the first poll.
             """
-            from mapleleaf.policy_loop import SWITCH_WAIT_TIMEOUT_S, wait_for_planned_switches
+            from mapleleaf.policy_loop import (
+                SWITCH_WAIT_POLL_S,
+                SWITCH_WAIT_TIMEOUT_S,
+                wait_for_planned_switches,
+            )
 
             missing = wait_for_planned_switches(
                 self.engine.dpids(), lambda: tuple(self._installed),
                 sleep=_hub.sleep, monotonic=time.monotonic,
-                timeout_s=SWITCH_WAIT_TIMEOUT_S, poll_s=self.READY_POLL_S,
+                timeout_s=SWITCH_WAIT_TIMEOUT_S, poll_s=SWITCH_WAIT_POLL_S,
             )
             if not missing:
                 return True

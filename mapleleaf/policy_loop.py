@@ -52,8 +52,11 @@ from mapleleaf.reactive_execution import write_decision_log
 
 __all__ = [
     "COUNTER_FIELDS",
+    "COLLECTOR_POLL_GAP_FACTOR",
     "DYNAMIC_VERIFICATION_SCHEMA",
     "ENGINE_SPEC_PATTERN",
+    "FIRST_DECISION_TOLERANCE_INTERVALS",
+    "NON_ROUTE_RULE_KINDS",
     "LOOP_ERROR_EVENT_TYPES",
     "MISSING_TELEMETRY_PREFIX",
     "POLL_SCHEMA",
@@ -75,7 +78,11 @@ __all__ = [
     "read_poll_log",
     "read_sysfs_snapshot",
     "resolve_policy_configuration",
+    "SWITCH_WAIT_POLL_S",
     "SWITCH_WAIT_TIMEOUT_S",
+    "in_trial_route_flow_mods",
+    "route_carrying_flow_mods",
+    "run_poll_schedule",
     "snapshot_interfaces",
     "validate_snapshot",
     "verify_dynamic_execution",
@@ -107,6 +114,19 @@ LOOP_ERROR_EVENT_TYPES = ("reactive_loop_error", "policy_loop_error", "policy_co
 
 DYNAMIC_VERIFICATION_SCHEMA = "mapleleaf.dynamic-verification-v1"
 _ROUTE_EVENT_TYPES = ("flow_mod_install", "flow_mod_remove")
+#: Flow-mod rule kinds that carry no route (amendment 5.1(3): table-miss
+#: rules are excluded from the route-carrying flow-mods).
+NON_ROUTE_RULE_KINDS = ("table_miss_drop",)
+#: The first decided poll may lie at most this many nominal intervals after
+#: the first post-warm-up poll's nominal time (contract decision 2:
+#: "tolerance one interval"); see :func:`verify_dynamic_execution`.
+FIRST_DECISION_TOLERANCE_INTERVALS = 1
+#: The M6A.1 collector's poll-gap factor
+#: (``mapleleaf.measurement_collection.POLL_GAP_FACTOR``): an actual poll
+#: interval above this many nominal intervals blocks capture readiness.
+#: Repeated here (the collector is not imported) for the verification's
+#: diagnostics; a test pins the two values together.
+COLLECTOR_POLL_GAP_FACTOR = 1.5
 _EPS = 1e-9
 
 
@@ -219,6 +239,9 @@ def snapshot_interfaces(plan: RoutePlan) -> tuple[str, ...]:
 #: Bound on the live policy loop's wait for every planned switch to connect
 #: before its first poll (M6A.1 phase 2b: the controller startup race).
 SWITCH_WAIT_TIMEOUT_S = 15.0
+#: How often that wait re-checks the connected switches (seconds).  It bounds
+#: how long after the last switch connects the loop is entered (below).
+SWITCH_WAIT_POLL_S = 0.1
 
 
 def wait_for_planned_switches(
@@ -250,6 +273,71 @@ def wait_for_planned_switches(
             return ()
         if monotonic() >= deadline:
             return tuple(missing)
+
+
+def run_poll_schedule(
+    poll: Callable[[], Any],
+    *,
+    sleep: Callable[[float], Any],
+    monotonic: Callable[[], float],
+    interval_s: float = DEFAULT_CONTROLLER_POLL_INTERVAL_S,
+    max_polls: "int | None" = None,
+) -> int:
+    """Run ``poll`` on a fixed grid starting AT loop entry (M6A.1 review finding 3).
+
+    Poll 0 (the engine's warm-up) runs immediately when the loop is entered,
+    at monotonic time ``L``; poll ``k`` runs at the first grid time
+    ``L + j * interval_s`` (``j >= k``) not yet in the past.  The schedule is
+    deadline-based, so the time a poll takes does not accumulate as drift.
+    After an overrun the next poll runs at once, late, as the latest grid
+    slot already due, and the grid then resumes; earlier missed slots are
+    skipped (never run back to back), so a stall shows as one long interval
+    in the poll log.  ``sleep`` is called before every poll after the
+    first (with 0 when late) so a cooperative hub always gets control
+    back between polls.  An exception
+    from ``poll`` ends the schedule and propagates.  ``max_polls`` bounds
+    the number of polls (tests); ``None`` runs until ``poll`` raises.
+    Returns the number of polls run.
+
+    **Timing relation of a live trial** (``I = interval_s``, 0.5 s):
+
+    * ``C``: the controller has handled the features reply of the LAST
+      planned switch (its rules are sent, its barrier requested);
+    * ``L``: :func:`wait_for_planned_switches` re-checks every
+      :data:`SWITCH_WAIT_POLL_S`, so the loop is entered at
+      ``C <= L <= C + SWITCH_WAIT_POLL_S`` (plus scheduling latency);
+      the warm-up poll is at ``L`` and the first decision at ``L + I``;
+    * ``t0``: the runner's ``wait_for_switches`` returns once every planned
+      switch has BOTH a ``switch_connected`` and a ``barrier_reply`` event
+      (the barrier reply follows the features handling), and ``t0`` is read
+      right after it, so ``t0 >= C``.
+
+    Hence the first decision lies at ``L + I - t0 <= I + SWITCH_WAIT_POLL_S``
+    (+ scheduling jitter) after ``t0`` -- at most 0.6 s -- and may precede
+    ``t0`` when the runner is slow.  Previously the loop slept one interval
+    before its warm-up poll, putting the first decision at ``C + 2I``,
+    i.e. on the verifier's bound with no margin.
+    """
+    interval = float(interval_s)
+    if not interval > 0:
+        raise ValueError(f"poll interval must be positive, got {interval_s!r}")
+    start = float(monotonic())
+    count = 0
+    slot = 0
+    while max_polls is None or count < max_polls:
+        if count:
+            slot += 1
+            delay = start + slot * interval - float(monotonic())
+            if delay < -_EPS:
+                # Overran: run now, late, as the latest slot already due;
+                # earlier missed slots are skipped, never run back to back.
+                slot += int(-delay // interval)
+            # Always yield, even when late: the controller's greenlets
+            # (OpenFlow handlers) must run between polls.
+            sleep(max(0.0, delay))
+        poll()
+        count += 1
+    return count
 
 
 # ---------------------------------------------------------------------------
@@ -647,7 +735,62 @@ def read_poll_log(path: "str | os.PathLike[str]") -> list[dict[str, Any]]:
 
 
 def _event_value(event: Any, key: str) -> Any:
-    return event.get(key) if isinstance(event, Mapping) else getattr(event, key)
+    return event.get(key) if isinstance(event, Mapping) else getattr(event, key, None)
+
+
+def route_carrying_flow_mods(controller_events: Iterable[Any]) -> list[dict[str, Any]]:
+    """Every route-carrying flow-mod event, in log order (amendment 5.1(3)).
+
+    A ``flow_mod_install`` or ``flow_mod_remove`` event is route-carrying
+    unless its ``detail.kind`` is a non-route rule
+    (:data:`NON_ROUTE_RULE_KINDS`, the table-miss rule).  Each entry has
+    ``monotonic_s``, ``order`` (position among all events: the tie-break
+    when two events share a timestamp), ``event_type``, ``route`` (a tuple,
+    or ``None`` when the event names no route, as the static plan's initial
+    rules do) and ``switch_id``.
+    """
+    mods: list[dict[str, Any]] = []
+    for order, event in enumerate(controller_events):
+        kind = _event_value(event, "event_type")
+        if kind not in _ROUTE_EVENT_TYPES:
+            continue
+        detail = _event_value(event, "detail")
+        detail = detail if isinstance(detail, Mapping) else {}
+        if detail.get("kind") in NON_ROUTE_RULE_KINDS:
+            continue
+        route = detail.get("route")
+        mods.append({
+            "monotonic_s": float(_event_value(event, "monotonic_s")),
+            "order": order,
+            "event_type": kind,
+            "route": tuple(route) if isinstance(route, (list, tuple)) else None,
+            "switch_id": _event_value(event, "switch_id"),
+        })
+    return mods
+
+
+def in_trial_route_flow_mods(
+    controller_events: Iterable[Any], *, trial_start_monotonic_s: float, trial_duration_s: float,
+) -> list[dict[str, Any]]:
+    """The route-carrying flow-mods strictly inside the trial (amendment 5.1(3)).
+
+    Elapsed monotonic time ``e - t0`` in ``(0, trial_duration_s)``: initial
+    setup rules (``<= 0``) and teardown rules (``>= trial_duration_s``) are
+    excluded, and so is the table-miss rule.  The conventional arm's
+    verification and its ``static_route_retained`` use this count, so a
+    teardown removal can never fail the conventional arm.
+    """
+    t0 = float(trial_start_monotonic_s)
+    duration = float(trial_duration_s)
+    return [m for m in route_carrying_flow_mods(controller_events)
+            if 0.0 < m["monotonic_s"] - t0 < duration]
+
+
+def _route_switches(route: Sequence[str], switch_ids: "set[str] | None") -> list[str]:
+    """The switches on ``route``: plan switches, or the interior nodes."""
+    if switch_ids is not None:
+        return [node for node in route if node in switch_ids]
+    return list(route[1:-1])
 
 
 def verify_dynamic_execution(
@@ -659,13 +802,15 @@ def verify_dynamic_execution(
     trial_start_monotonic_s: float,
     trial_duration_s: float,
     controller_policy_id: "str | None" = None,
+    planned_interfaces: "Sequence[str] | None" = None,
+    switch_ids: "Iterable[str] | None" = None,
 ) -> dict[str, Any]:
-    """Verify one dynamic-arm trial (contract decision 2).
+    """Verify one dynamic-arm trial (contract decision 2, M6A.1 review finding 5).
 
     Times are monotonic seconds on the controller's clock; ``t0`` is
-    ``trial_start_monotonic_s``, ``E = t0 + trial_duration_s`` the trial end
-    and ``I`` the poll log's ``nominal_interval_s``.  The trial is verified
-    when every rule holds:
+    ``trial_start_monotonic_s``, ``D`` the trial duration, ``E = t0 + D``
+    the trial end and ``I`` the poll log's ``nominal_interval_s``.  The
+    trial is verified when every rule holds:
 
     1. **Decision log**: present, every line a valid
        ``mapleleaf.decision-log-v1`` record, at least one record, records in
@@ -674,37 +819,71 @@ def verify_dynamic_execution(
        line names ``policy_id``; ``poll_index`` runs 0, 1, 2, ...; one
        ``nominal_interval_s`` throughout.  The ``decided`` poll lines and the
        decision records match one-to-one, in order, with equal
-       ``monotonic_s``.
+       ``monotonic_s``.  Every ``warm-up`` and ``decided`` poll read a
+       non-empty ``interfaces_read`` that contains every interface of
+       ``planned_interfaces`` (every port binding; when given).
     3. **No failure inside the trial**: no ``error`` poll line and no
        policy-loop error controller event (:data:`LOOP_ERROR_EVENT_TYPES`) at
        or before ``E`` (an error line without a time counts as inside).
-       Errors after ``E`` are the teardown telemetry exception (the backend
-       removes the switch interfaces before it stops the controller) and are
-       reported as notes only.
-    4. **Coverage**: the first ``decided`` poll ``W`` is at most ``t0 + 2I``
-       (warm-up plus one interval of tolerance).  With ``S = max(W, t0)``, take
-       the last record at or before ``S``, every record in ``(S, E]``, then
-       ``E``: each consecutive gap is at most ``2I`` (one record per poll
-       interval, tolerance one interval).  So the trial is covered from its
-       start to its end.
-    5. **Switch corroboration** over in-trial switches, i.e. ``switch-route``
-       records with ``0 < m - t0 < D``, and route-carrying flow-mods, i.e.
-       ``flow_mod_install``/``flow_mod_remove`` events whose ``detail`` has a
-       ``route``, with ``0 < e - t0 < D``.  Zero in-trial switches requires
-       zero route-carrying flow-mods.  Otherwise, for switch ``i`` at ``m_i``
-       with window ``[m_i, m_{i+1})`` (the next in-trial switch, or ``E``),
-       the window holds at least one remove whose route is the record's
-       ``previous_route`` and at least one install whose route is its
-       ``route``; and every route-carrying flow-mod lies in some switch's
-       window (no unexplained route change).
+       Errors after ``E`` are reported as notes only (the live backend now
+       stops the controller before Mininet, so none is expected).
+    4. **Coverage**: the first ``decided`` poll ``W`` is at most
+       ``t0 + I + FIRST_DECISION_TOLERANCE_INTERVALS * I = t0 + 2I`` (the
+       first post-warm-up poll's nominal time ``t0 + I`` plus one interval
+       of tolerance).  With the live timing of :func:`run_poll_schedule`
+       the first decision is at most ``I + SWITCH_WAIT_POLL_S`` (0.6 s)
+       after ``t0``, so the bound leaves a documented jitter margin of
+       ``I - SWITCH_WAIT_POLL_S`` (0.4 s); both are recorded in
+       ``coverage``.  With ``S = max(W, t0)``, take the last record at or
+       before ``S``, every record in ``(S, E]``, then ``E``: each
+       consecutive gap is at most ``2I`` (one record per poll interval,
+       tolerance one interval).
+    5. **Route changes and their corroboration.**  ``route_change_count``
+       counts only the ``switch-route`` records strictly inside the trial
+       (``0 < m - t0 < D``); others are reported as
+       ``out_of_trial_switch_count`` (a diagnostic).  Route-carrying
+       flow-mods are those of :func:`route_carrying_flow_mods`;
+       ``route_flow_mod_count`` counts those with ``0 < e - t0 < D``.
+       Zero in-trial switches require zero in-trial route-carrying
+       flow-mods.  Otherwise switch ``i`` at ``m_i`` owns the window
+       ``[m_i, min(n_i, E + I))``, ``n_i`` the next decision record of any
+       action -- its rule application may complete up to the next
+       decision, and at most one nominal interval after the trial end --
+       and inside it:
+
+       * at least one remove of the record's ``previous_route`` and at
+         least one install of its ``route``;
+       * installs on EVERY switch of the new route and removes on every
+         switch of the previous route (``switch_ids``: the plan's
+         switches; default the routes' interior nodes);
+       * per switch, every remove precedes every install (by monotonic
+         time, then log order);
+
+       and every in-trial route-carrying flow-mod lies in some switch's
+       window (no unexplained route change).  Flow-mods in ``[E, E + I)``
+       outside every window are reported as a diagnostic.
     6. **Controller configuration**: when the backend reports the policy it
        configured the controller with, it is ``policy_id``.
+
+    **Poll gaps (finding 5(d)).**  The verifier keeps contract decision 2's
+    coverage tolerance (record gaps up to ``2I``); the M6A.1 collector
+    blocks capture readiness on any poll interval above
+    :data:`COLLECTOR_POLL_GAP_FACTOR` ``* I`` (1.5I).  The two answer
+    different questions -- did the policy execute over the whole trial
+    (verification) versus is the telemetry of decision quality
+    (readiness) -- and a trial between the two thresholds is
+    execution-verified but capture-blocked, which excludes it under
+    amendment 4.1 either way.  So no trial with a gap above 1.5I can enter
+    an analysis.  The poll intervals are reported in ``poll_intervals``
+    (maximum, and the number above 1.5I) with a note naming the collector
+    consequence.
     """
     reasons: list[str] = []
     notes: list[str] = []
     t0 = float(trial_start_monotonic_s)
     duration = float(trial_duration_s)
     end = t0 + duration
+    switch_set = None if switch_ids is None else {str(s) for s in switch_ids}
     result: dict[str, Any] = {
         "schema": DYNAMIC_VERIFICATION_SCHEMA,
         "policy_id": policy_id,
@@ -713,7 +892,9 @@ def verify_dynamic_execution(
         "decision_record_count": 0,
         "route_change_count": 0,
         "in_trial_switch_count": 0,
+        "out_of_trial_switch_count": 0,
         "route_flow_mod_count": 0,
+        "post_trial_route_flow_mod_count": 0,
         "poll_count": 0,
         "nominal_interval_s": None,
         "controller_policy_id": controller_policy_id,
@@ -744,7 +925,6 @@ def verify_dynamic_execution(
     if any(b < a for a, b in zip(times, times[1:])):
         reasons.append("decision records are not in monotonic order")
     result["decision_record_count"] = len(records)
-    result["route_change_count"] = sum(r["action"] == "switch-route" for r in records)
 
     polls: list[dict[str, Any]] = []
     poll_path = Path(poll_log_path)
@@ -760,6 +940,9 @@ def verify_dynamic_execution(
                 reasons.append("controller poll log has no polls")
     result["poll_count"] = len(polls)
     interval = None
+    poll_intervals: dict[str, Any] = {
+        "max_interval_s": None, "collector_gap_factor": COLLECTOR_POLL_GAP_FACTOR,
+        "collector_gap_threshold_s": None, "intervals_over_collector_threshold": 0}
     if polls:
         foreign_polls = sorted({p["policy_id"] for p in polls if p["policy_id"] != policy_id})
         if foreign_polls:
@@ -786,6 +969,35 @@ def verify_dynamic_execution(
             else:
                 notes.append(f"error poll {poll['poll_index']} after the trial end "
                              f"(+{when - t0:.3f} s): teardown")
+        planned = None if planned_interfaces is None else sorted(set(planned_interfaces))
+        for poll in polls:
+            if poll["status"] == POLL_STATUS_ERROR:
+                continue
+            read = poll["interfaces_read"]
+            if not read:
+                reasons.append(f"{poll['status']} poll {poll['poll_index']} read no interface")
+                break
+            if planned is not None:
+                missing = sorted(set(planned) - set(map(str, read)))
+                if missing:
+                    reasons.append(
+                        f"{poll['status']} poll {poll['poll_index']} did not read the "
+                        f"planned interface(s) {missing}")
+                    break
+        stamps = [float(p["monotonic_s"]) for p in polls if _number(p["monotonic_s"])]
+        gaps = [b - a for a, b in zip(stamps, stamps[1:])]
+        threshold = COLLECTOR_POLL_GAP_FACTOR * interval
+        poll_intervals["collector_gap_threshold_s"] = threshold
+        if gaps:
+            poll_intervals["max_interval_s"] = max(gaps)
+            over = sum(1 for gap in gaps if gap > threshold + _EPS)
+            poll_intervals["intervals_over_collector_threshold"] = over
+            if over:
+                notes.append(
+                    f"{over} poll interval(s) exceed {COLLECTOR_POLL_GAP_FACTOR}x the nominal "
+                    f"interval ({threshold:.3f} s; max {max(gaps):.3f} s): within the "
+                    "coverage tolerance, but the M6A.1 collector blocks this capture")
+    result["poll_intervals"] = poll_intervals
 
     events = list(controller_events)
     for event in events:
@@ -801,17 +1013,26 @@ def verify_dynamic_execution(
                          f"(+{when - t0:.3f} s): {message}")
 
     # -- coverage ------------------------------------------------------------
-    coverage: dict[str, Any] = {"first_decided_monotonic_s": None, "max_gap_s": None,
-                                "allowed_gap_s": None}
+    coverage: dict[str, Any] = {
+        "first_decided_monotonic_s": None, "max_gap_s": None, "allowed_gap_s": None,
+        "first_decision_bound_s": None, "expected_first_decision_max_s": None,
+        "first_decision_jitter_margin_s": None}
     if records and interval is not None:
         allowed = 2.0 * interval
-        coverage["allowed_gap_s"] = allowed
+        bound = interval + FIRST_DECISION_TOLERANCE_INTERVALS * interval
+        expected = interval + SWITCH_WAIT_POLL_S
+        coverage.update({
+            "allowed_gap_s": allowed,
+            "first_decision_bound_s": bound,
+            "expected_first_decision_max_s": expected,
+            "first_decision_jitter_margin_s": bound - expected,
+        })
         first = times[0]
         coverage["first_decided_monotonic_s"] = first
-        if first > t0 + allowed + _EPS:
+        if first > t0 + bound + _EPS:
             reasons.append(
                 f"first decision at +{first - t0:.3f} s is later than the first "
-                f"post-warm-up poll allows (+{allowed:.3f} s)"
+                f"post-warm-up poll allows (+{bound:.3f} s)"
             )
         start = max(first, t0)
         anchor = max(t for t in times if t <= start + _EPS)
@@ -826,49 +1047,77 @@ def verify_dynamic_execution(
             )
     result["coverage"] = coverage
 
-    # -- switch corroboration ------------------------------------------------
-    switches = [r for r in records if r["action"] == "switch-route"
-                and 0.0 < float(r["monotonic_s"]) - t0 < duration]
-    route_mods = []
-    for event in events:
-        kind = _event_value(event, "event_type")
-        detail = _event_value(event, "detail") or {}
-        if kind not in _ROUTE_EVENT_TYPES or not isinstance(detail, Mapping):
-            continue
-        if "route" not in detail:
-            continue
-        when = float(_event_value(event, "monotonic_s"))
-        if 0.0 < when - t0 < duration:
-            route_mods.append((when, kind, tuple(detail["route"])))
+    # -- route changes and their corroboration -------------------------------
+    all_switches = [r for r in records if r["action"] == "switch-route"]
+    switches = [r for r in all_switches if 0.0 < float(r["monotonic_s"]) - t0 < duration]
+    result["route_change_count"] = len(switches)
     result["in_trial_switch_count"] = len(switches)
-    result["route_flow_mod_count"] = len(route_mods)
+    result["out_of_trial_switch_count"] = len(all_switches) - len(switches)
+    if len(all_switches) != len(switches):
+        notes.append(f"{len(all_switches) - len(switches)} switch-route record(s) outside "
+                     "(t0, t0 + trial_duration_s) are not route changes of the trial")
+    grace_end = end + (interval if interval is not None else DEFAULT_CONTROLLER_POLL_INTERVAL_S)
+    mods = [m for m in route_carrying_flow_mods(events)
+            if 0.0 < m["monotonic_s"] - t0 and m["monotonic_s"] < grace_end]
+    in_trial = [n for n, m in enumerate(mods) if m["monotonic_s"] - t0 < duration]
+    result["route_flow_mod_count"] = len(in_trial)
     explained: set[int] = set()
     if not switches:
-        if route_mods:
+        if in_trial:
             reasons.append(
-                f"{len(route_mods)} mid-trial route flow-mod(s) without any "
+                f"{len(in_trial)} mid-trial route flow-mod(s) without any "
                 "switch-route decision"
             )
     else:
-        bounds = [float(r["monotonic_s"]) for r in switches] + [end]
-        for i, record in enumerate(switches):
-            low, high = bounds[i], bounds[i + 1]
-            inside = [(n, m) for n, m in enumerate(route_mods) if low - _EPS <= m[0] < high]
+        for record in switches:
+            low = float(record["monotonic_s"])
+            # The window closes at the NEXT decision record (whatever its
+            # action; the engine applies its rules within its own poll) or
+            # one nominal interval after the trial end, whichever is first.
+            later = [t for t in times if t > low + _EPS]
+            high = min(later[0], grace_end) if later else grace_end
+            inside = [(n, m) for n, m in enumerate(mods) if low - _EPS <= m["monotonic_s"] < high]
             explained.update(n for n, _ in inside)
-            removes = [m for _, m in inside if m[1] == "flow_mod_remove"
-                       and m[2] == tuple(record["previous_route"])]
-            installs = [m for _, m in inside if m[1] == "flow_mod_install"
-                        and m[2] == tuple(record["route"])]
+            previous, route = tuple(record["previous_route"]), tuple(record["route"])
+            removes = [m for _, m in inside
+                       if m["event_type"] == "flow_mod_remove" and m["route"] == previous]
+            installs = [m for _, m in inside
+                        if m["event_type"] == "flow_mod_install" and m["route"] == route]
+            label = f"switch-route at +{low - t0:.3f} s"
             if not removes or not installs:
                 reasons.append(
-                    f"switch-route at +{low - t0:.3f} s is not corroborated "
+                    f"{label} is not corroborated "
                     f"({len(removes)} remove(s) of the previous route, "
                     f"{len(installs)} install(s) of the new route)"
                 )
-        unexplained = len(route_mods) - len(explained)
+                continue
+            missing_installs = sorted(set(_route_switches(route, switch_set))
+                                      - {m["switch_id"] for m in installs})
+            missing_removes = sorted(set(_route_switches(previous, switch_set))
+                                     - {m["switch_id"] for m in removes})
+            if missing_installs:
+                reasons.append(f"{label} installed no rule on new-route switch(es) "
+                               f"{missing_installs}")
+            if missing_removes:
+                reasons.append(f"{label} removed no rule on previous-route switch(es) "
+                               f"{missing_removes}")
+            disordered = sorted(
+                str(switch) for switch in {m["switch_id"] for m in removes}
+                & {m["switch_id"] for m in installs}
+                if max((m["monotonic_s"], m["order"]) for m in removes if m["switch_id"] == switch)
+                > min((m["monotonic_s"], m["order"]) for m in installs if m["switch_id"] == switch))
+            if disordered:
+                reasons.append(f"{label} installed the new route before removing the "
+                               f"previous one on switch(es) {disordered}")
+        unexplained = [n for n in in_trial if n not in explained]
         if unexplained:
-            reasons.append(f"{unexplained} mid-trial route flow-mod(s) precede any "
+            reasons.append(f"{len(unexplained)} mid-trial route flow-mod(s) precede any "
                            "switch-route decision")
+    post = [n for n, m in enumerate(mods) if m["monotonic_s"] - t0 >= duration and n not in explained]
+    result["post_trial_route_flow_mod_count"] = len(post)
+    if post:
+        notes.append(f"{len(post)} route flow-mod(s) in [E, E + I) outside every switch "
+                     "window (after the trial end; diagnostic)")
 
     result["notes"] = notes
     result["reasons"] = reasons

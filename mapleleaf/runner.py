@@ -10,6 +10,8 @@ backend is imported lazily inside live-mode execution paths only.
 from __future__ import annotations
 
 import argparse
+import importlib.metadata
+import inspect
 import json
 import math
 import os
@@ -323,6 +325,7 @@ _MOCK_ENVIRONMENT_TEXT: dict[str, str] = {
     "/etc/os-release": 'NAME="offline-mock"\nID=offline-mock\n',
     "/proc/loadavg": "0.00 0.00 0.00 1/1 1\n",
     "/proc/meminfo": "MemTotal: 0 kB\nMemFree: 0 kB\n",
+    "/sys/devices/system/cpu/online": "0-1\n",
 }
 
 
@@ -575,6 +578,17 @@ class OfflineMockBackend:
     times share the trial's timebase.  ``controller_snapshot_filter``
     (``(snapshot, poll_index) -> snapshot``) is a test hook for telemetry
     faults.  Conventional runs are unchanged.
+
+    **Offline numbers are plumbing values, not data.**  The link counters
+    (``tx_bytes`` on the upstream and ``rx_bytes`` on the downstream port of
+    every hop of the installed route, so rx follows tx), the qdisc backlog
+    and the iperf3 sender/receiver reports are produced by a fluid model of
+    a FIXED offered rate (``uncongested_rate_bps``/``congested_rate_bps``,
+    independent of the seed's workload); the iperf3 loss is a fixed function
+    of each flow's own offered rate and does NOT depend on the route the
+    policy chose.  Offline loss, goodput, utilisation and RTT therefore
+    exercise the parsing, summary and capture pipeline only; they are never
+    policy-comparative results and never measurements.
     """
 
     def __init__(
@@ -734,7 +748,7 @@ class OfflineMockBackend:
         from mapleleaf.mininet_adapter import check_environment_path
 
         checked = check_environment_path(path)
-        if checked.startswith("/sys/devices/system/cpu/"):
+        if checked.endswith("/cpufreq/scaling_governor"):
             cpu = int(checked.split("/")[5][len("cpu"):])
             if cpu < int(_MOCK_VERSION_OUTPUTS[("nproc",)]):
                 return "offline-mock\n"
@@ -863,6 +877,23 @@ class OfflineMockBackend:
         if client is None:
             return ""   # no client reached this server: no receiver report
         return _mock_iperf_receiver_json(*client, port=port)
+
+    def package_version(self, name: str) -> str:
+        """Synthetic installed-package version (environment snapshot).
+
+        Deterministic and labelled: never the version of a package installed
+        on the machine running the offline mock.
+        """
+        return f"{name} offline-mock"
+
+    def read_controller_cpu(self) -> None:
+        """No controller process exists offline: no CPU record is written
+        (``capture/controller_cpu.json`` is optional for offline runs)."""
+        return None
+
+    def read_port_counters(self, elapsed_s: float) -> tuple[LinkCounterSample, ...]:
+        """Every port binding's counters (the runner's M6A.1 reader)."""
+        return self.read_link_counters(elapsed_s)
 
     def read_link_counters(self, elapsed_s: float) -> tuple[LinkCounterSample, ...]:
         """Every port binding's counters from the one traffic model (M6A.1).
@@ -1050,6 +1081,47 @@ OFFLINE_FIXTURE_DESCRIPTION = (
 #: Per-trial capture failures (``capture/capture_errors.jsonl``, one per line).
 CAPTURE_ERROR_SCHEMA = "mapleleaf.capture-error-v1"
 CAPTURE_ERRORS_REL = "capture/capture_errors.jsonl"
+#: Controller CPU overhead (amendment 6.4): ``capture/controller_cpu.json``.
+CONTROLLER_CPU_SCHEMA = "mapleleaf.controller-cpu-v1"
+CONTROLLER_CPU_REL = "capture/controller_cpu.json"
+
+
+def installed_package_version(name: str) -> str | None:
+    """The installed distribution's version, or ``None`` when not installed."""
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
+def write_environment_snapshot_for(run_dir, stage: str, backend) -> Path:
+    """Write ``capture/environment_<stage>.json`` through ``backend``'s readers.
+
+    The version probes go through ``backend.run_version_probe`` and the
+    files through ``backend.read_environment_text`` (each refused with a
+    recorded reason when the backend lacks it).  Package versions come from
+    ``backend.package_version`` when the backend has one (the offline mock:
+    deterministic, labelled synthetic), else from
+    :func:`installed_package_version`.  The ``package_version`` keyword is
+    passed only when :func:`mapleleaf.capture_writer.write_environment_snapshot`
+    accepts it, so this works before and after that function gained it.
+    """
+    from mapleleaf import capture_writer
+
+    writer = capture_writer.write_environment_snapshot
+    kwargs: dict[str, Any] = {}
+    try:
+        accepts = "package_version" in inspect.signature(writer).parameters
+    except (TypeError, ValueError):  # pragma: no cover - uninspectable callable
+        accepts = False
+    if accepts:
+        kwargs["package_version"] = (getattr(backend, "package_version", None)
+                                     or installed_package_version)
+    return writer(
+        run_dir, stage,
+        run_root_command=getattr(backend, "run_version_probe", None) or _no_version_probe,
+        read_text=getattr(backend, "read_environment_text", None) or _no_environment_reader,
+        **kwargs)
 
 
 def _no_root_command(argv: Sequence[str], *, timeout_s: float):
@@ -1094,11 +1166,10 @@ class _TrialCapture:
             self.run_dir, self.queue_interfaces,
             run_root_command=getattr(backend, "run_root_command", None) or _no_root_command,
             monotonic_clock=clock)
-        self._version_probe = getattr(backend, "run_version_probe", None) or _no_version_probe
-        self._read_text = (getattr(backend, "read_environment_text", None)
-                           or _no_environment_reader)
+        self._backend = backend
         self.errors: list[dict[str, Any]] = []
         self._anchored = False
+        self._cpu_start: "tuple[Mapping[str, int], float] | None" = None
 
     def before_start(self) -> None:
         """Fixture marker (non-live), capture plan and ``before`` snapshot."""
@@ -1112,9 +1183,7 @@ class _TrialCapture:
             planned_interfaces=self.planned_interfaces,
             nominal_controller_poll_interval_s=self.nominal_controller_poll_interval_s,
         )
-        self._writer.write_environment_snapshot(
-            self.run_dir, "before", run_root_command=self._version_probe,
-            read_text=self._read_text)
+        write_environment_snapshot_for(self.run_dir, "before", self._backend)
 
     def anchor(self, *, wall_time_s: float, monotonic_s: float) -> None:
         """Write the clock anchor; exactly once per trial."""
@@ -1139,11 +1208,56 @@ class _TrialCapture:
     def after_teardown(self) -> None:
         """The ``after`` snapshot; never masks the trial's own outcome."""
         try:
-            self._writer.write_environment_snapshot(
-                self.run_dir, "after", run_root_command=self._version_probe,
-                read_text=self._read_text)
+            write_environment_snapshot_for(self.run_dir, "after", self._backend)
         except Exception as error:  # noqa: BLE001 - recorded, never raised from finally
             self._record("environment-after", None, error)
+
+    def controller_cpu(self, stage: str, *, monotonic_s: float, elapsed_s: float) -> None:
+        """Sample the controller's CPU time at ``t0`` (``start``) and just
+        before teardown (``end``); write ``capture/controller_cpu.json``.
+
+        Amendment 6.4 (controller overhead).  The backend's
+        ``read_controller_cpu()`` returns ``{"pid", "clock_ticks_per_s",
+        "utime_ticks", "stime_ticks"}`` (the live backend reads
+        ``/proc/<pid>/stat``) or ``None`` when there is no controller
+        process (the offline mock: no record, which is optional offline).
+        A failed read, or an end sample of another process or tick rate,
+        is a recorded capture error (never raised: the trial's own outcome
+        wins) and no record is written.
+        """
+        reader = getattr(self._backend, "read_controller_cpu", None)
+        if reader is None or (stage == "end" and self._cpu_start is None):
+            return
+        try:
+            sample = reader()
+            if sample is None:
+                return
+            if stage == "start":
+                self._cpu_start = (dict(sample), float(monotonic_s))
+                return
+            start, monotonic_start = self._cpu_start
+            for key in ("pid", "clock_ticks_per_s"):
+                if sample[key] != start[key]:
+                    raise RuntimeError(
+                        f"controller {key} changed during the trial: "
+                        f"{start[key]!r} -> {sample[key]!r}")
+            document = {
+                "schema": CONTROLLER_CPU_SCHEMA,
+                "pid": int(start["pid"]),
+                "clock_ticks_per_s": int(start["clock_ticks_per_s"]),
+                "utime_ticks_start": int(start["utime_ticks"]),
+                "stime_ticks_start": int(start["stime_ticks"]),
+                "utime_ticks_end": int(sample["utime_ticks"]),
+                "stime_ticks_end": int(sample["stime_ticks"]),
+                "monotonic_start_s": monotonic_start,
+                "monotonic_end_s": float(monotonic_s),
+            }
+            path = self.run_dir / CONTROLLER_CPU_REL
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n",
+                            encoding="utf-8")
+        except Exception as error:  # noqa: BLE001 - recorded, never raised
+            self._record(f"controller-cpu-{stage}", elapsed_s, error)
 
     def _record(self, stage: str, elapsed_s: float | None, error: Exception) -> None:
         entry = {
@@ -1186,6 +1300,30 @@ def _canonical_link_samples(samples: Sequence[LinkCounterSample],
     ]
 
 
+def _flow_report(raw_dir: Path, phase_id: str, flow: Mapping[str, Any]):
+    """``(source, parsed)`` of one planned flow's iperf3 report (amendment 5.1(1)).
+
+    The RECEIVER report ``raw/iperf3_server_<phase>_<flow>.json`` is the
+    source when present; the client report ``raw/iperf3_<phase>_<flow>.json``
+    only when it is absent (legacy and historical runs keep no receiver
+    report).  ``source`` is the file name used, or ``None`` when neither
+    exists or the report does not parse: then every value is ``None``, and
+    the phase aggregate becomes null.
+    """
+    flow_id = flow["flow_id"]
+    empty = {"achieved_goodput_bps": None, "loss_percent": None, "jitter_ms": None}
+    for name in (f"iperf3_server_{phase_id}_{flow_id}.json", f"iperf3_{phase_id}_{flow_id}.json"):
+        path = raw_dir / name
+        if not path.is_file():
+            continue
+        try:
+            return name, metrics.parse_iperf3_udp_json(
+                path, offered_rate_bps=flow["offered_rate_bps"])
+        except metrics.MetricsParseError:
+            return None, empty
+    return None, empty
+
+
 def _event_plan(workload: Mapping[str, Any], poll_interval_s: float):
     events: list[tuple[float, int, str, Any]] = []
     trial_duration = float(workload["trial_duration_s"])
@@ -1224,6 +1362,7 @@ def run_experiment(
     sleeper: Callable[[float], None] | None = None,
     policy_engine: str | None = None,
     wall_clock: Callable[[], float] | None = None,
+    manifest_notes: str | None = None,
 ) -> dict[str, Any]:
     """Execute one full trial and write artifacts, summary.json, manifest.json.
 
@@ -1256,6 +1395,27 @@ def run_experiment(
     ``capture/capture_errors.jsonl`` and in the result's ``capture_errors``,
     and such a capture is incomplete.  ``wall_clock`` defaults to the
     clock's paired ``.wall`` reading when it has one, else ``time.time``.
+
+    M6A.1 review fixes:
+
+    * ``raw/link_counters.jsonl`` carries every port binding when the
+      backend offers ``read_port_counters`` (tx and rx of both ends of each
+      core link: the capture plan's ``planned_interfaces``); the per-link
+      summary statistics still use exactly one canonical interface per link
+      (:func:`_canonical_link_samples`);
+    * per-flow goodput, loss and jitter come from the RECEIVER report
+      ``raw/iperf3_server_<phase>_<flow>.json``, the client report only when
+      there is none; a planned flow without a usable report makes its
+      phase aggregate null, so the baseline checks fail (amendment 5.1(1));
+      ``flow_report_sources`` in the result names each flow's source;
+    * ``route_change_count`` counts only ``switch-route`` records strictly
+      inside ``(t0, t0 + trial_duration_s)``; ``static_route_retained`` and
+      the conventional arm's verification count only route-carrying
+      flow-mods inside that window (amendment 5.1(3));
+    * the backend's ``read_controller_cpu()`` is sampled at ``t0`` and just
+      before teardown into ``capture/controller_cpu.json`` (amendment 6.4);
+    * ``manifest_notes`` is appended to the manifest's provenance notes
+      (the trial script stamps the declared purpose there).
     """
     external_engine = _check_routing_policy(routing_policy, policy_engine)
     if execution_mode not in metrics.EXECUTION_MODES:
@@ -1305,6 +1465,12 @@ def run_experiment(
 
     teardown_report: TeardownReport | None = None
     observed: list[dict[str, Any]] = []
+    # M6A.1 finding 1: every port binding (both ends of each core link) is
+    # recorded when the backend can read it; the per-link statistics below
+    # keep exactly one canonical interface per link.
+    read_counters = (getattr(backend, "read_port_counters", None)
+                     or backend.read_link_counters)
+    started = False
     t0 = clock()
     try:
         start_kwargs = {}
@@ -1333,6 +1499,8 @@ def run_experiment(
         t0 = clock()
         t0_epoch = wall_clock()
         capture.anchor(wall_time_s=t0_epoch, monotonic_s=t0)
+        started = True
+        capture.controller_cpu("start", monotonic_s=t0, elapsed_s=0.0)
 
         dst_ip = plan.hosts[ENDPOINT_DST].ip
         ping_proc = backend.start_host_process(
@@ -1355,7 +1523,7 @@ def run_experiment(
                 wait_until(event_time)
                 if kind == "poll":
                     elapsed_s = clock() - t0
-                    for sample in backend.read_link_counters(elapsed_s):
+                    for sample in read_counters(elapsed_s):
                         counters_fh.write(json.dumps(sample.to_dict()) + "\n")
                     counters_fh.flush()
                     capture.sample_queues(elapsed_s)
@@ -1438,6 +1606,10 @@ def run_experiment(
                         ping_result = ping_proc.wait(timeout_s=2.0)
                     ping_log_path.write_text(ping_result.stdout, encoding="utf-8")
     finally:
+        if started:
+            # Just before teardown: the controller is still running.
+            now = clock()
+            capture.controller_cpu("end", monotonic_s=now, elapsed_s=now - t0)
         teardown_report = backend.stop()
         capture.after_teardown()
 
@@ -1457,14 +1629,13 @@ def run_experiment(
         phase_windows)
 
     phases_block: dict[str, dict[str, Any]] = {}
+    flow_report_sources: dict[str, dict[str, str | None]] = {}
     for phase in workload["phases"]:
         phase_id = phase["phase_id"]
         flows = []
         for flow in phase["flows"]:
-            parsed = metrics.parse_iperf3_udp_json(
-                raw_dir / f"iperf3_{phase_id}_{flow['flow_id']}.json",
-                offered_rate_bps=flow["offered_rate_bps"],
-            )
+            source, parsed = _flow_report(raw_dir, phase_id, flow)
+            flow_report_sources.setdefault(phase_id, {})[flow["flow_id"]] = source
             flows.append({
                 "flow_id": flow["flow_id"],
                 "offered_rate_bps": flow["offered_rate_bps"],
@@ -1472,25 +1643,41 @@ def run_experiment(
                 "loss_pct": parsed["loss_percent"],
                 "jitter_ms": parsed["jitter_ms"],
             })
-        goodputs = [f["measured_goodput_bps"] for f in flows if f["measured_goodput_bps"] is not None]
-        losses = [f["loss_pct"] for f in flows if f["loss_pct"] is not None]
+        # Amendment 5.1(1): the phase aggregate needs a report for EVERY
+        # planned flow; one missing value makes it null (never a silent
+        # mean over the flows that happen to have one).
+        goodputs = [f["measured_goodput_bps"] for f in flows]
+        losses = [f["loss_pct"] for f in flows]
+        complete_goodput = all(value is not None for value in goodputs)
+        complete_loss = all(value is not None for value in losses)
         phases_block[phase_id] = {
             "flows": flows,
             "aggregate": {
                 "offered_rate_bps": phase["total_offered_rate_bps"],
-                "goodput_bps": sequential_float_sum(goodputs) if goodputs else None,
-                "loss_pct": sequential_float_sum(losses) / len(losses) if losses else None,
+                "goodput_bps": (sequential_float_sum(goodputs)
+                                if goodputs and complete_goodput else None),
+                "loss_pct": (sequential_float_sum(losses) / len(losses)
+                             if losses and complete_loss else None),
             },
             "probe_rtt": ping_result["phases"].get(phase_id),
             "links": link_utilization.get(phase_id, {}),
         }
 
-    controller_summary = metrics.summarize_controller_events(
-        metrics.parse_controller_events_jsonl(events_file) if events_file.exists() else [],
-        t0,
-    )
+    controller_events = (metrics.parse_controller_events_jsonl(events_file)
+                         if events_file.exists() else [])
+    controller_summary = metrics.summarize_controller_events(controller_events, t0)
+    # M6A.1 finding 5(c): the static route is retained when no route-carrying
+    # flow-mod lies strictly inside (t0, t0 + trial_duration_s) (amendment
+    # 5.1(3)); initial setup and teardown rules never count against it.
+    # ``mid_trial_rule_changes`` stays the metrics count (any rule event
+    # after t0, teardown included) as a diagnostic.
+    from mapleleaf.policy_loop import in_trial_route_flow_mods, snapshot_interfaces
+
+    in_trial_route_mods = len(in_trial_route_flow_mods(
+        controller_events, trial_start_monotonic_s=t0,
+        trial_duration_s=float(workload["trial_duration_s"])))
     controller_summary["static_route_retained"] = (
-        controller_summary["mid_trial_rule_changes"] == 0
+        in_trial_route_mods == 0
         and controller_summary["total_rule_changes"] > 0
     )
 
@@ -1531,11 +1718,12 @@ def run_experiment(
             policy_id=configured_policy_id,
             decision_log_path=decision_log_file,
             poll_log_path=poll_log_file,
-            controller_events=(metrics.parse_controller_events_jsonl(events_file)
-                               if events_file.exists() else []),
+            controller_events=controller_events,
             trial_start_monotonic_s=t0,
             trial_duration_s=float(workload["trial_duration_s"]),
             controller_policy_id=controller_policy,
+            planned_interfaces=snapshot_interfaces(plan),
+            switch_ids=plan.switch_dpids,
         )
         verification["teardown_clean"] = bool(teardown_dict["clean"])
         if not teardown_dict["clean"]:
@@ -1545,14 +1733,18 @@ def run_experiment(
         execution_verified = verification["verified"]
     else:
         execution_verified = _policy_execution_verified(
-            routing_policy, decision_summary, controller_summary
+            routing_policy, decision_summary,
+            {"mid_trial_rule_changes": in_trial_route_mods,
+             "total_rule_changes": controller_summary["total_rule_changes"]},
         ) and bool(teardown_dict["clean"]) and controller_policy in (
             None, configured_policy_id)
     policy_execution = {
         "configured_policy": configured_policy_id,
         "execution_verified": execution_verified,
+        # M6A.1 finding 5(a): only switch-route records strictly inside the
+        # trial are route changes; the verifier counts them.
         "route_change_count": (
-            decision_summary.route_change_count if decision_summary else 0
+            verification["route_change_count"] if verification is not None else 0
         ),
         "decision_record_count": (
             decision_summary.decision_count if decision_summary else 0
@@ -1619,7 +1811,8 @@ def run_experiment(
         tools=probe_tool_versions(tools),
         config_paths=(route_plan_path,),
         artifact_paths=artifact_paths,
-        notes=_route_plan_note(plan),
+        notes=(_route_plan_note(plan) if manifest_notes is None
+               else f"{_route_plan_note(plan)}; {manifest_notes}"),
     )
     validate_manifest(manifest)
     _check_policy_identity(summary, policy_execution, manifest,
@@ -1638,6 +1831,7 @@ def run_experiment(
         "policy_execution": policy_execution,
         "policy_verification": verification,
         "capture_errors": list(capture.errors),
+        "flow_report_sources": flow_report_sources,
     }
 
 

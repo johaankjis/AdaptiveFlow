@@ -20,9 +20,23 @@ The AdaptiveFlow arms are passed to the runner as ``routing_policy=<arm>``
 with ``policy_engine=ENGINE_SPEC``; the baselines use the runner's built-in
 policies.  The JSON report is printed to stdout.
 
+Purpose gating (contract decision 4, the SAME guard as the block runner,
+:func:`adaptiveflow.block_runner.check_purpose`), refused with exit 2 before
+anything is created:
+
+* ``--purpose non-pilot-validation`` (the default): seeds outside 3001-3040
+  only, ``--mode offline`` or ``--mode live``;
+* ``--purpose pilot`` / ``--purpose formal``: protocol seeds 3001-3040 only,
+  ``--mode live`` and ``--authorized-by NAME`` required.  M6A.1 runs
+  neither.
+
+The purpose (and the approver) is stamped into the trial's manifest notes
+and into the JSON report.
+
 Exit status: 0 the trial ran and ``execution_verified`` is true; 1 the trial
 failed or is unverified (any documents written are kept); 2 usage error,
-existing output directory, or live mode without root (nothing created).
+refused purpose or seed, existing output directory, or live mode without
+root (nothing created).
 """
 
 from __future__ import annotations
@@ -38,6 +52,13 @@ _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
+from adaptiveflow.block_runner import (  # noqa: E402
+    PURPOSE_NON_PILOT,
+    PURPOSES,
+    BlockRefusal,
+    check_purpose,
+    purpose_note,
+)
 from adaptiveflow.live_binding import ENGINE_SPEC  # noqa: E402
 from adaptiveflow.live_engine import ARMS as ADAPTIVE_ARMS  # noqa: E402
 from mapleleaf.emulation_contracts import (  # noqa: E402
@@ -105,6 +126,11 @@ def build_parser() -> argparse.ArgumentParser:
                         help="offline (mock backend, virtual clock) or live (Mininet, root)")
     parser.add_argument("--git-commit", default=None,
                         help="override the probed git commit (40 or 64 hex digits)")
+    parser.add_argument("--purpose", choices=list(PURPOSES), default=PURPOSE_NON_PILOT,
+                        help="declared purpose (gates the allowed seeds and mode; "
+                             "default non-pilot-validation)")
+    parser.add_argument("--authorized-by", default=None, metavar="NAME",
+                        help="approver of a pilot or formal trial (required for those)")
     return parser
 
 
@@ -138,6 +164,7 @@ def build_trial_call(
         "git_commit": args.git_commit,
         "clock": clock,
         "sleeper": sleeper,
+        "manifest_notes": purpose_note(args.purpose, args.authorized_by),
     }
 
 
@@ -156,6 +183,8 @@ def _report(args, call, result=None, error=None) -> dict[str, Any]:
     verified = bool(execution and execution["execution_verified"])
     return {
         "kind": "m6a1-trial",
+        "purpose": args.purpose,
+        "authorized_by": args.authorized_by,
         "arm": args.arm,
         "seed": args.seed,
         "mode": args.mode,
@@ -190,6 +219,12 @@ def main(
         args = build_parser().parse_args(argv)
     except SystemExit as exit_:          # argparse usage errors exit 2
         return EXIT_USAGE if exit_.code else EXIT_OK
+    try:
+        check_purpose(seed=args.seed, mode=args.mode, purpose=args.purpose,
+                      authorized_by=args.authorized_by)
+    except BlockRefusal as refusal:
+        print(f"{PROG}: error: {refusal}; nothing was created", file=sys.stderr)
+        return EXIT_USAGE
     if args.output_dir.exists():
         print(f"{PROG}: error: output directory {args.output_dir} already exists; "
               "nothing was written", file=sys.stderr)

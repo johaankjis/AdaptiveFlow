@@ -99,6 +99,9 @@ TOPOLOGIES = {
 FOUR_ARMS = (ROUTING_POLICY_CONVENTIONAL, ROUTING_POLICY_REACTIVE, *ADAPTIVE_ARMS)
 DYNAMIC_ARMS = (ROUTING_POLICY_REACTIVE, *ADAPTIVE_ARMS)
 COMMIT = "a" * 40
+#: Trial-script seed for offline runs: review finding 6 gates the default
+#: purpose ``non-pilot-validation`` to seeds outside 3001-3040.
+VALIDATION_SEED = "9001"
 SCRIPT = REPO / "scripts" / "run_m6a_trial.py"
 OLD_ROUTE = ("h1", "s1", "s2", "s4", "h2")
 NEW_ROUTE = ("h1", "s1", "s3", "s4", "h2")
@@ -300,7 +303,7 @@ class FourArmTrialTest(_TempDir):
                     stdout = io.StringIO()
                     with contextlib.redirect_stdout(stdout):
                         code = trial_script.main([
-                            "--arm", arm, "--seed", "3001", "--topology", str(path),
+                            "--arm", arm, "--seed", VALIDATION_SEED, "--topology", str(path),
                             "--output-dir", str(out), "--mode", "offline",
                             "--git-commit", COMMIT])
                     report = json.loads(stdout.getvalue())
@@ -652,7 +655,7 @@ class DynamicVerificationTest(_TempDir):
                 with contextlib.redirect_stdout(stdout), \
                         contextlib.redirect_stderr(io.StringIO()):
                     code = trial_script.main(
-                        ["--arm", arm, "--seed", "3001", "--output-dir",
+                        ["--arm", arm, "--seed", VALIDATION_SEED, "--output-dir",
                          str(self.root / name), "--mode", "offline", "--git-commit", COMMIT],
                         backend_factory=lambda mode, clock: factory(clock))
                 self.assertEqual(code, 1)
@@ -683,6 +686,10 @@ class _StartFailure(runner.OfflineMockBackend):
 # ---------------------------------------------------------------------------
 
 
+#: The interfaces the synthetic poll lines of VerificationRuleTest read.
+PLANNED = ("s1-eth1", "s2-eth1")
+
+
 class VerificationRuleTest(_TempDir):
     T0, D, I = 100.0, 10.0, 0.5
 
@@ -703,10 +710,14 @@ class VerificationRuleTest(_TempDir):
                 if switch_at is not None and k == switch_at:
                     action, previous, route = "switch-route", list(OLD_ROUTE), list(NEW_ROUTE)
                     if mods:
-                        for step, (kind, r) in enumerate(
-                                (("flow_mod_remove", previous), ("flow_mod_install", route))):
+                        # As the controller does (review finding 5(b)): the
+                        # previous route's rule is removed on each of its
+                        # switches, then the new route's installed on each.
+                        steps = [("flow_mod_remove", previous, sw) for sw in previous[1:-1]]
+                        steps += [("flow_mod_install", route, sw) for sw in route[1:-1]]
+                        for step, (kind, r, sw) in enumerate(steps):
                             events.append({"event_type": kind, "monotonic_s": now + 0.01 * (step + 1),
-                                           "detail": {"route": r}})
+                                           "switch_id": sw, "detail": {"route": r}})
                 records.append({
                     "schema": decision_log.SCHEMA_NAME, "policy_id": policy,
                     "timestamp_s": now, "monotonic_s": now, "action": action,
@@ -719,7 +730,8 @@ class VerificationRuleTest(_TempDir):
             polls.append({"schema": POLL_SCHEMA, "policy_id": policy,
                           "poll_index": len(polls), "monotonic_s": now, "timestamp_s": now,
                           "interval_s": None, "nominal_interval_s": self.I,
-                          "interfaces_read": [], "status": status})
+                          "interfaces_read": [] if status == "error" else list(PLANNED),
+                          "status": status})
         events.extend({"event_type": kind, "monotonic_s": when, "detail": {"route": r}}
                       for kind, when, r in extra_mods)
         (run / "decisions.jsonl").write_text(
@@ -961,7 +973,9 @@ class _StubController:
     def run_polls(self, sequence):
         """Run the spawned poll loop once per snapshot, with fake sysfs/clock."""
         self.start()
-        state = {"i": -1, "t": 50.0}
+        # M6A.1 review finding 3: the warm-up poll runs at loop entry, before
+        # any sleep, so poll k reads sequence[k] after the k-th sleep.
+        state = {"i": 0, "t": 50.0}
 
         class Stop(BaseException):
             pass
@@ -1290,7 +1304,7 @@ class TrialScriptTest(_TempDir):
 
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             code = trial_script.main(
-                ["--arm", "adaptiveflow-r1", "--seed", "3001", "--output-dir",
+                ["--arm", "adaptiveflow-r1", "--seed", VALIDATION_SEED, "--output-dir",
                  str(self.root / "live"), "--mode", "live", "--git-commit", COMMIT],
                 backend_factory=factory, is_root=lambda: True)
         self.assertEqual(code, 1)
@@ -1323,7 +1337,7 @@ class TrialScriptTest(_TempDir):
         out = self.root / "sub"
         result = subprocess.run(
             [sys.executable, "-B", str(SCRIPT), "--arm", "adaptiveflow-r1-no-forecast",
-             "--seed", "3002", "--topology", str(TOPOLOGIES["diamond-balanced-v1"]),
+             "--seed", "9002", "--topology", str(TOPOLOGIES["diamond-balanced-v1"]),
              "--output-dir", str(out), "--mode", "offline", "--git-commit", COMMIT],
             capture_output=True, text=True, cwd=str(self.root), check=False)
         self.assertEqual(result.returncode, 0, result.stderr)

@@ -100,6 +100,7 @@ __all__ = [
     "owned_interface_names",
     "parse_ovs_list_br",
     "parse_ping_output",
+    "parse_proc_stat_cpu",
     "parse_sysfs_counters",
     "read_sysfs_counters",
     "resolve_controller_launcher",
@@ -778,6 +779,9 @@ ENVIRONMENT_TEXT_PATHS: tuple[str, ...] = (
     "/proc/loadavg",
     "/proc/meminfo",
     "/proc/version",
+    # The online CPU list: the source of the CPU set once the snapshot no
+    # longer runs ``nproc`` (worker B, M6A.1 review); read-only.
+    "/sys/devices/system/cpu/online",
 )
 _GOVERNOR_PATH = re.compile(r"^/sys/devices/system/cpu/cpu(0|[1-9][0-9]{0,3})/cpufreq/scaling_governor$")
 
@@ -811,6 +815,36 @@ def check_environment_path(path: str) -> str:
 
 def _default_text_reader(path: str) -> str:
     return Path(path).read_text(encoding="utf-8", errors="replace")
+
+
+_PROC_STAT_PATH = re.compile(r"^/proc/[1-9][0-9]{0,9}/stat$")
+
+
+def parse_proc_stat_cpu(text: str) -> tuple[int, int]:
+    """``(utime, stime)`` in clock ticks from one ``/proc/<pid>/stat`` line.
+
+    proc(5): field 2 ``comm`` is parenthesised and may itself contain spaces
+    or parentheses, so the fields are split after the LAST ``)``; what
+    follows starts at field 3 (``state``), which puts field 14 ``utime`` at
+    index 11 and field 15 ``stime`` at index 12.  Raises :class:`ValueError`
+    for anything else.
+    """
+    if not isinstance(text, str) or ")" not in text:
+        raise ValueError("not a /proc/<pid>/stat line")
+    fields = text[text.rindex(")") + 1:].split()
+    if len(fields) < 13:
+        raise ValueError(f"/proc/<pid>/stat has {len(fields) + 2} fields, expected >= 15")
+    values = []
+    for name, index in (("utime", 11), ("stime", 12)):
+        token = fields[index]
+        if not token.isdigit():
+            raise ValueError(f"/proc/<pid>/stat {name} is not a non-negative int: {token!r}")
+        values.append(int(token))
+    return values[0], values[1]
+
+
+def _default_clock_ticks() -> int:
+    return int(os.sysconf("SC_CLK_TCK"))
 
 
 def _default_command_runner(argv: Sequence[str], timeout_s: float) -> tuple[int, str, str]:
@@ -849,6 +883,8 @@ class MininetBackend:
         command_runner: Callable[[Sequence[str], float], tuple[int, str, str]] | None = None,
         popen_factory: Callable[[str, Sequence[str]], Any] | None = None,
         text_reader: Callable[[str], str] | None = None,
+        proc_stat_reader: Callable[[str], str] | None = None,
+        clock_ticks: Callable[[], int] | None = None,
     ) -> None:
         self.osken_bin = osken_bin
         self.ready_timeout_s = ready_timeout_s
@@ -857,6 +893,8 @@ class MininetBackend:
         self.sysfs_net_root = Path(sysfs_net_root)
         self._run = command_runner or _default_command_runner
         self._read_text = text_reader or _default_text_reader
+        self._read_proc_stat = proc_stat_reader or _default_text_reader
+        self._clock_ticks = clock_ticks or _default_clock_ticks
         self._popen_factory = popen_factory
         self._reset_state()
         self._last_report: TeardownReport | None = None
@@ -1196,6 +1234,32 @@ class MininetBackend:
         """Read one allowed ``/proc``, ``/sys`` or ``/etc/os-release`` file."""
         return self._read_text(check_environment_path(path))
 
+    def read_controller_cpu(self) -> dict[str, int] | None:
+        """The controller process's CPU time so far (amendment 6.4, M6A.1).
+
+        Reads ``/proc/<pid>/stat`` of the controller process (the launcher
+        runs OS-Ken in-process) through the injected ``proc_stat_reader``
+        and the clock-tick rate (``SC_CLK_TCK``) through ``clock_ticks``.
+        Returns ``{"pid", "clock_ticks_per_s", "utime_ticks",
+        "stime_ticks"}``, or ``None`` when no controller was started.  A
+        controller that already exited raises (its CPU time is gone).
+        """
+        proc = self.controller_process
+        if proc is None:
+            return None
+        if proc.poll() is not None:
+            raise RuntimeError(f"controller exited (rc={proc.returncode}); no CPU sample")
+        pid = int(proc.pid)
+        path = f"/proc/{pid}/stat"
+        if _PROC_STAT_PATH.fullmatch(path) is None:
+            raise ValueError(f"controller pid {pid} is not a process id")
+        utime, stime = parse_proc_stat_cpu(self._read_proc_stat(path))
+        ticks = int(self._clock_ticks())
+        if ticks <= 0:
+            raise ValueError(f"SC_CLK_TCK must be positive, got {ticks}")
+        return {"pid": pid, "clock_ticks_per_s": ticks,
+                "utime_ticks": utime, "stime_ticks": stime}
+
     def start_host_process(
         self,
         host_id: str,
@@ -1206,10 +1270,36 @@ class MininetBackend:
         return proc
 
     def read_link_counters(self, elapsed_s: float) -> tuple[LinkCounterSample, ...]:
+        """One sample per canonical link (:func:`canonical_link_interfaces`).
+
+        The historical per-link reader.  The M6A.1 runner records
+        :meth:`read_port_counters` (every port binding) instead and derives
+        the per-link statistics from the canonical interface itself.
+        """
         if self.plan is None:
             raise RuntimeError("backend is not started")
+        return self._read_counters(canonical_link_interfaces(self.plan), elapsed_s)
+
+    def read_port_counters(self, elapsed_s: float) -> tuple[LinkCounterSample, ...]:
+        """One sample per port binding, access and core, in plan order (M6A.1).
+
+        Exactly the interfaces the controller's policy loop reads and the
+        capture plan lists as ``planned_interfaces``
+        (:func:`mapleleaf.policy_loop.snapshot_interfaces`): both ends of
+        every core link, so ``tx_bytes`` and ``rx_bytes`` of each direction
+        are recorded.  An unreadable interface raises; it is never idle.
+        """
+        if self.plan is None:
+            raise RuntimeError("backend is not started")
+        seen: dict[str, SwitchPortBinding] = {}
+        for b in self.plan.port_bindings:
+            seen.setdefault(b.interface_name, b)
+        return self._read_counters(tuple(seen.values()), elapsed_s)
+
+    def _read_counters(self, bindings: Sequence[SwitchPortBinding],
+                       elapsed_s: float) -> tuple[LinkCounterSample, ...]:
         samples = []
-        for b in canonical_link_interfaces(self.plan):
+        for b in bindings:
             c = read_sysfs_counters(b.interface_name, self.sysfs_net_root)
             samples.append(
                 LinkCounterSample(
@@ -1249,12 +1339,11 @@ class MininetBackend:
                     except Exception:  # noqa: BLE001
                         pass
 
-        if self.net is not None:
-            try:
-                self.net.stop()
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"mininet stop: {exc}")
-
+        # M6A.1 review finding 2: the controller is terminated BEFORE Mininet
+        # stops.  Stopping Mininet first deletes the switch interfaces while
+        # the controller's policy loop still polls them, so its last polls
+        # fail on missing interfaces during teardown.  With the controller
+        # gone first, no poll runs once the dataplane is being dismantled.
         proc = self.controller_process
         if proc is not None:
             try:
@@ -1272,6 +1361,12 @@ class MininetBackend:
                 self._controller_log.close()
             except Exception:  # noqa: BLE001
                 pass
+
+        if self.net is not None:
+            try:
+                self.net.stop()
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"mininet stop: {exc}")
 
         for br in self._owned_bridges:
             try:
