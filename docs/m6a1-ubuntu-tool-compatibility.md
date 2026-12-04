@@ -46,11 +46,16 @@ Required fields, in the iproute2 JSON layout fixed in M5F:
   that appears only under `options`, a rounded `Kb`/`Mb` text backlog,
   or a missing `options.limit` blocks collection with an explicit reason.
 
-**Blocks when absent:** a missing/ambiguous netem or HTB object, a
-non-JSON or non-array output, or a rate whose value times 8 does not
-match the configured link rate: `QdiscSampler` raises `CaptureError`
+**Blocks when absent:** a missing or ambiguous netem or HTB object, or a
+non-JSON or non-array output: `QdiscSampler` raises `CaptureError`
 (`mapleleaf/capture_writer.py`), nothing is written for the failed
 sample, and the collector blocks the queue-evidence class.
+
+**Queue configuration hard stop (amendment §1.1(2)).** The capture plan
+records the expected HTB rate (the link capacity of the queue's egress
+interface) and netem limit (1000 packets) of every planned queue. The
+collector blocks readiness when any snapshot's class `rate` times 8, or
+its netem `limit`, differs from the plan.
 
 ## iperf3
 
@@ -83,9 +88,9 @@ never adjusted for duplicates.
 **`iperf3 -s -1 -J` flush completeness at phase end:** the server runs
 with `-1` (one-off) so it terminates after a single connection and its
 JSON report is flushed to disk **when the phase's client side ends the
-test** — the runner waits for the receiver JSON to be complete and
-parseable (a positive `end.sum_received.packets`) before the phase is
-declared captured. A receiver JSON that is missing, truncated (the
+test**. At phase end the runner waits up to 5 s for the server and saves
+any non-empty output. It does not itself check that the report is
+complete; the collector does. A receiver JSON that is missing, truncated (the
 process still holding the file open at phase end), or lacking the
 received-packet denominator blocks readiness for that flow. Whether the
 pinned Ubuntu iperf3 flushes the complete JSON before the one-off server

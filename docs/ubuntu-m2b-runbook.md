@@ -261,6 +261,13 @@ rather than overwrite anything); use `-002`, `-003`, … for repeat runs.
 - For `conventional`: `reactive_loop.status` is `not-applicable`.
 - For `reactive`: `reactive_loop.status` is `halted-missing-telemetry`.
 
+> **M6A.1 note.** From M6A.1 the controller's policy loop starts only after
+> every planned switch connects, and teardown stops the controller before
+> Mininet. On an M6A.1 checkout, the reactive result here is therefore
+> `no-error-observed`: no switch connects, so the loop never polls. That is
+> expected, not a leftover emulation. Likewise, the teardown check below
+> finds zero teardown errors instead of exactly one.
+
 **How to read the reactive result.** With no emulated switches on the machine
 the reactive poll loop stops at its first counter read and logs one
 `reactive_loop_error` event beginning with `missing telemetry`. That is the

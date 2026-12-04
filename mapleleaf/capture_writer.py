@@ -100,6 +100,27 @@ def _dump(document: Mapping[str, Any]) -> str:
     return json.dumps(dict(document), indent=2, sort_keys=True) + "\n"
 
 
+#: The netem queue limit every planned egress queue must report (amendment
+#: section 1.1(2): HTB class with a netem child of ``limit 1000``).
+NETEM_LIMIT_PACKETS = 1000
+
+
+def planned_queue_expectations(plan: RoutePlan) -> dict[str, dict[str, int]]:
+    """Expected queue configuration per planned egress queue (amendment §1.1(2)).
+
+    The HTB rate of each queue is the capacity of the link its egress
+    interface belongs to, taken from ``plan.port_bindings``; the netem limit
+    is :data:`NETEM_LIMIT_PACKETS`.  The collector compares every captured
+    ``tc`` snapshot against this and blocks on any difference.
+    """
+    capacity = {b.interface_name: int(b.capacity_bps) for b in plan.port_bindings}
+    return {
+        queue_id: {"htb_rate_bps": capacity[interface],
+                   "netem_limit_packets": NETEM_LIMIT_PACKETS}
+        for queue_id, interface in planned_queue_interfaces(plan).items()
+    }
+
+
 def planned_queue_interfaces(plan: RoutePlan) -> dict[str, str]:
     """Map each planned egress queue id to its egress interface.
 
@@ -157,6 +178,7 @@ def write_capture_plan(
     layout_version: str | None = None,
     planned_interfaces: Sequence[str] | None = None,
     nominal_controller_poll_interval_s: float | None = None,
+    queue_expectations: Mapping[str, Mapping[str, int]] | None = None,
 ) -> Path:
     """Write ``capture/capture_plan.json`` in the shape the collector parses.
 
@@ -187,6 +209,12 @@ def write_capture_plan(
         document["nominal_controller_poll_interval_s"] = float(
             nominal_controller_poll_interval_s
         )
+        if queue_expectations is not None:
+            document["queue_expectations"] = {
+                str(queue_id): {"htb_rate_bps": int(expected["htb_rate_bps"]),
+                                "netem_limit_packets": int(expected["netem_limit_packets"])}
+                for queue_id, expected in queue_expectations.items()
+            }
     path = capture / "capture_plan.json"
     path.write_text(_dump(document), encoding="utf-8")
     return path

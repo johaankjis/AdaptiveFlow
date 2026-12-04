@@ -18,7 +18,7 @@ Related documents:
 | Functionality | Implemented | Verified with mocks | Verified with Ubuntu measurements |
 |---|---|---|---|
 | Both AdaptiveFlow arms in the controller (configured engine path `adaptiveflow.live_binding:build_engine`; `mapleleaf` never names AdaptiveFlow) | yes | yes: the stub OS-Ken app and the offline mock run the real engines through `mapleleaf/policy_loop.py` | no |
-| Conventional and reactive behaviour preserved | yes | yes: the reactive decision records through the shared loop are byte-identical to the previous path; conventional offline outputs are unchanged | no |
+| Conventional and reactive behaviour preserved | yes | yes: the reactive decision records through the shared loop are byte-identical to the previous path. Conventional flow rules, controller events, workload, route plan, iperf3 reports and verdicts are unchanged. The synthetic link counters of the offline mock come from a new physically bounded traffic model, so offline link statistics differ from the base (for example, s2-s4 utilisation 1.0 instead of 1.2); they were never measurements | no |
 | Policy identity across runner, controller environment, decision log, poll log, summary and manifest | yes | yes: all four arms on both diamonds | no |
 | Dynamic-arm verification: healthy zero-switch trials verify; failures never do | yes | yes | no |
 | Live poll start after every planned switch connects; warm-up poll on loop entry | yes | yes, with injected switch events and clocks | no |
@@ -55,7 +55,7 @@ collector.
 |---|---|---|---|---|
 | Shared clock anchor | `capture/clock_anchor.json` | missing; wall and monotonic scales mixed | verified | unverified |
 | Capture plan (`layout_version: m6a1`) | `capture/capture_plan.json` | missing or malformed | verified | unverified |
-| Queue occupancy and configuration | `capture/qdisc_<queue>.json` | missing; rounded text without JSON; gap over 1.5 × interval; a non-empty `capture/capture_errors.jsonl` | verified | unverified (iproute2 JSON layout, class `rate` in bytes/s) |
+| Queue occupancy and configuration | `capture/qdisc_<queue>.json` | missing; rounded text without JSON; gap over 1.5 × interval; a non-empty `capture/capture_errors.jsonl`; HTB rate or netem limit differing from the plan's `queue_expectations` (amendment §1.1(2)) | verified | unverified (iproute2 JSON layout, class `rate` in bytes/s) |
 | Directional port telemetry | `raw/link_counters.jsonl` | a planned interface missing; counter reset or regression; gap over 1.5 × interval | verified | unverified |
 | Controller poll log | `raw/controller_polls.jsonl` | an error poll, gap or missing interface inside the trial (teardown polls are notes); policy ID mismatch | verified | unverified |
 | Decision log | `raw/decision_log.jsonl` | invalid; foreign policy ID; uncorroborated switch | verified | unverified |
@@ -171,7 +171,8 @@ seeds only.
      exits 0 and gives `capture_kind: measured` for each trial;
    - every evidence class in section 2 is present;
    - there are no in-trial error polls;
-   - the first decision falls 0.5–0.6 s after `t0`;
+   - the first decision falls at most 0.6 s after `t0`. Healthy runs land at
+     about 0.4–0.6 s, and the verifier's bound is 1.0 s;
    - the controller, runner and probe clocks agree within 0.1 s.
 5. **Reordering capability** (§1.2):
    - the controlled receiver test with known reordered UDP yields per-stream
@@ -201,7 +202,17 @@ show. The pilot (seeds 3001–3003) still needs:
 - the measured-data analysis entry point listed below;
 - Johaan's explicit pilot authorisation, recorded with `--authorized-by`.
 
-Known limitation carried to the pilot gate:
+Known limitations carried to the pilot gate:
 - `adaptiveflow/amendment_analysis.py` labels its outputs
   `synthetic-offline`. A measured-analysis entry point with measured
   provenance is needed before pilot sample sizing (methodology review m1).
+- The reverse-path diagnostic compares forward and reverse byte volumes on
+  the access links. Amendment §6.4 asks about the ICMP and control return
+  path against the forward data path. The return route per candidate is not
+  recorded yet, so the asymmetry diagnostic covers volumes only.
+- `scripts/verify_controller_startup.py` and the M2B runbook's checks R2 and
+  R3 predate M6A.1. Polling now starts only after every planned switch
+  connects, and the controller stops before Mininet. A standalone startup
+  check therefore shows no loop error (`no-error-observed`), and a live
+  trial shows no teardown telemetry error. Read those two checks with the
+  note in `docs/ubuntu-m2b-runbook.md`.

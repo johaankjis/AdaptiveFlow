@@ -504,7 +504,8 @@ def parse_capture_plan(source: Any) -> dict[str, Any]:
     """
     document = _load_json_document(source, "capture plan")
     core = {"schema", "queue_ids", "qdisc_sample_interval_s"}
-    additive = ("layout_version", "planned_interfaces", "nominal_controller_poll_interval_s")
+    additive = ("layout_version", "planned_interfaces", "nominal_controller_poll_interval_s",
+                "queue_expectations")
     expected = core | set(additive)
     missing = sorted(core - set(document))
     unknown = sorted(set(document) - expected)
@@ -571,6 +572,33 @@ def parse_capture_plan(source: Any) -> dict[str, Any]:
     plan["layout_version"] = M6A1_LAYOUT
     plan["planned_interfaces"] = list(interfaces)
     plan["nominal_controller_poll_interval_s"] = nominal
+    # Amendment §1.1(2) hard-stop evidence: the expected HTB rate and netem
+    # limit per planned queue (optional in the document so that an older
+    # m6a1 plan still parses; its absence blocks readiness downstream).
+    expectations = document.get("queue_expectations")
+    if expectations is not None:
+        if not isinstance(expectations, dict) or sorted(expectations) != sorted(queue_ids):
+            raise ValueError(
+                "capture plan queue_expectations must map exactly the planned "
+                "queue_ids to their expected configuration"
+            )
+        parsed: dict[str, dict[str, int]] = {}
+        for queue_id, expected in expectations.items():
+            if not isinstance(expected, dict) or sorted(expected) != [
+                    "htb_rate_bps", "netem_limit_packets"]:
+                raise ValueError(
+                    f"capture plan queue_expectations[{queue_id!r}] must have exactly "
+                    f"the keys htb_rate_bps and netem_limit_packets"
+                )
+            for key in ("htb_rate_bps", "netem_limit_packets"):
+                value = expected[key]
+                if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                    raise ValueError(
+                        f"capture plan queue_expectations[{queue_id!r}].{key} must be "
+                        f"a positive integer, got {value!r}"
+                    )
+            parsed[queue_id] = dict(expected)
+        plan["queue_expectations"] = parsed
     return plan
 
 
@@ -2346,6 +2374,27 @@ def collect_capture(run_dir: str | Path, *, source_execution_mode: str) -> dict[
                 )
             rates = {snapshot["htb_rate_bps"] for snapshot in snapshots}
             limits = {snapshot["netem_limit_packets"] for snapshot in snapshots}
+            if plan.get("layout_version") == M6A1_LAYOUT:
+                expected = (plan.get("queue_expectations") or {}).get(queue_id)
+                if expected is None:
+                    reasons.append(
+                        f"missing: capture/capture_plan.json - no queue_expectations "
+                        f"entry for {queue_id!r}; the expected HTB rate and netem "
+                        f"limit are required to verify the queue configuration "
+                        f"(amendment section 1.1(2) hard-stop check)"
+                    )
+                else:
+                    wrong_rate = sorted(r for r in rates if r != expected["htb_rate_bps"])
+                    wrong_limit = sorted(
+                        n for n in limits if n != expected["netem_limit_packets"])
+                    if wrong_rate or wrong_limit:
+                        reasons.append(
+                            f"invalid: {relative} - queue configuration does not match "
+                            f"the plan: HTB rate {sorted(rates)} bit/s (expected "
+                            f"{expected['htb_rate_bps']}), netem limit {sorted(limits)} "
+                            f"packets (expected {expected['netem_limit_packets']}); "
+                            f"amendment section 1.1(2) hard-stop check"
+                        )
             if len(rates) > 1 or len(limits) > 1:
                 reasons.append(
                     f"inconsistent: {relative} - the HTB rate or netem limit "

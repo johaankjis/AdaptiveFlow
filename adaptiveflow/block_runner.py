@@ -176,6 +176,13 @@ def check_purpose(*, seed: int, mode: str, purpose: str, authorized_by: str | No
                 f"purpose {purpose!r} refuses protocol seed {seed}: seeds "
                 f"{PROTOCOL_SEEDS.start}-{PROTOCOL_SEEDS.stop - 1} are reserved for "
                 f"the authorised pilot and formal experiment")
+        if authorized_by is not None:
+            # An approver is only meaningful for pilot and formal runs; a
+            # validation run naming one could be mistaken for an authorised
+            # protocol run in its manifest (M6A.1 independent review, item 7).
+            raise BlockRefusal(
+                f"purpose {purpose!r} takes no --authorized-by; an approver is "
+                f"recorded only for pilot and formal runs")
         return
     if not protocol_seed:
         raise BlockRefusal(

@@ -1158,6 +1158,7 @@ class _TrialCapture:
         self.execution_mode = execution_mode
         self.poll_interval_s = float(poll_interval_s)
         self.queue_interfaces = capture_writer.planned_queue_interfaces(plan)
+        self.queue_expectations = capture_writer.planned_queue_expectations(plan)
         #: Exactly the interfaces the policy loop reads: every port binding.
         self.planned_interfaces = list(snapshot_interfaces(plan))
         self.nominal_controller_poll_interval_s = float(getattr(
@@ -1182,6 +1183,7 @@ class _TrialCapture:
             layout_version="m6a1",
             planned_interfaces=self.planned_interfaces,
             nominal_controller_poll_interval_s=self.nominal_controller_poll_interval_s,
+            queue_expectations=self.queue_expectations,
         )
         write_environment_snapshot_for(self.run_dir, "before", self._backend)
 

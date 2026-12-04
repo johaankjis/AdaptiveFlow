@@ -349,6 +349,11 @@ def build_m6a1_run(root, *, run_id: str = M6A1_RUN_ID, route_change_times=None) 
         layout_version="m6a1",
         planned_interfaces=PLANNED_INTERFACES,
         nominal_controller_poll_interval_s=NOMINAL_CONTROLLER_POLL_INTERVAL_S,
+        queue_expectations={
+            queue_id: {"htb_rate_bps": HTB_RATE_BPS[queue_id],
+                       "netem_limit_packets": m5e.NETEM_LIMIT_PACKETS}
+            for queue_id in QUEUE_IDS
+        },
     )
     for queue_id in QUEUE_IDS:
         (capture_dir / f"qdisc_{queue_id}.json").write_text(
