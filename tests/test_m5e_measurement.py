@@ -129,6 +129,23 @@ INTERFACES = (
 # ---------------------------------------------------------------------------
 
 
+def sequential_float_sum(values) -> float:
+    """Left-to-right IEEE-754 float sum, identical on every Python version.
+
+    The built-in ``sum`` is not: from Python 3.12 it adds floats with
+    compensated (Neumaier) summation, so it can return a different last bit
+    than the plain left-to-right sum of 3.11 and earlier.  The committed
+    fixture was defined with the plain sum (for example the congested
+    aggregate loss is 48.008323 / 4 = 12.00208075, whereas the compensated
+    sum gives 48.008323000000004 / 4 = 12.002080750000001), so the builder
+    spells that order out instead of depending on the interpreter.
+    """
+    total = 0.0
+    for value in values:
+        total += float(value)
+    return total
+
+
 def _probe_rtt_ms(elapsed_s: float) -> float:
     """Deterministic per-reply RTT: ~1 ms off-load, ~2.6 ms congested."""
     tick = int(round(elapsed_s * 10))
@@ -181,7 +198,7 @@ def _phase_probe_block(phase: dict) -> dict:
         "received": len(rtts),
         "loss_pct": 0.0,
         "rtt_min_ms": min(rtts),
-        "rtt_avg_ms": round(sum(rtts) / len(rtts), 3),
+        "rtt_avg_ms": round(sequential_float_sum(rtts) / len(rtts), 3),
         "rtt_max_ms": max(rtts),
         "rtt_p95_ms": ordered[rank - 1],
     }
@@ -486,8 +503,8 @@ def _summary_document(run_id: str, policy_id: str, route_change_times: tuple) ->
             "flows": flows,
             "aggregate": {
                 "offered_rate_bps": phase["total_offered_rate_bps"],
-                "goodput_bps": sum(goodputs),
-                "loss_pct": sum(losses) / len(losses),
+                "goodput_bps": sequential_float_sum(goodputs),
+                "loss_pct": sequential_float_sum(losses) / len(losses),
             },
             "probe_rtt": _phase_probe_block(phase),
             "links": {
@@ -916,6 +933,81 @@ class ReadyCollectionTest(M5ETestCase):
     def test_committed_fixture_is_a_byte_identical_rebuild(self):
         fresh = build_live_run(self.tmp)
         self.assertEqual(snapshot_tree(fresh), snapshot_tree(FIXTURE_RUN_DIR))
+
+    def test_committed_fixture_rebuild_does_not_depend_on_builtin_sum(self):
+        """Regression: Python 3.12+ ``sum`` changed the fixture's last bit.
+
+        The rebuild is repeated with the built-in ``sum`` replaced by both
+        float-summation semantics -- plain left-to-right (Python <= 3.11)
+        and compensated (Python >= 3.12, modelled by ``math.fsum``) -- and
+        must stay byte-identical to the committed fixture under each, so
+        the result is the same whichever interpreter runs the suite.
+        """
+        import builtins
+        from unittest import mock
+
+        original_sum = builtins.sum
+
+        def _floats_present(items, start):
+            return isinstance(start, float) or any(
+                isinstance(item, float) for item in items)
+
+        def plain_sum(iterable, start=0):
+            items = list(iterable)
+            if not _floats_present(items, start):
+                return original_sum(items, start)
+            total = start
+            for item in items:
+                total = total + item
+            return total
+
+        def compensated_sum(iterable, start=0):
+            items = list(iterable)
+            if not _floats_present(items, start):
+                return original_sum(items, start)
+            return math.fsum([start, *items])
+
+        expected = snapshot_tree(FIXTURE_RUN_DIR)
+        for name, replacement in (("plain", plain_sum),
+                                  ("compensated", compensated_sum)):
+            with self.subTest(sum_semantics=name):
+                with mock.patch.object(builtins, "sum", replacement):
+                    fresh = build_live_run(self.tmp / name)
+                self.assertEqual(snapshot_tree(fresh), expected)
+
+    def test_fixture_aggregate_loss_is_the_sequential_mean_of_flow_losses(self):
+        """The committed congested aggregate is pinned to the plain sum.
+
+        The four congested flow losses are a case where the plain and the
+        compensated float sums differ in the last bit, so this pins which
+        one the fixture means and that the builder helper produces it.
+        """
+        summary = json.loads(
+            (FIXTURE_RUN_DIR / "summary.json").read_text(encoding="utf-8"))
+        congested = summary["phases"]["congested"]
+        losses = [flow["loss_pct"] for flow in congested["flows"]]
+        self.assertEqual(losses, [12.003641, 12.000443, 12.002601, 12.001638])
+        self.assertNotEqual(math.fsum(losses), sequential_float_sum(losses))
+        self.assertEqual(sequential_float_sum(losses), 48.008323)
+        self.assertEqual(congested["aggregate"]["loss_pct"], 12.00208075)
+        self.assertEqual(congested["aggregate"]["loss_pct"],
+                         sequential_float_sum(losses) / len(losses))
+        for phase_id, phase in summary["phases"].items():
+            with self.subTest(phase=phase_id):
+                flows = phase["flows"]
+                self.assertEqual(
+                    phase["aggregate"]["loss_pct"],
+                    sequential_float_sum(f["loss_pct"] for f in flows) / len(flows))
+                self.assertEqual(
+                    phase["aggregate"]["goodput_bps"],
+                    sequential_float_sum(f["measured_goodput_bps"] for f in flows))
+
+    def test_sequential_float_sum_is_left_to_right(self):
+        self.assertEqual(sequential_float_sum([]), 0.0)
+        self.assertEqual(sequential_float_sum([1e16, 1.0, -1e16]), 0.0)
+        self.assertEqual(sequential_float_sum([1e16, -1e16, 1.0]), 1.0)
+        self.assertEqual(sequential_float_sum(iter([1, 2, 3])), 6.0)
+        self.assertIsInstance(sequential_float_sum([1, 2]), float)
 
     def test_collector_never_writes_into_the_run_directory(self):
         before = snapshot_tree(FIXTURE_RUN_DIR)
