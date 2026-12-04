@@ -14,11 +14,11 @@ Ubuntu host. Items that cannot be verified offline are marked
 | Tool | Required capability | Version requirement |
 |---|---|---|
 | iproute2 (`tc`) | JSON output for `tc -j class show` and `tc -j qdisc show` with the layout below | later than **6.1.0** (class JSON output) |
-| iperf3 | receiver (server) JSON with per-stream `out_of_order` and received-packet counts | **to be confirmed on Ubuntu**; see the controlled capability check below |
+| iperf3 | receiver (server) JSON with per-stream `out_of_order` and received-packet counts; `-s -1 -J` flush completeness at phase end (see below) | **to be confirmed on Ubuntu**; see the controlled capability check below |
 | iputils ping | `-D` epoch-timestamped reply lines; `(DUP!)` duplicate marker | any recent iputils; **to be confirmed on Ubuntu** |
 | Mininet (`mn`) | version string via `mn --version` | recorded only; no minimum |
 | Open vSwitch (`ovs-vsctl`) | version string via `ovs-vsctl --version` | recorded only; no minimum |
-| OS-Ken (`osken-manager`) | version via `osken-manager --version` | recorded only; **to be confirmed on Ubuntu** (that the flag is supported) |
+| OS-Ken (Python package `os-ken`) | version recorded from **package metadata** (`importlib.metadata.version("os-ken")`, injected as the capture writer's `package_version` probe) | recorded only; `osken-manager` was **removed in os-ken >= 4** and is never probed |
 | Python | the controller/runner interpreter | recorded (`platform.python_version()`) |
 
 ## `tc` / iproute2
@@ -80,6 +80,18 @@ datagrams are counted inside `out_of_order` (it is an upper bound on
 reordering, never the denominator). The received-packet denominator is
 never adjusted for duplicates.
 
+**`iperf3 -s -1 -J` flush completeness at phase end:** the server runs
+with `-1` (one-off) so it terminates after a single connection and its
+JSON report is flushed to disk **when the phase's client side ends the
+test** — the runner waits for the receiver JSON to be complete and
+parseable (a positive `end.sum_received.packets`) before the phase is
+declared captured. A receiver JSON that is missing, truncated (the
+process still holding the file open at phase end), or lacking the
+received-packet denominator blocks readiness for that flow. Whether the
+pinned Ubuntu iperf3 flushes the complete JSON before the one-off server
+exits is **to be confirmed on Ubuntu** via the controlled receiver
+capability test.
+
 ## iputils ping
 
 ```sh
@@ -99,24 +111,58 @@ replies. Exact iputils version: **to be confirmed on Ubuntu**.
 
 `capture/environment_<before|after>.json` records, per stage: kernel
 (`/proc/version`), OS release (`/etc/os-release`), Python version, tool
-versions (`mn --version`, `ovs-vsctl --version`,
-`osken-manager --version`, `iperf3 --version`, `tc -V`), per-CPU
-`scaling_governor` (from `/sys/devices/system/cpu/cpu<N>/cpufreq/`),
-`/proc/loadavg` and `/proc/meminfo`. A field that cannot be read is
-recorded as `null` with a reason under `unreadable_fields` — never
-dropped. Both stages are required for an M6A.1-layout capture; a
-missing or malformed snapshot blocks readiness.
+versions (`mn --version`, `ovs-vsctl --version`, `iperf3 --version`,
+`tc -V`) and the **OS-Ken package version from package metadata** — the
+capture writer records `package_version("os-ken")` (the runner wires
+`importlib.metadata.version`); `osken-manager` no longer exists in
+os-ken >= 4 and is never probed. The CPU list is read from
+`/sys/devices/system/cpu/online` (comma-separated ids and `A-B` ranges,
+e.g. `0-3,5`), never via `nproc`, and each listed CPU's
+`scaling_governor` is then read from
+`/sys/devices/system/cpu/cpu<N>/cpufreq/`. `/proc/loadavg` and
+`/proc/meminfo` are recorded as read. A field that cannot be read —
+including the os-ken version when the package is not installed (the
+probe raises) — is recorded as `null` with a reason under
+`unreadable_fields`, never dropped. Both stages are required for an
+M6A.1-layout capture; a missing or malformed snapshot blocks readiness.
 
 ## Controller poll log
 
 `raw/controller_polls.jsonl` (schema `mapleleaf.controller-poll-v1`, one
 line per poll): nominal 0.5 s cadence; `interval_s` null on the first
-poll; status one of `warm-up` / `decided` / `error`. An error poll, a
-poll gap above 1.5x the nominal interval, incomplete coverage of the
-trial, or an interface-read count that differs from the planned
-interface count blocks readiness. Poll drift diagnostics (maximum and
-mean interval) are recorded in the capture document's
-`m6a1_diagnostics`.
+poll; status one of `warm-up` / `decided` / `error`. An in-trial error
+poll, an in-trial poll gap above 1.5x the nominal interval, incomplete
+coverage of the trial, or an in-trial poll that did not read every
+planned interface blocks readiness. Polls **after the trial end** (the
+live controller keeps polling until teardown) are teardown diagnostics:
+their error statuses, gaps crossing the trial end and missing interfaces
+are recorded as non-blocking `teardown_notes` in the capture document's
+`m6a1_diagnostics`. Poll drift diagnostics (maximum and mean interval)
+are recorded there too.
+
+## Qdisc sample coverage
+
+`capture/qdisc_<queue_id>.json` must cover the trial: a gap between
+consecutive samples above 1.5x the declared `qdisc_sample_interval_s`, a
+first sample later than one declared interval after the anchor, or a
+last sample more than 1.5 declared intervals before the trial end blocks
+readiness — the queue evidence is incomplete and no occupancy is imputed
+for the gap. A non-empty `capture/capture_errors.jsonl` (one
+`mapleleaf.capture-error-v1` record per failed capture sample, written
+by the runner) blocks readiness the same way.
+
+## Controller CPU record
+
+`capture/controller_cpu.json` (schema `mapleleaf.controller-cpu-v1`,
+keys `schema`, `pid`, `clock_ticks_per_s`, `utime_ticks_start`,
+`stime_ticks_start`, `utime_ticks_end`, `stime_ticks_end`,
+`monotonic_start_s`, `monotonic_end_s`) records the controller process's
+`/proc` CPU time in clock ticks around the trial. When present, the
+collector reports the controller CPU seconds, the elapsed monotonic
+seconds and the CPU fraction in `m6a1_diagnostics.controller_cpu`. Its
+absence blocks readiness only when the plan layout is `m6a1` **and** the
+execution mode is `live-mininet`; offline runs may omit it and the
+diagnostic is `null`.
 
 ## What blocks when absent (summary)
 
@@ -126,4 +172,7 @@ every planned interface on every poll, interval gaps above 1.5x
 nominal, counter reset/regression), the controller poll log, a missing
 receiver report for a planned flow, receiver/client disagreement beyond
 the documented rule, environment snapshots, first-switch/probe
-diagnostics with self-inconsistent duplicate accounting.
+diagnostics with self-inconsistent duplicate accounting, qdisc sample
+coverage (gaps above 1.5x the declared interval, incomplete trial
+coverage, recorded capture errors) and — for a live-mininet M6A.1
+capture only — the controller CPU record.

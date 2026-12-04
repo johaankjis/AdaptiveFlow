@@ -1,28 +1,293 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "schemas/instrumentation-capture-v3.schema.json",
-  "title": "MapleLeaf instrumentation capture (v3, additive)",
-  "description": "One instrumentation-capture document for a single MapleLeaf trial under the M6A.1 layout. This v3 schema is ADDITIVE over schemas/instrumentation-capture-v2.schema.json: it carries every v2 key with the same meaning and provenance rules (capture_kind 'synthetic' requires fixture_marker and no source statement; 'measured' forbids fixture_marker and requires the caller to state a live-mininet source), plus exactly one additive key m6a1_diagnostics. m6a1_diagnostics carries the M6A.1 evidence-class diagnostics: the first-switch phase (amendment 6.5), the controller poll-loop summary against the nominal 0.5 s cadence, per-phase probe coverage and lost replies, the duplicate-reply accounting (ping 'DUP!' replies are excluded from received counts and RTT samples), and the receiver-side flow metrics (per-flow goodput and loss percentages with the registered aggregate, the arithmetic mean of per-flow receiver loss percentages, amendment 5.1). The Python validator additionally enforces the cross-field rules a JSON Schema cannot express: the registered aggregate loss must equal the arithmetic mean of the per-flow loss percentages, the aggregate goodput must equal the order-defined sum of the per-flow goodputs, and lost_replies must equal expected minus received replies with nothing imputed.",
+  "title": "MapleLeaf instrumentation capture (v3, additive, self-contained)",
+  "description": "One instrumentation-capture document for a single MapleLeaf trial under the M6A.1 layout. This v3 schema is ADDITIVE over schemas/instrumentation-capture-v2.schema.json and is SELF-CONTAINED (review fix: the previous draft composed v2 through allOf, which with v2's additionalProperties:false and its schema const made the composed schema unsatisfiable): it restates every v2 key with the same meaning and provenance rules (capture_kind 'synthetic' requires fixture_marker and no source statement; 'measured' forbids fixture_marker and requires the caller to state a live-mininet source), plus exactly one additive key m6a1_diagnostics. m6a1_diagnostics carries the M6A.1 evidence-class diagnostics: the first-switch phase (amendment 6.5), the controller poll-loop summary against the nominal 0.5 s cadence including non-blocking post-end teardown notes (error polls, gaps and missing interfaces after the trial end are recorded, never blocking), per-phase probe coverage and lost replies (floored at zero: a reply surplus over the nominal interval count is never a negative loss), the duplicate-reply accounting (ping 'DUP!' replies are excluded from received counts and RTT samples), the receiver-side flow metrics (per-flow goodput and loss percentages with the registered aggregate, the arithmetic mean of per-flow receiver loss percentages, amendment 5.1), the transition ids whose delivery gap was right-censored by the trial end, the per-phase reverse-path asymmetry of amendment 6.4 (forward data-path bytes versus the reverse direction on the access links), and the controller CPU summary (null when the optional capture/controller_cpu.json record is absent, e.g. offline runs). The Python validator mapleleaf.measurement_evidence.validate_capture(document, workload=..., required_queue_ids=..., expected_transition_ids=..., source_execution_mode=..., transition_grace_s=...) additionally enforces the cross-field rules a JSON Schema cannot express: echo of workload identity, the shared start anchor as the only time origin, half-open phase-window assignment of probe replies, recomputed mean/nearest-rank-p95/sample-count agreement, exact queue-set equality with the external capture plan, bounded sample gaps and phase coverage, exact planned (phase, flow) reordering sets with sum(out_of_order)/sum(received)*100 aggregation, exact expected transition ids with strict monotonic clock order and gap recomputation (rule_applied_monotonic_s may complete up to transition_grace_s after the trial end for an M6A.1 batched application), strictly chronological route rule events with initial/mid-trial/teardown stage separation, the registered aggregate loss mean and order-defined goodput sum, and lost_replies equal to max(0, expected minus received).",
   "type": "object",
   "additionalProperties": false,
-  "allOf": [
-    {"$ref": "instrumentation-capture-v2.schema.json"},
-    {
-      "required": ["m6a1_diagnostics"],
-      "properties": {
-        "schema": {"const": "mapleleaf.instrumentation-capture-v3"}
-      }
-    }
+  "required": [
+    "schema",
+    "capture_kind",
+    "workload_id",
+    "seed",
+    "start_anchor",
+    "probe_observations",
+    "probe_rtt_by_phase",
+    "queue_capture",
+    "reordering_by_phase",
+    "transitions",
+    "route_rule_events",
+    "m6a1_diagnostics"
   ],
   "properties": {
     "schema": {
       "const": "mapleleaf.instrumentation-capture-v3",
       "description": "Capture schema family; v3 is additive over v2 and is what M6A.1-layout collected captures use."
     },
+    "capture_kind": {
+      "enum": ["synthetic", "measured"],
+      "description": "Provenance label agreeing with the Python validator: 'synthetic' names a marked synthetic live-format fixture (fixture_marker required, no source statement, every metric stays synthetic); 'measured' is reserved for an unmarked capture of a live-mininet source run (fixture_marker forbidden, caller must state the live-mininet source execution mode) and never covers a model quantity."
+    },
+    "fixture_marker": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Run-relative path of the synthetic fixture marker file (e.g. 'capture/FIXTURE') that visibly marks the source run directory as a synthetic live-format fixture. Required exactly when capture_kind is 'synthetic' (the marker must be visible in every synthetic capture document); forbidden when capture_kind is 'measured'."
+    },
+    "workload_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Workload identity echoed from the validated workload document this capture evidences; must match it exactly."
+    },
+    "seed": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Workload seed echoed from the validated workload document; must match it exactly."
+    },
+    "start_anchor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["wall_time_s", "monotonic_s"],
+      "description": "The shared wall/monotonic clock pair recorded at run start. The only time origin: the validator subtracts it from every recorded timestamp and never infers an origin from the data.",
+      "properties": {
+        "wall_time_s": {
+          "type": "number",
+          "description": "Wall-clock time at run start, unix epoch seconds (finite)."
+        },
+        "monotonic_s": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Raw monotonic clock reading at run start (finite, non-negative)."
+        }
+      }
+    },
+    "probe_observations": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Probe reply log in strictly increasing wall order. Only successful replies are recorded; failed probes are omitted, never imputed, and duplicate replies (ping '(DUP!)') are excluded, never counted as a received packet or an RTT sample.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["wall_time_s", "rtt_ms"],
+        "properties": {
+          "wall_time_s": {
+            "type": "number",
+            "description": "Wall-clock reply time, unix epoch seconds (finite)."
+          },
+          "rtt_ms": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": "Round-trip time in milliseconds (positive, finite)."
+          }
+        }
+      }
+    },
+    "probe_rtt_by_phase": {
+      "type": "object",
+      "description": "Claimed per-phase RTT statistics. Keys must be exactly the workload phase ids. Each value is recomputed offline from the probe replies assigned to the phase's half-open window [start_s, end_s) relative to the wall anchor; disagreement is rejected.",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["sample_count", "rtt_mean_ms", "rtt_p95_ms"],
+        "properties": {
+          "sample_count": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Number of probe replies inside the half-open phase window."
+          },
+          "rtt_mean_ms": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": "Arithmetic mean RTT in milliseconds of those replies."
+          },
+          "rtt_p95_ms": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": "Nearest-rank 95th percentile RTT in milliseconds (rank = ceil(0.95 * n) on the sorted sample), the same convention as mapleleaf.metrics."
+          }
+        }
+      }
+    },
+    "queue_capture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sample_interval_s", "queues"],
+      "description": "Per-egress-queue configuration snapshot and occupancy sample series. The queue set must equal the externally supplied required queue ids exactly: no missing, duplicate or overshoot queues. Occupancy samples carry the exact integer backlog from 'tc -s -j qdisc show dev <if>' JSON snapshots of the netem qdisc; appended 'tc -s class show' statistics never create or replace a netem sample.",
+      "properties": {
+        "sample_interval_s": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Declared occupancy sampling interval in seconds; consecutive sample gaps must not exceed twice this value."
+        },
+        "queues": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["queue_id", "htb_rate_bps", "netem_limit_packets", "occupancy_samples"],
+            "properties": {
+              "queue_id": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Egress queue identifier from the topology/capture plan."
+              },
+              "htb_rate_bps": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "HTB class rate in bits per second (exact integer)."
+              },
+              "netem_limit_packets": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "netem queue length limit in packets."
+              },
+              "occupancy_samples": {
+                "type": "array",
+                "minItems": 1,
+                "description": "Strictly chronological backlog samples; the sample span must cover every workload phase window.",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["monotonic_s", "backlog_bytes", "backlog_packets"],
+                  "properties": {
+                    "monotonic_s": {
+                      "type": "number",
+                      "minimum": 0,
+                      "description": "Raw monotonic clock reading at sampling time (finite, non-negative)."
+                    },
+                    "backlog_bytes": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "Exact netem qdisc backlog in bytes (from the JSON snapshot stats 'backlog'; never fabricated from rounded text)."
+                    },
+                    "backlog_packets": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "Exact netem qdisc backlog in packets (from the JSON snapshot stats 'qlen')."
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "reordering_by_phase": {
+      "type": "object",
+      "description": "Receiver reordering counts. Keys must be exactly the workload phase ids, and the flow keys inside each phase must be exactly the planned (phase, flow) set. Counts are real integers written explicitly (a zero is an explicit 0, never an omitted key), satisfy 0 <= out_of_order_packets <= received_packets, and each aggregated phase needs a positive total received count. out_of_order_pct must equal sum(out_of_order)/sum(received)*100; an unweighted per-flow mean is rejected.",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["flows", "out_of_order_pct"],
+        "properties": {
+          "flows": {
+            "type": "object",
+            "description": "Per-flow receiver counts, keyed by planned flow id.",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["received_packets", "out_of_order_packets"],
+              "properties": {
+                "received_packets": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "Packets received for the flow in the phase."
+                },
+                "out_of_order_packets": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "Packets observed out of order at the receiver (explicit 0 when none)."
+                }
+              }
+            }
+          },
+          "out_of_order_pct": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 100,
+            "description": "Aggregated phase reordering percentage: sum(out_of_order)/sum(received)*100 over the planned flows."
+          }
+        }
+      }
+    },
+    "transitions": {
+      "type": "array",
+      "description": "Route-transition packet-delivery evidence, one record per in-window switch-route decision whose application batch completed and was bracketed by probe deliveries. Terminology: 'packet delivery gap' (not a true outage, not an install latency). The transition ids must match the externally expected ids exactly, each once; records are keyed by identity and may appear in any list order. The bracketing delivery times and the rule application time are raw monotonic readings with strict order last_delivery_before < rule_applied < first_delivery_after, and packet_delivery_gap_ms must equal (first_after - last_before) * 1000. A decision whose application completed after the last recorded probe delivery with less than one probe interval left before the trial end is right-censored: it carries no gap record here and its id is listed in m6a1_diagnostics.censored_transitions instead.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "transition_id",
+          "rule_applied_monotonic_s",
+          "last_delivery_before_monotonic_s",
+          "first_delivery_after_monotonic_s",
+          "packet_delivery_gap_ms"
+        ],
+        "properties": {
+          "transition_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Transition identifier, numbered swap-001, swap-002, ... in in-window switch-route decision order."
+          },
+          "rule_applied_monotonic_s": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Raw monotonic clock reading when the new route's application batch COMPLETED (the latest install of the batch; finite)."
+          },
+          "last_delivery_before_monotonic_s": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Raw monotonic clock reading of the last successful delivery strictly before rule application (finite)."
+          },
+          "first_delivery_after_monotonic_s": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Raw monotonic clock reading of the first successful delivery strictly after rule application (finite)."
+          },
+          "packet_delivery_gap_ms": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Packet delivery gap in milliseconds: monotonic distance from the last delivery before rule application to the first delivery after it."
+          }
+        }
+      }
+    },
+    "route_rule_events": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Chronological rule log. Initial includes times at or before the run-start anchor. Mid-trial uses elapsed (0, trial_duration_s) and teardown begins at trial_duration_s. Route-carrying operations are counted separately by stage and an initial route-add is required.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["monotonic_s", "event_type"],
+        "properties": {
+          "monotonic_s": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Raw monotonic clock reading of the event (finite, non-negative)."
+          },
+          "event_type": {
+            "enum": ["route-add", "route-change", "route-remove", "table-miss", "other"],
+            "description": "Closed event-type vocabulary; the three route operations carry a route, table-miss and other entries do not."
+          }
+        }
+      }
+    },
     "m6a1_diagnostics": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["first_switch_phase", "controller_poll", "probe_coverage", "duplicate_replies", "receiver_flow_metrics"],
+      "required": [
+        "first_switch_phase",
+        "controller_poll",
+        "probe_coverage",
+        "duplicate_replies",
+        "receiver_flow_metrics",
+        "censored_transitions",
+        "reverse_path_asymmetry",
+        "controller_cpu"
+      ],
+      "description": "The additive M6A.1 diagnostics block: the M6A.1 evidence-class diagnostics the collector records (first-switch phase, controller poll summary with post-end teardown notes, per-phase probe coverage and lost replies, duplicate-reply accounting, receiver flow metrics, trial-end-censored transition ids, reverse-path asymmetry and the optional controller CPU summary).",
       "properties": {
         "first_switch_phase": {
           "enum": ["none", "uncongested", "congested", "inter-phase"],
@@ -34,7 +299,7 @@
             {
               "type": "object",
               "additionalProperties": false,
-              "required": ["poll_count", "nominal_interval_s", "error_polls", "max_interval_s", "mean_interval_s", "span"],
+              "required": ["poll_count", "nominal_interval_s", "error_polls", "max_interval_s", "mean_interval_s", "span", "teardown_notes"],
               "properties": {
                 "poll_count": {"type": "integer", "minimum": 1},
                 "nominal_interval_s": {"type": "number", "exclusiveMinimum": 0},
@@ -46,15 +311,20 @@
                   "minItems": 2,
                   "maxItems": 2,
                   "items": {"type": "number"}
+                },
+                "teardown_notes": {
+                  "type": "array",
+                  "description": "Non-blocking notes for polls AFTER the trial end (the live controller keeps polling until teardown): their error statuses, gaps crossing the trial end and missing interfaces are recorded here, never as blocking reasons. In-trial polls are still held to the full contract.",
+                  "items": {"type": "string", "minLength": 1}
                 }
               }
             }
           ],
-          "description": "Summary of raw/controller_polls.jsonl: poll count, the nominal interval, the number of error polls, the maximum and mean actual interval, and the poll span relative to the monotonic anchor. Null when no controller poll log exists (conventional arm)."
+          "description": "Summary of raw/controller_polls.jsonl: poll count, the nominal interval, the number of error polls, the maximum and mean actual interval, the poll span relative to the monotonic anchor, and the non-blocking post-end teardown notes. Null when no controller poll log exists (conventional arm)."
         },
         "probe_coverage": {
           "type": "object",
-          "description": "Per-phase probe coverage: expected replies from the probe interval, received replies actually parsed, and lost replies (expected minus received; null when the probe interval is unknown). Nothing is imputed: failed probes are simply absent.",
+          "description": "Per-phase probe coverage: expected replies from the probe interval, received replies actually parsed, and lost replies (max(0, expected minus received); null when the probe interval is unknown). Nothing is imputed: failed probes are simply absent, and a reply surplus over the nominal interval count is floored at zero lost replies, never a negative loss.",
           "additionalProperties": {
             "type": "object",
             "additionalProperties": false,
@@ -102,8 +372,65 @@
               }
             }
           }
+        },
+        "censored_transitions": {
+          "type": "array",
+          "description": "Transition ids (swap-NNN) whose packet delivery gap was right-censored by the trial end: the application batch completed after the last recorded probe delivery and the trial ended before a further delivery was due (less than one probe interval remained). No gap record is imputed for them; the rule application itself was still corroborated by its install batch.",
+          "items": {"type": "string", "minLength": 1}
+        },
+        "reverse_path_asymmetry": {
+          "type": "object",
+          "description": "Per-phase reverse-path asymmetry (amendment 6.4): the forward data-path byte volume versus the reverse direction on the access links of the source->destination data path. Forward bytes on the source host's access link are received by its switch; on the destination host's access link they are transmitted by its switch; the reverse direction is the opposite counter of the same interfaces. The ratio is null when no forward volume was observed. Diagnostic only.",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["forward_bytes", "reverse_bytes", "reverse_forward_ratio"],
+            "properties": {
+              "forward_bytes": {"type": "integer", "minimum": 0},
+              "reverse_bytes": {"type": "integer", "minimum": 0},
+              "reverse_forward_ratio": {"type": ["number", "null"], "minimum": 0}
+            }
+          }
+        },
+        "controller_cpu": {
+          "oneOf": [
+            {"type": "null"},
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["cpu_seconds", "elapsed_s", "cpu_fraction"],
+              "properties": {
+                "cpu_seconds": {"type": "number", "minimum": 0},
+                "elapsed_s": {"type": "number", "exclusiveMinimum": 0},
+                "cpu_fraction": {"type": "number", "minimum": 0}
+              }
+            }
+          ],
+          "description": "Summary of the optional capture/controller_cpu.json record (schema mapleleaf.controller-cpu-v1): controller CPU seconds ((utime_end - utime_start) + (stime_end - stime_start) ticks / clock_ticks_per_s) over the record's monotonic span, and the CPU fraction (cpu_seconds / elapsed_s). Null when the record is absent: it is required only for a live-mininet M6A.1 capture; offline runs may omit it."
         }
       }
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {"capture_kind": {"const": "synthetic"}},
+        "required": ["capture_kind"]
+      },
+      "then": {
+        "required": ["fixture_marker"],
+        "description": "A synthetic live-format capture must visibly carry its fixture marker (the additive provenance key of v2, carried unchanged by v3)."
+      }
+    },
+    {
+      "if": {
+        "properties": {"capture_kind": {"const": "measured"}},
+        "required": ["capture_kind"]
+      },
+      "then": {
+        "not": {"required": ["fixture_marker"]},
+        "description": "'measured' is reserved for unmarked captures with verified live-mininet source provenance; a marked fixture can never be measured."
+      }
+    }
+  ]
 }

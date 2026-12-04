@@ -18,7 +18,7 @@
     "iproute2": "iproute2-5.15.0",
     "mininet": "2.3.0",
     "openvswitch": "ovs-vsctl (Open vSwitch) 2.17.5",
-    "os-ken": "osken-manager 4.2.0"
+    "os-ken": "4.2.0"
   },
   "unreadable_fields": {}
 }

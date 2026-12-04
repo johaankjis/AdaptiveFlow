@@ -264,8 +264,11 @@ METRICS_LABEL = "synthetic"
 SCHEMA_NAME_V2 = "mapleleaf.instrumentation-capture-v2"
 #: M6A.1 addition: the additive v3 schema.  It carries everything v2
 #: documents carry, plus exactly one additive key ``m6a1_diagnostics``
-#: (first-switch phase, controller-poll summary, per-phase probe coverage,
-#: duplicate-reply accounting and receiver flow metrics), mirroring
+#: (first-switch phase, controller-poll summary with post-end teardown
+#: notes, per-phase probe coverage and lost replies, duplicate-reply
+#: accounting, receiver flow metrics, the trial-end-censored transition
+#: ids, the per-phase reverse-path asymmetry of amendment 6.4 and the
+#: optional controller-CPU summary), mirroring
 #: ``schemas/instrumentation-capture-v3.schema.json``.
 SCHEMA_NAME_V3 = "mapleleaf.instrumentation-capture-v3"
 SUPPORTED_SCHEMAS = (SCHEMA_NAME, SCHEMA_NAME_V2, SCHEMA_NAME_V3)
@@ -727,7 +730,12 @@ def _validate_reordering(
 
 
 def _validate_transitions(
-    anchor: dict[str, Any], trial_duration: float, expected_ids: list[str], transitions: Any
+    anchor: dict[str, Any],
+    trial_duration: float,
+    expected_ids: list[str],
+    transitions: Any,
+    *,
+    grace_s: float = 0.0,
 ) -> dict[str, Any]:
     label = "capture document transitions"
     if not isinstance(transitions, list):
@@ -765,8 +773,14 @@ def _validate_transitions(
                 f"({before}) < rule_applied_monotonic_s ({applied}) < "
                 f"first_delivery_after_monotonic_s ({after})"
             )
-        if not 0 < applied - anchor["monotonic_s"] < trial_duration:
-            _fail(f"{entry_label}.rule_applied_monotonic_s is outside the trial")
+        # The strict upper bound keeps the frozen v1/v2 boundary exactly:
+        # an application AT trial_duration_s is outside the trial.  Only
+        # a declared grace (M6A.1) extends the window, and then strictly.
+        if not 0 < applied - anchor["monotonic_s"] < trial_duration + grace_s:
+            _fail(
+                f"{entry_label}.rule_applied_monotonic_s is outside the trial"
+                + (f" even with the declared {grace_s}s completion grace" if grace_s > 0.0 else "")
+            )
         gap_ms = (after - before) * 1000.0
         _require_number(
             transition["packet_delivery_gap_ms"],
@@ -797,10 +811,34 @@ def _validate_transitions(
 
 #: First-switch-phase vocabulary (amendment 6.5).
 FIRST_SWITCH_PHASES = ("none", "uncongested", "congested", "inter-phase")
-_M6A1_KEYS = ("first_switch_phase", "controller_poll", "probe_coverage", "duplicate_replies", "receiver_flow_metrics")
-_POLL_SUMMARY_KEYS = ("poll_count", "nominal_interval_s", "error_polls", "max_interval_s", "mean_interval_s", "span")
+#: M6A.1 diagnostics keys (review fixes): the phase-1 set plus the additive
+#: review keys -- ``censored_transitions`` (transition ids whose delivery
+#: gap was right-censored by the trial end), ``reverse_path_asymmetry``
+#: (amendment 6.4) and ``controller_cpu`` (the optional
+#: ``capture/controller_cpu.json`` record's summary, null when absent).
+_M6A1_KEYS = (
+    "first_switch_phase",
+    "controller_poll",
+    "probe_coverage",
+    "duplicate_replies",
+    "receiver_flow_metrics",
+    "censored_transitions",
+    "reverse_path_asymmetry",
+    "controller_cpu",
+)
+_POLL_SUMMARY_KEYS = (
+    "poll_count",
+    "nominal_interval_s",
+    "error_polls",
+    "max_interval_s",
+    "mean_interval_s",
+    "span",
+    "teardown_notes",
+)
 _PROBE_COVERAGE_KEYS = ("expected_replies", "received_replies", "lost_replies")
 _FLOW_METRIC_KEYS = ("goodput_bps", "loss_pct")
+_REVERSE_ASYMMETRY_KEYS = ("forward_bytes", "reverse_bytes", "reverse_forward_ratio")
+_CONTROLLER_CPU_KEYS = ("cpu_seconds", "elapsed_s", "cpu_fraction")
 
 
 def _validate_m6a1_diagnostics(
@@ -832,6 +870,14 @@ def _validate_m6a1_diagnostics(
             _fail(f"{entry_label}.span must be a two-element list")
         for index, value in enumerate(span):
             _require_number(value, f"{entry_label}.span[{index}]")
+        # Post-end teardown notes: non-blocking diagnostics the collector
+        # records for error polls, gaps and missing interfaces whose
+        # monotonic time is after the trial end.
+        notes = poll["teardown_notes"]
+        if not isinstance(notes, list):
+            _fail(f"{entry_label}.teardown_notes must be a list of strings")
+        for index, note in enumerate(notes):
+            _require_str(note, f"{entry_label}.teardown_notes[{index}]")
     coverage = diagnostics["probe_coverage"]
     _require_mapping(coverage, f"{label}.probe_coverage")
     expected_ids = [phase["phase_id"] for phase in phases]
@@ -855,10 +901,15 @@ def _validate_m6a1_diagnostics(
         _require_int(received, f"{entry_label}.received_replies", minimum=0)
         if lost is not None:
             _require_int(lost, f"{entry_label}.lost_replies", minimum=0)
-        if expected is not None and lost is not None and lost != expected - received:
+        # Lost replies are floored at zero: a phase may hold MORE replies
+        # than the nominal interval count predicts (a reply inside the
+        # window plus boundary replies), and a surplus is never a negative
+        # loss -- it is recorded as zero lost replies, never imputed.
+        if expected is not None and lost is not None and lost != max(0, expected - received):
             _fail(
-                f"{entry_label}.lost_replies ({lost}) must equal expected "
-                f"{expected} minus received {received}; nothing is imputed"
+                f"{entry_label}.lost_replies ({lost}) must equal max(0, expected "
+                f"{expected} minus received {received}); nothing is imputed and "
+                f"a reply surplus is floored at zero"
             )
     _require_int(
         diagnostics["duplicate_replies"], f"{label}.duplicate_replies", minimum=0
@@ -917,6 +968,60 @@ def _validate_m6a1_diagnostics(
                 f"arithmetic mean of the per-flow receiver loss percentages "
                 f"({mean_loss}); the registered aggregate, amendment 5.1"
             )
+    # Transition ids whose delivery gap was right-censored by the trial end
+    # (the application completed after the last probe delivery and the trial
+    # ended before a further delivery was due): unique non-empty strings.
+    censored = diagnostics["censored_transitions"]
+    if not isinstance(censored, list):
+        _fail(f"{label}.censored_transitions must be a list of transition ids")
+    seen_ids: set[str] = set()
+    for index, transition_id in enumerate(censored):
+        _require_str(transition_id, f"{label}.censored_transitions[{index}]")
+        if transition_id in seen_ids:
+            _fail(
+                f"{label}.censored_transitions contains duplicate id "
+                f"{transition_id!r}"
+            )
+        seen_ids.add(transition_id)
+    # Reverse-path asymmetry (amendment 6.4): per phase, the forward
+    # data-path byte volume versus the reverse direction on the access
+    # links.  Diagnostic only; the ratio is null when no forward volume
+    # was observed (nothing is imputed).
+    asymmetry = diagnostics["reverse_path_asymmetry"]
+    _require_mapping(asymmetry, f"{label}.reverse_path_asymmetry")
+    missing = [phase_id for phase_id in expected_ids if phase_id not in asymmetry]
+    unknown = sorted(set(asymmetry) - set(expected_ids))
+    if missing or unknown:
+        _fail(
+            f"{label}.reverse_path_asymmetry keys must be exactly the workload "
+            f"phase ids; missing: {missing}, unexpected: {unknown}"
+        )
+    for phase in phases:
+        entry_label = f"{label}.reverse_path_asymmetry[{phase['phase_id']!r}]"
+        entry = asymmetry[phase["phase_id"]]
+        _require_mapping(entry, entry_label)
+        _require_keys(entry, entry_label, _REVERSE_ASYMMETRY_KEYS)
+        _require_int(entry["forward_bytes"], f"{entry_label}.forward_bytes", minimum=0)
+        _require_int(entry["reverse_bytes"], f"{entry_label}.reverse_bytes", minimum=0)
+        ratio = entry["reverse_forward_ratio"]
+        if ratio is not None:
+            _require_number(ratio, f"{entry_label}.reverse_forward_ratio", minimum=0.0)
+        elif entry["forward_bytes"] > 0:
+            _fail(
+                f"{entry_label}.reverse_forward_ratio must carry the "
+                f"reverse-to-forward byte ratio whenever forward_bytes is "
+                f"positive; a null ratio is reserved for a zero forward volume"
+            )
+    # Controller CPU (the optional capture/controller_cpu.json record's
+    # summary): null when the record is absent (offline runs).
+    cpu = diagnostics["controller_cpu"]
+    if cpu is not None:
+        entry_label = f"{label}.controller_cpu"
+        _require_mapping(cpu, entry_label)
+        _require_keys(cpu, entry_label, _CONTROLLER_CPU_KEYS)
+        _require_number(cpu["cpu_seconds"], f"{entry_label}.cpu_seconds", minimum=0.0)
+        _require_number(cpu["elapsed_s"], f"{entry_label}.elapsed_s", exclusive_minimum=0.0)
+        _require_number(cpu["cpu_fraction"], f"{entry_label}.cpu_fraction", minimum=0.0)
 
 
 def _validate_route_events(
@@ -977,6 +1082,7 @@ def validate_capture(
     required_queue_ids: Any,
     expected_transition_ids: Any,
     source_execution_mode: str | None = None,
+    transition_grace_s: float = 0.0,
 ) -> dict[str, Any]:
     """Validate one instrumentation capture document (v1 or v2).
 
@@ -1004,6 +1110,13 @@ def validate_capture(
             documents are accepted only when this is ``"live-mininet"``;
             synthetic fixture documents are accepted only WITHOUT any
             source statement (the labels are kept strictly separated).
+        transition_grace_s: Optional completion grace (seconds) for M6A.1
+            batched route applications: a switch-route decision just before
+            the trial end may complete its install batch up to this long
+            after the trial end, so ``rule_applied_monotonic_s`` is accepted
+            inside ``(0, trial_duration_s + transition_grace_s)``.  The
+            default 0.0 keeps the frozen ``(0, trial_duration_s)`` window
+            of v1/v2 documents exactly as before.
 
     Returns:
         A JSON-native diagnostic summary dict::
@@ -1066,6 +1179,9 @@ def validate_capture(
     )
     expected_transitions = _require_id_collection(
         expected_transition_ids, "expected_transition_ids", allow_empty=True
+    )
+    _require_number(
+        transition_grace_s, "transition_grace_s", minimum=0.0
     )
 
     _require_mapping(document, "capture document")
@@ -1171,7 +1287,8 @@ def validate_capture(
         phases, document["reordering_by_phase"]
     )
     gaps = _validate_transitions(
-        anchor, workload["trial_duration_s"], expected_transitions, document["transitions"]
+        anchor, workload["trial_duration_s"], expected_transitions, document["transitions"],
+        grace_s=float(transition_grace_s),
     )
     if schema == SCHEMA_NAME_V3 and "m6a1_diagnostics" not in document:
         _fail(
@@ -1214,9 +1331,11 @@ def validate_capture(
     }
     if kind == MEASURED_KIND:
         summary["source_execution_mode"] = SOURCE_EXECUTION_MODE_LIVE
-    elif schema == SCHEMA_NAME_V2:
+    elif schema in (SCHEMA_NAME_V2, SCHEMA_NAME_V3):
         # Synthetic live-format captures keep their marker visible in the
         # diagnostic summary too (the marker names the run-relative file
         # that visibly flags the source directory as a synthetic fixture).
+        # Review fix: v3 synthetic captures carry the marker the same way
+        # v2 ones do -- it was previously dropped from the summary.
         summary[FIXTURE_MARKER_KEY] = document[FIXTURE_MARKER_KEY]
     return summary
