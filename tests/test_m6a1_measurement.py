@@ -131,7 +131,7 @@ def _controller_poll_lines() -> list[str]:
             "timestamp_s": ANCHOR_MONOTONIC_S + elapsed + offset,
             "interval_s": None if index == 0 else NOMINAL_CONTROLLER_POLL_INTERVAL_S,
             "nominal_interval_s": NOMINAL_CONTROLLER_POLL_INTERVAL_S,
-            "interfaces_read": len(PLANNED_INTERFACES),
+            "interfaces_read": sorted(PLANNED_INTERFACES),
             "status": "warm-up" if index == 0 else "decided",
         }
         lines.append(json.dumps(record, sort_keys=True))
@@ -885,6 +885,40 @@ class EvidenceClassBlockingTest(M6A1TestCase):
 
         report, text = self._blocked(mutate)
         self.assertIn("names policy 'some-other-policy', expected", text)
+
+    # Manager integration fix: the controller (worker A, mapleleaf.policy_loop)
+    # writes interfaces_read as the sorted list of interface names it read;
+    # every planned interface must be among them on every non-error poll.
+    def test_poll_missing_a_planned_interface_blocks(self):
+        dropped = sorted(PLANNED_INTERFACES)[0]
+
+        def mutate(run):
+            m5e._edit_jsonl_file(
+                run / "raw/controller_polls.jsonl",
+                lambda records: [
+                    {**record, "interfaces_read": [
+                        name for name in record["interfaces_read"] if name != dropped]}
+                    if i == 4 else record
+                    for i, record in enumerate(records)
+                ],
+            )
+
+        report, text = self._blocked(mutate)
+        self.assertIn(f"did not read the planned interfaces ['{dropped}']", text)
+
+    def test_poll_interfaces_read_count_instead_of_names_blocks(self):
+        def mutate(run):
+            m5e._edit_jsonl_file(
+                run / "raw/controller_polls.jsonl",
+                lambda records: [
+                    {**record, "interfaces_read": len(record["interfaces_read"])}
+                    if i == 2 else record
+                    for i, record in enumerate(records)
+                ],
+            )
+
+        report, text = self._blocked(mutate)
+        self.assertIn("interfaces_read must be the sorted list", text)
 
     # --- Receiver-side iperf3 evidence -----------------------------------
 

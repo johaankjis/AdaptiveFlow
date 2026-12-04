@@ -256,7 +256,7 @@ import json
 import math
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from . import metrics
 from .decision_log import read_decision_log
@@ -696,10 +696,17 @@ def parse_controller_poll_log(path: str | Path) -> list[dict[str, Any]]:
             )
         if not isinstance(record["policy_id"], str) or not record["policy_id"]:
             raise ValueError(f"poll log line {position}: policy_id must be a non-empty string")
-        for key in ("poll_index", "interfaces_read"):
-            value = record[key]
-            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                raise ValueError(f"poll log line {position}: {key} must be an integer >= 0")
+        value = record["poll_index"]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(f"poll log line {position}: poll_index must be an integer >= 0")
+        names = record["interfaces_read"]
+        if (not isinstance(names, list)
+                or not all(isinstance(name, str) and name for name in names)
+                or names != sorted(set(names))):
+            raise ValueError(
+                f"poll log line {position}: interfaces_read must be the sorted list "
+                f"of unique interface names the controller read"
+            )
         for key in ("monotonic_s", "timestamp_s", "nominal_interval_s"):
             _require_finite_number(record[key], f"poll log line {position}: {key}")
         if record["monotonic_s"] < 0:
@@ -1341,7 +1348,7 @@ def _check_controller_poll_log(
     records: list[dict[str, Any]],
     *,
     expected_policy_id: str | None,
-    planned_interface_count: int,
+    planned_interfaces: Sequence[str],
     trial_duration_s: float,
     anchor: dict[str, Any],
     nominal_fallback_s: float,
@@ -1416,11 +1423,13 @@ def _check_controller_poll_log(
             )
             break
     for record in records:
-        if record["interfaces_read"] != planned_interface_count:
+        if record["status"] == "error":
+            continue  # error polls are reported separately; they may stop early
+        missing = sorted(set(planned_interfaces) - set(record["interfaces_read"]))
+        if missing:
             reasons.append(
                 f"inconsistent: {_POLL_LOG_REL} - poll {record['poll_index']} "
-                f"read {record['interfaces_read']} interfaces, expected the "
-                f"{planned_interface_count} planned interfaces"
+                f"did not read the planned interfaces {missing}"
             )
             break
     first_relative = records[0]["monotonic_s"] - anchor["monotonic_s"]
@@ -1546,7 +1555,7 @@ def _validate_poll_log_for_layout(
     return _check_controller_poll_log(
         records,
         expected_policy_id=policy_id,
-        planned_interface_count=len(plan["planned_interfaces"]),
+        planned_interfaces=plan["planned_interfaces"],
         trial_duration_s=trial_duration_s,
         anchor=anchor,
         nominal_fallback_s=plan["nominal_controller_poll_interval_s"],
