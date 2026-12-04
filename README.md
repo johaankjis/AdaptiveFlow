@@ -116,4 +116,8 @@ for checking instrumentation before operator-led validation.
 M5D adds [offline framework verification and the operator checklist](docs/m5d-final-readiness.md)
 for final experimental preparation.
 
+M5E records the approved protocol amendment, freezes the reserve-seed
+prediction companion and adds the AdaptiveFlow execution engine and
+measurement collector; see [M5E status and operator checks](docs/m5e-operator-validation.md).
+
 M1 covers the environment audit and baseline design. M2A defines the approved offline routing baseline. M2B implements the isolated Ubuntu 24.04.5 LTS Mininet + OpenFlow 1.3 baseline and awaits live validation on the operator's Ubuntu PC. M2C generates publication-quality figures from the recorded M2B trial summaries. M3 adds a reactive congestion-aware routing policy with decision logging and comparison figures. See the [milestone roadmap](ROADMAP.md) for the audit, prerequisites, and acceptance criteria.
