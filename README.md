@@ -124,4 +124,6 @@ M5F verifies the four-arm framework and capture contract offline. The
 [M5F operator checklist](docs/m5f-operator-validation.md) gives Ubuntu
 acceptance commands and the remaining live integration and measurement gates.
 
+M6A.1 connects both AdaptiveFlow arms to the emulation controller and runner. It adds the live instrumentation the approved amendment requires (clock anchor, exact `tc` JSON queue samples, per-port telemetry, receiver reports, environment and controller CPU records), and block and session runners with the 30 s cooldown and purpose gating. Everything is verified offline; nothing has been measured yet. See the [M6A.1 status and Ubuntu runbook](docs/m6a1-operator-runbook.md).
+
 M1 covers the environment audit and baseline design. M2A defines the approved offline routing baseline. M2B implements the isolated Ubuntu 24.04.5 LTS Mininet + OpenFlow 1.3 baseline and awaits live validation on the operator's Ubuntu PC. M2C generates publication-quality figures from the recorded M2B trial summaries. M3 adds a reactive congestion-aware routing policy with decision logging and comparison figures. See the [milestone roadmap](ROADMAP.md) for the audit, prerequisites, and acceptance criteria.

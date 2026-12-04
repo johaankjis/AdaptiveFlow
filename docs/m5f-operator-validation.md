@@ -16,6 +16,8 @@ Implemented and verified offline in M5F (simulated or synthetic evidence only):
 | Probe accounting | `(DUP!)` replies add neither a received packet nor an RTT sample. |
 | Numerical reproducibility | Float sums that reach serialised output use a fixed left-to-right order (`mapleleaf.numeric.sequential_float_sum`, `adaptiveflow.simulator.plain_sum`). The two queue-model route sums in `adaptiveflow/queueing.py` still use the built-in `sum`; they are exact because every diamond route has two core links, and a topology with three or more core links per route would need the same fix. All 2,880 files of 480 mock runs (seeds 3001–3040, all arms, both topologies, both execution paths) and the fixture capture are byte-identical on Python 3.11.2 and 3.14.10. See [numerical reproducibility](m5f-numerical-reproducibility.md). |
 
+> **Superseded in part by M6A.1:** the controller connection and live capture production in the first two items below are now implemented and verified offline. See [M6A.1 status](m6a1-operator-runbook.md). They are still unverified on Ubuntu.
+
 Not yet verified, because it needs the live system:
 
 - AdaptiveFlow is not connected to the live controller. `mapleleaf/controller.py` and `mapleleaf/mininet_adapter.py` are unchanged, and connecting them needs Johaan's approval.
