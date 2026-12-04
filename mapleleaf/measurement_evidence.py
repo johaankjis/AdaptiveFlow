@@ -20,11 +20,19 @@ Safety boundary
   physical interfaces, files, subprocesses or the historical audit
   (``mapleleaf.measurement_audit``).  ``validate_capture`` is pure: it
   reads its arguments and returns or raises, mutating nothing.
-* The only accepted ``capture_kind`` is ``"synthetic"``: the contract is
-  scoped to offline SYNTHETIC FIXTURES.  Every metric described by a
-  capture document is and stays synthetic; the diagnostic summary labels
-  them ``"synthetic"`` explicitly and this module never claims a measured,
-  live or verified result.
+* The default ``capture_kind`` is ``"synthetic"``: the contract was scoped
+  to offline SYNTHETIC FIXTURES at M5C and that behaviour is unchanged --
+  every metric described by a synthetic capture document stays synthetic,
+  the diagnostic summary labels them ``"synthetic"`` explicitly and never
+  claims a measured, live or verified result.  M5E adds exactly one
+  conditionally accepted kind, ``"measured"``: it is accepted ONLY when
+  the caller explicitly states that the source run's ``execution_mode``
+  is ``live-mininet`` (the ``source_execution_mode`` argument).  A model
+  quantity (``reorder_exposed_pct``, queue-model delay, predictions, ...)
+  can never be accepted as measured evidence: a measured document carrying
+  any of the reserved model-quantity field names is rejected, and the
+  synthetic and measured labels are kept strictly separated (a synthetic
+  fixture document takes no source statement, a measured one requires it).
 * Terminology: a transition's delivery evidence is a *packet delivery gap*
   -- the monotonic distance from the last successful delivery before rule
   application to the first delivery after it.  It is NOT a "true outage"
@@ -53,7 +61,10 @@ required and unexpected keys are rejected):
 ``schema``
     ``"mapleleaf.instrumentation-capture-v1"`` (const).
 ``capture_kind``
-    ``"synthetic"`` (const; the only accepted kind at this stage).
+    ``"synthetic"`` (the fixture kind, accepted with no source statement)
+    or ``"measured"`` (accepted ONLY when the caller passes
+    ``source_execution_mode="live-mininet"``; a model quantity can never
+    be accepted as measured).
 ``workload_id``, ``seed``
     Workload identity echoed from the supplied validated workload; both
     must match it exactly.
@@ -172,18 +183,43 @@ from .workload import WorkloadValidationError, validate_workload
 __all__ = [
     "CaptureValidationError",
     "CAPTURE_KIND",
+    "CAPTURE_KINDS",
     "ENTRY_KINDS",
     "EVENT_STAGES",
+    "MEASURED_KIND",
+    "MEASURED_METRICS_LABEL",
     "METRICS_LABEL",
+    "MODEL_QUANTITY_FIELDS",
     "ROUTE_CARRYING_EVENT_TYPES",
     "ROUTE_EVENT_TYPES",
     "SCHEMA_NAME",
+    "SOURCE_EXECUTION_MODE_LIVE",
     "validate_capture",
 ]
 
 SCHEMA_NAME = "mapleleaf.instrumentation-capture-v1"
 CAPTURE_KIND = "synthetic"
 METRICS_LABEL = "synthetic"
+
+#: M5E addition: the single conditionally accepted non-synthetic kind.
+#: "measured" is accepted only when the caller states the source run's
+#: ``execution_mode`` is ``live-mininet`` (never for a model quantity).
+MEASURED_KIND = "measured"
+MEASURED_METRICS_LABEL = "measured"
+CAPTURE_KINDS = (CAPTURE_KIND, MEASURED_KIND)
+SOURCE_EXECUTION_MODE_LIVE = "live-mininet"
+
+#: Reserved model-quantity field names.  A capture document that carries
+#: any of these keys can never be accepted as measured evidence: they are
+#: simulator/queueing-model outputs, not readings from a live run.
+MODEL_QUANTITY_FIELDS = (
+    "reorder_exposed_pct",
+    "reorder_exposure",
+    "queue_model_delay_ms",
+    "queue_model_delay_s",
+    "prediction",
+    "predictions",
+)
 
 ROUTE_CARRYING_EVENT_TYPES = ("route-add", "route-change", "route-remove")
 ROUTE_EVENT_TYPES = (*ROUTE_CARRYING_EVENT_TYPES, "table-miss", "other")
@@ -320,6 +356,29 @@ def _nearest_rank_p95(values: list[float]) -> float:
     ordered = sorted(values)
     rank = max(1, math.ceil(0.95 * len(ordered)))
     return ordered[rank - 1]
+
+
+def _reject_model_quantities(value: Any, label: str) -> None:
+    """Reject reserved model-quantity fields anywhere in a measured document.
+
+    Model outputs (reorder exposure, queue-model delay, predictions) are
+    simulated quantities; they can never be accepted as measured evidence,
+    so a measured capture document must not carry any of the reserved
+    field names at any nesting depth.
+    """
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key in MODEL_QUANTITY_FIELDS:
+                _fail(
+                    f"{label} contains the model quantity {key!r}; model "
+                    f"outputs such as reorder exposure, queue-model delay "
+                    f"and predictions can never be accepted as measured "
+                    f"evidence"
+                )
+            _reject_model_quantities(item, f"{label}[{key!r}]")
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            _reject_model_quantities(item, f"{label}[{index}]")
 
 
 def _validate_start_anchor(document: dict[str, Any]) -> dict[str, Any]:
@@ -715,6 +774,7 @@ def validate_capture(
     workload: Any,
     required_queue_ids: Any,
     expected_transition_ids: Any,
+    source_execution_mode: str | None = None,
 ) -> dict[str, Any]:
     """Validate one ``mapleleaf.instrumentation-capture-v1`` document.
 
@@ -730,17 +790,23 @@ def validate_capture(
         expected_transition_ids: The expected transition ids, supplied from
             outside by the (mock) decision ledger; may be empty, in which
             case the capture must record no transitions.
+        source_execution_mode: The execution mode of the source run the
+            caller states this capture was collected from.  ``"measured"``
+            documents are accepted only when this is ``"live-mininet"``;
+            synthetic fixture documents are accepted only WITHOUT any
+            source statement (the labels are kept strictly separated).
 
     Returns:
         A JSON-native diagnostic summary dict::
 
             {
               "schema": "mapleleaf.instrumentation-capture-v1",
-              "capture_kind": "synthetic",
-              "metrics_label": "synthetic",
+              "capture_kind": "synthetic" | "measured",
+              "metrics_label": "synthetic" | "measured",
               "valid": true,
               "workload_id": <echoed>,
               "seed": <echoed>,
+              "source_execution_mode": "live-mininet",   # measured only
               "diagnostics": {
                 "probe_rtt": {
                   "phase_sample_counts": {phase_id: count},
@@ -763,8 +829,10 @@ def validate_capture(
                   "entry_kind_counts": {"route-carrying": n, "table-miss": n,
                                         "other": n}}}}
 
-        All reported metrics are synthetic; the summary never claims a
-        measured, live or verified result.
+        A synthetic document's summary labels every metric ``"synthetic"``
+        and never claims a measured, live or verified result; a measured
+        document's summary is labelled ``"measured"`` and records the
+        stated ``live-mininet`` source execution mode.
 
     Raises:
         CaptureValidationError: A :class:`ValueError` subclass raised with
@@ -796,11 +864,29 @@ def validate_capture(
             f"capture document schema must be {SCHEMA_NAME!r}, "
             f"got {document['schema']!r}"
         )
-    if document["capture_kind"] != CAPTURE_KIND:
+    kind = document["capture_kind"]
+    if kind not in CAPTURE_KINDS:
         _fail(
             f"capture document capture_kind must be {CAPTURE_KIND!r} at this "
             f"stage (the only accepted kind; metrics stay synthetic), "
-            f"got {document['capture_kind']!r}"
+            f"got {kind!r}"
+        )
+    if kind == MEASURED_KIND:
+        if source_execution_mode != SOURCE_EXECUTION_MODE_LIVE:
+            _fail(
+                f"capture document capture_kind {MEASURED_KIND!r} is accepted "
+                f"only when the caller states the source run's execution_mode "
+                f"is {SOURCE_EXECUTION_MODE_LIVE!r}; without that statement "
+                f"only the fixture kind {CAPTURE_KIND!r} is accepted "
+                f"(got source_execution_mode={source_execution_mode!r})"
+            )
+        _reject_model_quantities(document, "capture document")
+    elif source_execution_mode is not None:
+        _fail(
+            f"a {CAPTURE_KIND!r} capture is an offline fixture document and "
+            f"takes no source_execution_mode statement "
+            f"(got {source_execution_mode!r}); the synthetic and measured "
+            f"labels are kept strictly separated"
         )
     _require_str(document["workload_id"], "capture document workload_id")
     _require_int(document["seed"], "capture document seed", minimum=0)
@@ -831,10 +917,10 @@ def validate_capture(
         anchor, workload["trial_duration_s"], expected_transitions, document["transitions"]
     )
 
-    return {
+    summary: dict[str, Any] = {
         "schema": SCHEMA_NAME,
-        "capture_kind": CAPTURE_KIND,
-        "metrics_label": METRICS_LABEL,
+        "capture_kind": kind,
+        "metrics_label": MEASURED_METRICS_LABEL if kind == MEASURED_KIND else METRICS_LABEL,
         "valid": True,
         "workload_id": workload["workload_id"],
         "seed": workload["seed"],
@@ -863,3 +949,6 @@ def validate_capture(
             "route_rule_events": _validate_route_events(anchor, workload, document["route_rule_events"]),
         },
     }
+    if kind == MEASURED_KIND:
+        summary["source_execution_mode"] = SOURCE_EXECUTION_MODE_LIVE
+    return summary
