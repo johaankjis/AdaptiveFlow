@@ -21,12 +21,18 @@ submitted without Johaan's approval.
 - Historical artifacts (`/tmp/mdemo-study-artifacts`, `artifacts/`) are
   read-only.
 - **Evidence labels are never mixed:**
-  - *measured* is recorded Mininet data: runs m2b-run-001/002 (conventional)
-    and m3.2-run-006/007 (reactive);
+  - *measured* is recorded Mininet data. The only measured values in the
+    repository are the operator-reported recorded summaries in
+    `adaptiveflow/validation.py` (`RECORDED_M4B`): runs m2b-run-001/002
+    (conventional) and m3.2-run-006/007 (reactive). Their raw recordings are on
+    the operator's Ubuntu host, not in the repository. **Correction
+    (18:40 ET):** the folders of the same names under
+    `/tmp/mdemo-study-artifacts` are synthetic fixtures (`offline-dry-run`,
+    `m3.3-synthetic-fixture`) and are never reported as measured;
   - *simulated* is fluid and queue model output (M4B and M4C);
   - *synthetic* is a fixture.
 - No measurement, reference or number is invented. Every figure in the paper
-  traces to a file in the repository or to `/tmp/mdemo-study-artifacts`.
+  traces to a file in the repository.
 - The prospective study (pilot or formal) has not been run. Results that do
   not exist are labelled preliminary or absent; no statistical significance
   is claimed.
