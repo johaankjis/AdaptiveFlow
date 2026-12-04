@@ -13,17 +13,22 @@ from pathlib import Path
 from typing import Any, Mapping, Protocol, Sequence, runtime_checkable
 
 __all__ = [
+    "CONTROLLER_POLL_LOG_FILENAME",
     "ControllerEvent",
     "DEFAULT_CONTROLLER_HOST",
+    "DEFAULT_CONTROLLER_POLL_INTERVAL_S",
     "DEFAULT_CONTROLLER_PORT",
     "DEFAULT_POLL_INTERVAL_S",
     "DEFAULT_PROBE_INTERVAL_S",
     "DEFAULT_SUBNET_PREFIX",
     "ENV_CONTROLLER_EVENTS",
     "ENV_CONTROLLER_PLAN",
+    "ENV_CONTROLLER_POLLS",
     "ENV_CONTROLLER_READY",
     "ENV_DECISION_LOG",
+    "ENV_POLICY_ENGINE",
     "ENV_ROUTING_POLICY",
+    "ROOT_COMMAND_ALLOWLIST",
     "ROUTING_POLICY_CONVENTIONAL",
     "ROUTING_POLICY_REACTIVE",
     "EmulationBackend",
@@ -33,6 +38,7 @@ __all__ = [
     "ManagedProcess",
     "POLICY_ID_BASELINE",
     "POLICY_VERSION_BASELINE",
+    "RootCommandRunner",
     "RoutePlan",
     "SUMMARY_SCHEMA_NAME",
     "SmokeTestResult",
@@ -61,6 +67,18 @@ ENV_ROUTING_POLICY = "MAPLELEAF_ROUTING_POLICY"
 ENV_DECISION_LOG = "MAPLELEAF_DECISION_LOG"
 ROUTING_POLICY_CONVENTIONAL = "conventional-shortest-path"
 ROUTING_POLICY_REACTIVE = "reactive-congestion-v1"
+#: M6A.1: an external policy engine, ``"package.module:factory"``.  A routing
+#: policy other than conventional or reactive needs it (and a decision log).
+ENV_POLICY_ENGINE = "MAPLELEAF_POLICY_ENGINE"
+#: M6A.1: path of the controller poll log (``mapleleaf.controller-poll-v1``
+#: JSONL, one line per policy-loop poll) written for every dynamic policy.
+ENV_CONTROLLER_POLLS = "MAPLELEAF_CONTROLLER_POLLS"
+#: File name of the poll log inside a trial's ``raw/`` directory.
+CONTROLLER_POLL_LOG_FILENAME = "controller_polls.jsonl"
+#: Nominal policy-loop poll interval of the controller (seconds).
+DEFAULT_CONTROLLER_POLL_INTERVAL_S = 0.5
+#: The only programs ``run_root_command`` may run in the root namespace.
+ROOT_COMMAND_ALLOWLIST = ("tc", "ip")
 
 UBUNTU_REFERENCE_ENV: Mapping[str, str] = {
     "os": "Ubuntu 24.04.5 LTS (amd64)",
@@ -406,6 +424,19 @@ class ManagedProcess(Protocol):
     def terminate(self) -> None: ...
 
     def kill(self) -> None: ...
+
+
+@runtime_checkable
+class RootCommandRunner(Protocol):
+    """M6A.1: run an allow-listed (``tc``/``ip``) command in the root namespace.
+
+    Kept separate from :class:`EmulationBackend` so existing backends that do
+    not offer it still satisfy that protocol.
+    """
+
+    def run_root_command(
+        self, argv: Sequence[str], *, timeout_s: float
+    ) -> HostCommandResult: ...
 
 
 @runtime_checkable

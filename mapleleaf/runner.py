@@ -24,9 +24,12 @@ from typing import Any, Callable, Mapping, Sequence
 
 from mapleleaf import metrics
 from mapleleaf.emulation_contracts import (
+    CONTROLLER_POLL_LOG_FILENAME,
     DEFAULT_CONTROLLER_HOST,
+    DEFAULT_CONTROLLER_POLL_INTERVAL_S,
     DEFAULT_CONTROLLER_PORT,
     DEFAULT_POLL_INTERVAL_S,
+    ENV_ROUTING_POLICY,
     DEFAULT_PROBE_INTERVAL_S,
     POLICY_ID_BASELINE,
     POLICY_VERSION_BASELINE,
@@ -47,9 +50,13 @@ from mapleleaf.numeric import sequential_float_sum
 from mapleleaf.routing import shortest_path
 from mapleleaf.topology import Topology, load_topology
 from mapleleaf.workload import (
+    CONGESTED_END_S,
+    CONGESTED_START_S,
     ENDPOINT_DST,
     ENDPOINT_SRC,
     TRIAL_DURATION_S,
+    UNCONGESTED_END_S,
+    UNCONGESTED_START_S,
     generate_workload,
     write_workload,
 )
@@ -275,6 +282,196 @@ def _plan_route_links(plan: RoutePlan) -> frozenset[str]:
     return frozenset()
 
 
+#: Offline-mock stand-ins for ``tc -V`` / ``ip -V`` and the queue layout.
+_MOCK_TC_VERSION = "tc utility, iproute2-6.1.0 (offline mock)"
+_MOCK_IP_VERSION = "ip utility, iproute2-6.1.0 (offline mock)"
+_MOCK_NETEM_LIMIT_PACKETS = 1000
+_MOCK_PACKET_BYTES = 1500
+#: Spacing of the synthetic flow-mod events of one route change (seconds).
+_MOCK_FLOW_MOD_STEP_S = 0.0001
+
+
+def _mock_offered_rate_bps(t_s: float, uncongested_bps: float, congested_bps: float) -> float:
+    """Offered rate of the managed h1->h2 aggregate at trial time ``t_s``."""
+    if UNCONGESTED_START_S <= t_s < UNCONGESTED_END_S:
+        return float(uncongested_bps)
+    if CONGESTED_START_S <= t_s < CONGESTED_END_S:
+        return float(congested_bps)
+    return 0.0
+
+
+def _mock_route_rates(plan: RoutePlan, route: Sequence[str] | None, offered_bps: float):
+    """Fluid rates of ``offered_bps`` along ``route`` per interface direction.
+
+    Returns ``(rates, pressure)``: ``rates[(interface, counter)]`` in bit/s,
+    where the upstream switch port of a hop transmits (``tx_bytes``) and the
+    downstream switch port receives (``rx_bytes``) the same rate, and each
+    hop carries at most its capacity (the excess is dropped at that egress);
+    ``pressure[interface]`` is the offered/capacity ratio at each egress.
+    """
+    rates: dict[tuple[str, str], float] = {}
+    pressure: dict[str, float] = {}
+    if route is None or offered_bps <= 0:
+        return rates, pressure
+    port_of = {(b.switch_id, b.peer_id): b for b in plan.port_bindings}
+    rate = float(offered_bps)
+    for u, v in zip(route, route[1:]):
+        upstream, downstream = port_of.get((u, v)), port_of.get((v, u))
+        binding = upstream or downstream
+        if binding is None:
+            raise ValueError(f"route hop {u}->{v} has no port binding")
+        incoming = rate
+        rate = min(rate, float(binding.capacity_bps))
+        if upstream is not None:
+            key = (upstream.interface_name, "tx_bytes")
+            rates[key] = rates.get(key, 0.0) + rate
+            pressure[upstream.interface_name] = incoming / binding.capacity_bps
+        if downstream is not None:
+            key = (downstream.interface_name, "rx_bytes")
+            rates[key] = rates.get(key, 0.0) + rate
+    return rates, pressure
+
+
+class _MockPolicyController:
+    """The offline mock's stand-in for the controller's policy loop (M6A.1).
+
+    It runs the REAL engine (the reactive engine, or the external engine
+    loaded from its spec) through the shared :mod:`mapleleaf.policy_loop`
+    with the same plan document, candidate rules and engine construction as
+    the live controller.  Polls run every nominal interval from the trial
+    origin; each reads deterministic synthetic counters (``tx_bytes`` and
+    ``rx_bytes`` of every port binding, integrated from a fluid model of
+    the managed aggregate on the route currently installed).  Route changes
+    are written as ``flow_mod_remove``/``flow_mod_install`` controller events
+    carrying the route, timed just after the deciding poll.
+    """
+
+    def __init__(self, backend: "OfflineMockBackend", plan: RoutePlan, config,
+                 events_path: Path) -> None:
+        from mapleleaf.controller import (
+            ControllerEventLog,
+            ControllerPlanError,
+            CandidateRuleForwarding,
+            build_policy_engine,
+            build_policy_loop,
+            load_controller_configuration,
+            loop_error_event_type,
+            topology_from_plan,
+            validate_candidate_rules,
+        )
+        from mapleleaf.mininet_adapter import (
+            CONTROLLER_PLAN_FILENAME,
+            write_controller_plan_document,
+        )
+        from mapleleaf.policy_loop import snapshot_interfaces
+
+        self._backend = backend
+        self._plan = plan
+        self._config = config
+        self._events_path = events_path
+        self._plan_error = ControllerPlanError
+        self.interval_s = float(backend.controller_poll_interval_s)
+        self.plan_path = events_path.parent / CONTROLLER_PLAN_FILENAME
+        write_controller_plan_document(self.plan_path, plan, config.policy_id)
+        _, candidates = load_controller_configuration(self.plan_path)
+        validate_candidate_rules(topology_from_plan(plan), candidates)
+        self._candidates = candidates
+        self._switch_of = {dpid: sw for sw, dpid in plan.switch_dpids.items()}
+        self.forwarding = CandidateRuleForwarding(self._apply)
+        self.engine = build_policy_engine(
+            plan, config, self.forwarding, nominal_interval_s=self.interval_s)
+        self.active_route: tuple[str, ...] | None = tuple(self.engine.current_route)
+        self._interfaces = snapshot_interfaces(plan)
+        self._counters = {(name, counter): 0.0 for name in self._interfaces
+                          for counter in ("tx_bytes", "rx_bytes")}
+        self.pressure: dict[str, float] = {}
+        self._now_mono = 0.0
+        self._now_wall = 0.0
+        self._seq = 0
+        self.loop = build_policy_loop(
+            plan, config, self.engine,
+            read_snapshot=self._snapshot,
+            monotonic_clock=lambda: self._now_mono,
+            wall_clock=lambda: self._now_wall,
+            nominal_interval_s=self.interval_s,
+        )
+        self._error_event = loop_error_event_type(config)
+        self._event_log = ControllerEventLog(
+            events_path, clock=lambda: self._now_wall, monotonic=lambda: self._now_mono)
+        self.origin: float | None = None
+        self._wall_origin = 0.0
+        self.next_poll = 0
+        self.failed: str | None = None
+
+    # -- forwarding plane ----------------------------------------------------
+
+    def _apply(self, route: tuple[str, ...], *, install: bool) -> None:
+        specs = self._candidates.get(tuple(route))
+        if specs is None:
+            raise self._plan_error(f"no precompiled rules for candidate route {route}")
+        self._backend._on_route_change(route, install)
+        lines = []
+        for dpid, spec in specs:
+            self._seq += 1
+            event = ControllerEvent(
+                timestamp_s=self._now_wall + _MOCK_FLOW_MOD_STEP_S * self._seq,
+                monotonic_s=self._now_mono + _MOCK_FLOW_MOD_STEP_S * self._seq,
+                event_type="flow_mod_install" if install else "flow_mod_remove",
+                dpid=dpid, switch_id=self._switch_of.get(dpid),
+                detail={"route": list(route), "kind": spec["kind"]},
+            )
+            lines.append(json.dumps(event.to_dict()) + "\n")
+        with open(self._events_path, "a", encoding="utf-8") as fh:
+            fh.writelines(lines)
+        self.active_route = tuple(route) if install else None
+
+    # -- telemetry -----------------------------------------------------------
+
+    def _snapshot(self) -> dict[str, dict[str, int]]:
+        snapshot = {
+            name: {counter: int(self._counters[(name, counter)])
+                   for counter in ("tx_bytes", "rx_bytes")}
+            for name in self._interfaces
+        }
+        fault = self._backend.controller_snapshot_filter
+        return snapshot if fault is None else fault(snapshot, self.loop.poll_count)
+
+    def _integrate(self, start_s: float, end_s: float) -> None:
+        offered = _mock_offered_rate_bps(
+            (start_s + end_s) / 2.0, self._backend.uncongested_rate_bps,
+            self._backend.congested_rate_bps)
+        rates, self.pressure = _mock_route_rates(self._plan, self.active_route, offered)
+        for key, rate in rates.items():
+            self._counters[key] += rate * (end_s - start_s) / 8.0
+
+    def interface_bytes(self, name: str) -> int:
+        return int(self._counters.get((name, "tx_bytes"), 0.0))
+
+    # -- the poll schedule ---------------------------------------------------
+
+    def advance(self, origin: float, elapsed_s: float) -> None:
+        """Run every poll due at or before trial time ``elapsed_s``."""
+        from mapleleaf.controller import run_policy_poll
+
+        if self.origin is None:
+            self.origin = float(origin)
+            self._wall_origin = float(self._backend._wall())
+        while self.failed is None and self.next_poll * self.interval_s <= elapsed_s + 1e-9:
+            k = self.next_poll
+            t = k * self.interval_s
+            if k > 0:
+                self._integrate(t - self.interval_s, t)
+            self._now_mono = self.origin + t
+            self._now_wall = self._wall_origin + t
+            self._seq = 0
+            self.next_poll += 1
+            try:
+                run_policy_poll(self.loop, self._event_log, error_event=self._error_event)
+            except Exception as exc:  # noqa: BLE001 - reported as an event above
+                # The live controller's poll greenlet dies here; so does this one.
+                self.failed = f"{type(exc).__name__}: {exc}"
+
+
 class OfflineMockBackend:
     """Deterministic EmulationBackend for offline dry-runs and tests.
 
@@ -282,6 +479,15 @@ class OfflineMockBackend:
     full runner pipeline (scheduling, parsing, summary, manifest) can be
     exercised without Mininet, root privileges, or external tools.  Trials run
     against this backend are always tagged ``execution_mode="offline-dry-run"``.
+
+    M6A.1: a dynamic routing policy (reactive, or an external engine named by
+    ``policy_engine``) runs its real engine through the shared policy loop
+    (:class:`_MockPolicyController`), writing the decision log, the poll log
+    and route-carrying flow-mod events.  ``monotonic_clock`` must be the
+    runner's clock (both default to ``time.monotonic``) so poll and event
+    times share the trial's timebase.  ``controller_snapshot_filter``
+    (``(snapshot, poll_index) -> snapshot``) is a test hook for telemetry
+    faults.  Conventional runs are unchanged.
     """
 
     def __init__(
@@ -289,12 +495,24 @@ class OfflineMockBackend:
         *,
         uncongested_rate_bps: int = 6_000_000,
         congested_rate_bps: int = 12_000_000,
+        monotonic_clock: Callable[[], float] | None = None,
+        wall_clock: Callable[[], float] | None = None,
+        controller_poll_interval_s: float = DEFAULT_CONTROLLER_POLL_INTERVAL_S,
+        controller_snapshot_filter: Callable[[dict, int], Any] | None = None,
     ) -> None:
         self.uncongested_rate_bps = uncongested_rate_bps
         self.congested_rate_bps = congested_rate_bps
         self.plan: RoutePlan | None = None
         self.stop_calls = 0
         self._monotonic = 0.0
+        self._clock = monotonic_clock or (lambda: time.monotonic())
+        self._wall = wall_clock or (lambda: time.time())
+        self.controller_poll_interval_s = controller_poll_interval_s
+        self.controller_snapshot_filter = controller_snapshot_filter
+        self.routing_policy = ROUTING_POLICY_CONVENTIONAL
+        self.controller_env: dict[str, str] | None = None
+        self._policy_controller: _MockPolicyController | None = None
+        self._last_elapsed_s = 0.0
 
     def start(
         self,
@@ -304,8 +522,22 @@ class OfflineMockBackend:
         controller_ready_path: Path,
         controller_host: str = DEFAULT_CONTROLLER_HOST,
         controller_port: int = DEFAULT_CONTROLLER_PORT,
+        routing_policy: str = ROUTING_POLICY_CONVENTIONAL,
+        decision_log_path: "str | os.PathLike[str] | None" = None,
+        policy_engine: str | None = None,
+        poll_log_path: "str | os.PathLike[str] | None" = None,
     ) -> None:
+        config = None
+        if routing_policy != ROUTING_POLICY_CONVENTIONAL:
+            from mapleleaf.policy_loop import resolve_policy_configuration
+
+            # Refused before anything is written, as by the live adapter.
+            config = resolve_policy_configuration(
+                routing_policy, decision_log=decision_log_path,
+                engine_spec=policy_engine, poll_log=poll_log_path)
         self.plan = plan
+        self.routing_policy = routing_policy
+        self._policy_controller = None
         self._monotonic = 1.0
         events: list[ControllerEvent] = []
         for dpid in sorted(plan.switch_dpids.values()):
@@ -324,6 +556,30 @@ class OfflineMockBackend:
         with open(controller_events_path, "w", encoding="utf-8") as fh:
             for event in events:
                 fh.write(json.dumps(event.to_dict()) + "\n")
+        from mapleleaf.mininet_adapter import CONTROLLER_PLAN_FILENAME, build_controller_env
+
+        env = build_controller_env(
+            {}, plan_path=controller_events_path.parent / CONTROLLER_PLAN_FILENAME,
+            events_path=controller_events_path, ready_path=controller_ready_path,
+            routing_policy=routing_policy,
+            decision_log_path=None if config is None else config.decision_log,
+            policy_engine=None if config is None else config.engine_spec,
+            poll_log_path=None if config is None else config.poll_log,
+        )
+        self.controller_env = {k: v for k, v in env.items() if k.startswith("MAPLELEAF_")}
+        if config is not None:
+            try:
+                self._policy_controller = _MockPolicyController(
+                    self, plan, config, controller_events_path)
+            except Exception as exc:
+                # Refusal before readiness: an error event, no ready marker.
+                with open(controller_events_path, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(ControllerEvent(
+                        timestamp_s=time.time(), monotonic_s=self._next_monotonic(),
+                        event_type="policy_config_error", dpid=0, switch_id=None,
+                        detail={"error": f"{type(exc).__name__}: {exc}"},
+                    ).to_dict()) + "\n")
+                raise
         controller_ready_path.parent.mkdir(parents=True, exist_ok=True)
         controller_ready_path.write_text(
             json.dumps({"ready": True, "host": controller_host, "port": controller_port}) + "\n",
@@ -341,6 +597,97 @@ class OfflineMockBackend:
             stdout="", stderr="", started_s=started, ended_s=started,
         )
 
+    def run_root_command(self, argv: Sequence[str], *, timeout_s: float) -> HostCommandResult:
+        """Deterministic synthetic ``tc``/``ip`` output (contract 3.2).
+
+        The same allow-list as the live backend.  ``tc -s -j qdisc show dev
+        <if>`` returns the iproute2 JSON layout fixed in M5F (root HTB qdisc,
+        netem leaf with ``options.limit`` 1000 and flat ``backlog`` bytes /
+        ``qlen`` packets); ``tc -j -s class show dev <if>`` returns the HTB
+        class with its top-level ``rate`` (and ``ceil``) in BYTES per second.
+        The backlog is the full netem limit while the aggregate offered to
+        that egress exceeds its capacity, otherwise zero.
+        """
+        from mapleleaf.mininet_adapter import check_root_command
+
+        command = check_root_command(argv)
+        stamp = self._clock()
+        returncode, stdout, stderr = self._root_command_output(command)
+        return HostCommandResult(
+            host_id="root", command=command, returncode=returncode,
+            stdout=stdout, stderr=stderr, started_s=stamp, ended_s=stamp,
+        )
+
+    def _root_command_output(self, command: tuple[str, ...]) -> tuple[int, str, str]:
+        if command in (("tc", "-V"), ("tc", "-Version")):
+            return 0, _MOCK_TC_VERSION + "\n", ""
+        if command in (("ip", "-V"), ("ip", "-Version")):
+            return 0, _MOCK_IP_VERSION + "\n", ""
+        args = list(command[1:])
+        flags = []
+        while args and args[0].startswith("-"):
+            flags.append(args.pop(0))
+        if (command[0] != "tc" or sorted(flags) != ["-j", "-s"] or len(args) != 4
+                or args[0] not in ("qdisc", "class") or args[1:3] != ["show", "dev"]):
+            return 1, "", f"offline mock does not emulate {' '.join(command)!r}\n"
+        interface = args[3]
+        binding = None
+        if self.plan is not None:
+            binding = next((b for b in self.plan.port_bindings
+                            if b.interface_name == interface), None)
+        if binding is None:
+            return 1, "", f'Cannot find device "{interface}"\n'
+        sent_bytes, backlog_packets = self._queue_state(interface)
+        backlog_bytes = backlog_packets * _MOCK_PACKET_BYTES
+        sent_packets = sent_bytes // _MOCK_PACKET_BYTES
+        if args[0] == "qdisc":
+            document = [
+                {"kind": "htb", "handle": "5:", "root": True, "refcnt": 2,
+                 "options": {"r2q": 10, "default": "0x1", "direct_packets_stat": 0,
+                             "direct_qlen": 1000},
+                 "bytes": sent_bytes, "packets": sent_packets, "drops": 0,
+                 "overlimits": 0, "requeues": 0, "backlog": 0, "qlen": 0},
+                {"kind": "netem", "handle": "10:", "parent": "5:1",
+                 "options": {"limit": _MOCK_NETEM_LIMIT_PACKETS,
+                             "delay": {"delay": binding.delay_ms / 1000.0,
+                                       "jitter": 0.0, "correlation": 0.0}},
+                 "bytes": sent_bytes, "packets": sent_packets, "drops": 0,
+                 "overlimits": 0, "requeues": 0,
+                 "backlog": backlog_bytes, "qlen": backlog_packets},
+            ]
+        else:
+            rate_bytes = binding.capacity_bps // 8
+            document = [
+                {"class": "htb", "handle": "5:1", "root": True, "leaf": "10:",
+                 "prio": 0, "rate": rate_bytes, "ceil": rate_bytes,
+                 "burst": 1600, "cburst": 1600,
+                 "stats": {"bytes": sent_bytes, "packets": sent_packets, "drops": 0,
+                           "overlimits": 0, "requeues": 0, "backlog": 0, "qlen": 0}},
+            ]
+        return 0, json.dumps(document, separators=(",", ":")) + "\n", ""
+
+    def _queue_state(self, interface: str) -> tuple[int, int]:
+        """``(sent_bytes, backlog_packets)`` of one egress queue now."""
+        controller = self._policy_controller
+        if controller is not None:
+            pressure = controller.pressure.get(interface, 0.0)
+            sent = controller.interface_bytes(interface)
+        else:
+            assert self.plan is not None
+            route = next((self.plan.routes[k] for k in sorted(self.plan.routes)
+                          if self.plan.routes[k][0] == ENDPOINT_SRC
+                          and self.plan.routes[k][-1] == ENDPOINT_DST), None)
+            offered = _mock_offered_rate_bps(
+                self._last_elapsed_s, self.uncongested_rate_bps, self.congested_rate_bps)
+            _, pressures = _mock_route_rates(self.plan, route, offered)
+            pressure = pressures.get(interface, 0.0)
+            sent = 0
+        backlog = _MOCK_NETEM_LIMIT_PACKETS if pressure > 1.0 else 0
+        return sent, backlog
+
+    def _on_route_change(self, route: tuple[str, ...], install: bool) -> None:
+        """Hook called before each route's flow-mods are written (tests override)."""
+
     def start_host_process(self, host_id: str, command: Sequence[str]):
         args = list(command)
         if args[:1] == ["ping"]:
@@ -357,6 +704,9 @@ class OfflineMockBackend:
 
     def read_link_counters(self, elapsed_s: float) -> tuple[LinkCounterSample, ...]:
         assert self.plan is not None
+        self._last_elapsed_s = float(elapsed_s)
+        if self._policy_controller is not None:
+            self._policy_controller.advance(self._clock() - elapsed_s, elapsed_s)
         route_links = _plan_route_links(self.plan)
         samples = []
         for binding in self.plan.port_bindings:
@@ -563,6 +913,7 @@ def run_experiment(
     tools: Mapping[str, str] | None = None,
     clock: Callable[[], float] | None = None,
     sleeper: Callable[[float], None] | None = None,
+    policy_engine: str | None = None,
 ) -> dict[str, Any]:
     """Execute one full trial and write artifacts, summary.json, manifest.json.
 
@@ -571,9 +922,16 @@ def run_experiment(
     injectable for deterministic zero-sleep tests.  ``routing_policy``
     selects the conventional (control group) or reactive policy; reactive
     trials additionally record a decision log at ``raw/decision_log.jsonl``.
+
+    M6A.1: with a ``policy_engine`` spec (``"package.module:factory"``)
+    ``routing_policy`` may be any other policy ID; the backend's controller
+    loads that engine.  Every dynamic trial (reactive or external engine) is
+    verified by :func:`mapleleaf.policy_loop.verify_dynamic_execution`
+    (decision log, poll log ``raw/controller_polls.jsonl``, coverage and
+    flow-mod corroboration), recorded in ``policy_verification.json``.  A
+    trial whose teardown is not clean is never verified.
     """
-    if routing_policy not in (ROUTING_POLICY_CONVENTIONAL, ROUTING_POLICY_REACTIVE):
-        raise ValueError(f"unknown routing policy: {routing_policy!r}")
+    external_engine = _check_routing_policy(routing_policy, policy_engine)
     if execution_mode not in metrics.EXECUTION_MODES:
         raise ValueError(f"execution_mode must be one of {metrics.EXECUTION_MODES}")
     topology = load_topology(topology_path)
@@ -611,6 +969,8 @@ def run_experiment(
     ping_log_path = raw_dir / "ping.log"
     counters_path = raw_dir / "link_counters.jsonl"
     decision_log_file = raw_dir / "decision_log.jsonl"
+    poll_log_file = raw_dir / CONTROLLER_POLL_LOG_FILENAME
+    dynamic = routing_policy != ROUTING_POLICY_CONVENTIONAL
 
     teardown_report: TeardownReport | None = None
     observed: list[dict[str, Any]] = []
@@ -618,9 +978,18 @@ def run_experiment(
     try:
         start_kwargs = {}
         if routing_policy == ROUTING_POLICY_REACTIVE:
+            # Unchanged call: backends derive the poll log beside the
+            # decision log (raw/controller_polls.jsonl).
             start_kwargs = {
                 "routing_policy": ROUTING_POLICY_REACTIVE,
                 "decision_log_path": decision_log_file,
+            }
+        elif external_engine:
+            start_kwargs = {
+                "routing_policy": routing_policy,
+                "decision_log_path": decision_log_file,
+                "policy_engine": policy_engine,
+                "poll_log_path": poll_log_file,
             }
         backend.start(
             plan,
@@ -804,13 +1173,36 @@ def run_experiment(
     # the static initial-forwarding plan (always built by the shortest-path
     # planner); it stays fingerprinted provenance, never the policy identity.
     decision_summary = None
-    if routing_policy == ROUTING_POLICY_REACTIVE:
-        decision_summary = _summarize_decision_log(decision_log_file)
+    verification = None
+    controller_policy = _controller_policy_id(backend)
+    if dynamic:
+        # M6A.1 decision 2: one rule for every dynamic arm.
+        from mapleleaf.policy_loop import verify_dynamic_execution
+
+        verification = verify_dynamic_execution(
+            policy_id=configured_policy_id,
+            decision_log_path=decision_log_file,
+            poll_log_path=poll_log_file,
+            controller_events=(metrics.parse_controller_events_jsonl(events_file)
+                               if events_file.exists() else []),
+            trial_start_monotonic_s=t0,
+            trial_duration_s=float(workload["trial_duration_s"]),
+            controller_policy_id=controller_policy,
+        )
+        verification["teardown_clean"] = bool(teardown_dict["clean"])
+        if not teardown_dict["clean"]:
+            verification["reasons"].append("teardown was not clean")
+            verification["verified"] = False
+        decision_summary = _summarize_decision_log(decision_log_file, strict=False)
+        execution_verified = verification["verified"]
+    else:
+        execution_verified = _policy_execution_verified(
+            routing_policy, decision_summary, controller_summary
+        ) and bool(teardown_dict["clean"]) and controller_policy in (
+            None, configured_policy_id)
     policy_execution = {
         "configured_policy": configured_policy_id,
-        "execution_verified": _policy_execution_verified(
-            routing_policy, decision_summary, controller_summary
-        ),
+        "execution_verified": execution_verified,
         "route_change_count": (
             decision_summary.route_change_count if decision_summary else 0
         ),
@@ -851,6 +1243,11 @@ def run_experiment(
         )
 
     artifact_paths = [workload_path, output_dir / "route_plan.json", output_dir / "summary.json"]
+    if verification is not None:
+        verification_path = output_dir / "policy_verification.json"
+        verification_path.write_text(
+            json.dumps(verification, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        artifact_paths.append(verification_path)
     artifact_paths += [raw_dir / name for name in sorted(p.name for p in raw_dir.iterdir())]
     manifest = build_manifest(
         experiment_id=experiment_id,
@@ -874,7 +1271,8 @@ def run_experiment(
         notes=_route_plan_note(plan),
     )
     validate_manifest(manifest)
-    _check_policy_identity(summary, policy_execution, manifest)
+    _check_policy_identity(summary, policy_execution, manifest,
+                           routing_policy=routing_policy)
     (output_dir / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
@@ -887,6 +1285,7 @@ def run_experiment(
         "teardown": teardown_dict,
         "observed_schedule": observed,
         "policy_execution": policy_execution,
+        "policy_verification": verification,
     }
 
 
@@ -894,14 +1293,61 @@ def run_experiment(
 # Canonical CLI
 # ---------------------------------------------------------------------------
 
-def _summarize_decision_log(decision_log_file: Path):
-    """Read and summarize the trial's decision log; None when absent/empty."""
+def _summarize_decision_log(decision_log_file: Path, *, strict: bool = True):
+    """Read and summarize the trial's decision log; None when absent/empty.
+
+    With ``strict=False`` an invalid log also gives None (the dynamic-arm
+    verification already reports it and the trial is unverified).
+    """
     if not decision_log_file.exists():
         return None
     from mapleleaf import decision_log
 
-    records = decision_log.read_decision_log(decision_log_file)
+    try:
+        records = decision_log.read_decision_log(decision_log_file)
+    except decision_log.DecisionLogError:
+        if strict:
+            raise
+        return None
     return decision_log.summarize_decisions(records) if records else None
+
+
+_POLICY_ID_RE = re.compile(r"^[a-z0-9][a-z0-9.-]*$")
+
+
+def _check_routing_policy(routing_policy: str, policy_engine: str | None) -> bool:
+    """Validate the configured policy; True when an external engine runs it.
+
+    Conventional and reactive are built in and take no engine spec.  Any
+    other policy ID needs ``policy_engine`` (``"package.module:factory"``);
+    without one it is an unknown routing policy.  Raises ``ValueError``
+    before any output or backend exists.
+    """
+    if routing_policy in (ROUTING_POLICY_CONVENTIONAL, ROUTING_POLICY_REACTIVE):
+        if policy_engine is not None:
+            raise ValueError(
+                f"routing policy {routing_policy!r} is built in; it takes no policy_engine")
+        return False
+    if policy_engine is None:
+        raise ValueError(
+            f"unknown routing policy: {routing_policy!r} (a policy other than "
+            f"{ROUTING_POLICY_CONVENTIONAL!r} or {ROUTING_POLICY_REACTIVE!r} needs a "
+            "policy_engine spec)")
+    if not isinstance(routing_policy, str) or not _POLICY_ID_RE.fullmatch(routing_policy):
+        raise ValueError(f"invalid routing policy id {routing_policy!r}")
+    from mapleleaf.policy_loop import parse_engine_spec
+
+    parse_engine_spec(policy_engine)
+    return True
+
+
+def _controller_policy_id(backend) -> str | None:
+    """The policy the backend configured its controller with, when it says."""
+    env = getattr(backend, "controller_env", None)
+    if isinstance(env, Mapping):
+        value = env.get(ENV_ROUTING_POLICY)
+        return None if value is None else str(value)
+    return None
 
 
 def _configured_policy_id(routing_policy: str, plan: RoutePlan) -> str:
@@ -933,14 +1379,19 @@ def _route_plan_note(plan: RoutePlan) -> str:
 
 def _check_policy_identity(
     summary: Mapping[str, Any], policy_execution: Mapping[str, Any],
-    manifest: Mapping[str, Any],
+    manifest: Mapping[str, Any], *, routing_policy: str | None = None,
 ) -> None:
-    """Summary, execution record and manifest must name one policy."""
+    """Runner configuration, summary, execution record and manifest name one
+    policy.  The controller environment, decision records and poll log are
+    external evidence: their identity is part of the execution verification
+    (a mismatch leaves the trial unverified)."""
     identities = {
         "summary.policy_id": summary["policy_id"],
         "policy_execution.configured_policy": policy_execution["configured_policy"],
         "manifest.policy.policy_id": manifest["policy"]["policy_id"],
     }
+    if routing_policy is not None:
+        identities["runner.routing_policy"] = routing_policy
     if len(set(identities.values())) != 1:
         raise RuntimeError(f"policy identity disagrees across run records: {identities}")
     if manifest["policy"]["policy_version"] != summary["policy_version"]:
@@ -975,6 +1426,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--topology", help="path to the topology JSON file")
     parser.add_argument("--policy", choices=("conventional", "reactive"), default="conventional",
                         help="routing policy: conventional (control group) or reactive (M3)")
+    parser.add_argument("--policy-id", default=None,
+                        help="external routing policy ID (M6A.1); requires --policy-engine")
+    parser.add_argument("--policy-engine", default=None, metavar="MODULE:FACTORY",
+                        help="engine spec 'package.module:factory' for --policy-id")
     parser.add_argument("--seed", type=int, help="workload seed")
     parser.add_argument("--experiment-id", default="m2b-baseline")
     parser.add_argument("--run-id", default=None)
@@ -1034,27 +1489,42 @@ def main(argv: Sequence[str] | None = None) -> int:
     _require(args.topology is not None, "--topology is required for a trial")
     _require(args.seed is not None, "--seed is required for a trial")
     run_id = args.run_id or f"m2b-run-{args.trial_index:03d}"
-    routing_policy = (
-        ROUTING_POLICY_REACTIVE if args.policy == "reactive"
-        else ROUTING_POLICY_CONVENTIONAL
-    )
-    result = run_experiment(
-        topology_path=args.topology,
-        seed=args.seed,
-        experiment_id=args.experiment_id,
-        run_id=run_id,
-        trial_index=args.trial_index,
-        output_dir=args.output_dir,
-        backend=backend,
-        execution_mode=execution_mode,
-        poll_interval_s=args.poll_interval,
-        probe_interval_s=args.probe_interval,
-        routing_policy=routing_policy,
-        git_commit=args.git_commit,
-    )
+    _require((args.policy_id is None) == (args.policy_engine is None),
+             "--policy-id and --policy-engine must be given together")
+    if args.policy_id is not None:
+        _require(args.policy == "conventional",
+                 "--policy-id selects the policy; do not combine it with --policy")
+        routing_policy = args.policy_id
+    else:
+        routing_policy = (
+            ROUTING_POLICY_REACTIVE if args.policy == "reactive"
+            else ROUTING_POLICY_CONVENTIONAL
+        )
+    try:
+        result = run_experiment(
+            topology_path=args.topology,
+            seed=args.seed,
+            experiment_id=args.experiment_id,
+            run_id=run_id,
+            trial_index=args.trial_index,
+            output_dir=args.output_dir,
+            backend=backend,
+            execution_mode=execution_mode,
+            poll_interval_s=args.poll_interval,
+            probe_interval_s=args.probe_interval,
+            routing_policy=routing_policy,
+            git_commit=args.git_commit,
+            policy_engine=args.policy_engine,
+        )
+    except Exception as error:  # noqa: BLE001 - a failed trial never verifies
+        print(f"ERROR: {routing_policy} trial FAILED: {type(error).__name__}: {error}",
+              file=sys.stderr)
+        return 1
     pe = result["policy_execution"]
     if not pe["execution_verified"]:
-        target = "reactive" if routing_policy == ROUTING_POLICY_REACTIVE else "conventional"
+        target = {ROUTING_POLICY_REACTIVE: "reactive",
+                  ROUTING_POLICY_CONVENTIONAL: "conventional"}.get(routing_policy,
+                                                                    routing_policy)
         print(
             f"ERROR: {target} trial UNVERIFIED: observed execution does not "
             f"corroborate the configured policy (route changes: "

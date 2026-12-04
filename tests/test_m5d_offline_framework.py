@@ -45,41 +45,75 @@ def _snapshot(root: Path) -> dict[str, str]:
 
 
 class ReactiveFakeBackend(FakeBackend):
-    """Fake backend that also records one corroborated reactive route switch."""
+    """Fake backend that also records one corroborated reactive route switch.
+
+    M6A.1 contract decision 2 changed this fake (docs/m6a1-integration-contract.md
+    section 2): a dynamic trial now verifies only with a decision log that
+    covers the trial (one record per 0.5 s controller poll), the controller
+    poll log, and a ``flow_mod_remove`` plus ``flow_mod_install`` carrying the
+    previous and new routes inside the trial.  Before, two records around the
+    switch and a ``flow_mod_delete``/``flow_mod_install`` pair without routes
+    were enough.  The switch itself is unchanged: one ``switch-route`` from
+    the s2 path to the s3 path at ``SWITCH_AT_S``.
+    """
+
+    POLL_S = 0.5
 
     def __init__(self, clock: FakeClock) -> None:
         super().__init__()
         self._clock = clock
-        self._switched = False
+        self._next_poll = 0
+        self._previous_poll_s = None
 
     def read_link_counters(self, elapsed_s):
         samples = super().read_link_counters(elapsed_s)
-        if self.decision_log_path is not None and not self._switched and elapsed_s >= SWITCH_AT_S:
-            self._switched = True
-            now = self._clock()
-            old, new = ["h1", "s1", "s2", "s4", "h2"], ["h1", "s1", "s3", "s4", "h2"]
-            records = [
-                dict(schema=decision_log.SCHEMA_NAME, policy_id=ROUTING_POLICY_REACTIVE,
-                     timestamp_s=1700000040.0 + i, monotonic_s=now - 1.0 + i, action=action,
-                     route=route, previous_route=previous, trigger_link_id=trigger,
-                     trigger_utilization=util, high_threshold=0.8, low_threshold=0.5,
-                     decision_latency_s=0.001, reason="offline fake")
-                for i, (action, route, previous, trigger, util) in enumerate((
-                    ("keep-route", old, old, None, 0.4),
-                    ("switch-route", new, old, "s2-s4", 0.95),
-                ))
-            ]
-            for record in records:
-                decision_log.validate_decision_record(record)
-            self.decision_log_path.write_text(
-                "".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
-            with open(self._events_path, "a", encoding="utf-8") as handle:
-                for kind in ("flow_mod_delete", "flow_mod_install"):
-                    handle.write(json.dumps({
-                        "timestamp_s": 1700000041.0, "monotonic_s": now, "event_type": kind,
-                        "dpid": 1, "switch_id": "s1", "detail": {"priority": 100},
-                    }) + "\n")
+        if self.decision_log_path is not None:
+            origin = self._clock() - elapsed_s
+            while self._next_poll * self.POLL_S <= elapsed_s + 1e-9:
+                self._poll(origin, self._next_poll)
+                self._next_poll += 1
         return samples
+
+    def _poll(self, origin, k):
+        old, new = ["h1", "s1", "s2", "s4", "h2"], ["h1", "s1", "s3", "s4", "h2"]
+        t = k * self.POLL_S
+        now = origin + t
+        if k > 0:
+            switch = t == SWITCH_AT_S
+            record = dict(
+                schema=decision_log.SCHEMA_NAME, policy_id=ROUTING_POLICY_REACTIVE,
+                timestamp_s=1700000000.0 + t, monotonic_s=now,
+                action="switch-route" if switch else "keep-route",
+                route=new if t >= SWITCH_AT_S else old,
+                previous_route=old if t <= SWITCH_AT_S else new,
+                trigger_link_id="s2-s4" if switch else None,
+                trigger_utilization=0.95 if switch else 0.4,
+                high_threshold=0.8, low_threshold=0.5,
+                decision_latency_s=0.001, reason="offline fake")
+            decision_log.validate_decision_record(record)
+            with open(self.decision_log_path, "a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, sort_keys=True) + "\n")
+            if switch:
+                with open(self._events_path, "a", encoding="utf-8") as handle:
+                    for step, (kind, route) in enumerate(
+                            (("flow_mod_remove", old), ("flow_mod_install", new)), start=1):
+                        handle.write(json.dumps({
+                            "timestamp_s": 1700000041.0, "monotonic_s": now + 0.001 * step,
+                            "event_type": kind, "dpid": 1, "switch_id": "s1",
+                            "detail": {"priority": 100, "route": route},
+                        }) + "\n")
+        poll_log = Path(self.decision_log_path).parent / "controller_polls.jsonl"
+        with open(poll_log, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps({
+                "schema": "mapleleaf.controller-poll-v1",
+                "policy_id": ROUTING_POLICY_REACTIVE, "poll_index": k,
+                "monotonic_s": now, "timestamp_s": 1700000000.0 + t,
+                "interval_s": None if self._previous_poll_s is None
+                else now - self._previous_poll_s,
+                "nominal_interval_s": self.POLL_S, "interfaces_read": [],
+                "status": "decided" if k > 0 else "warm-up",
+            }, sort_keys=True) + "\n")
+        self._previous_poll_s = now
 
     def start(self, plan, *, controller_events_path, **kwargs):
         self._events_path = controller_events_path

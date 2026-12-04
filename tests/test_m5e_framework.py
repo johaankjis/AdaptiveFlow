@@ -602,12 +602,17 @@ GOLDEN_RUNNER = {
         "workload.json": "62756a82096ed538ab947405633913f5e55ad2c68691ff11330593ac7cdc0208",
         "policy_execution": "8370c35977ec0b2820f126fb1110c53312429b7da6f1209a6435c7bb0705554e",
     },
+    # M6A.1 contract decision 2: ReactiveFakeBackend must now write a decision
+    # log covering the trial (120 records instead of 2) for the reactive run
+    # to verify, so the decision log and policy_execution digests changed
+    # (d9df3e0: decision log f2532ec0..., policy_execution 71abd96c...).  The
+    # verdict (verified, one route change) and the plan/workload are unchanged.
     ROUTING_POLICY_REACTIVE: {
         "route_plan.json": "44b610eb9fb357ae213cb8c6d6ea1e77e6eb7ac370bf70c773496eea2164bcb7",
         "workload.json": "62756a82096ed538ab947405633913f5e55ad2c68691ff11330593ac7cdc0208",
         "raw/decision_log.jsonl":
-            "f2532ec01f4b2d125b811c59c84fa2bd047c11e5ed276f425d153b2c58759269",
-        "policy_execution": "71abd96caddcb4529b54b36cb7b48c476ffff248be01114802747846ba1b0bd4",
+            "bd59007f5aedda87fe1f06d135728e80189bce512bb532b7cc12d74123d85aa5",
+        "policy_execution": "fd13d52848bb89c616b4d4e629725b7fff45c4000483571dee582c1f60f9edbf",
     },
 }
 
