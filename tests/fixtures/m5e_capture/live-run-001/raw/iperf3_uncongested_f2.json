@@ -1,0 +1,68 @@
+{
+  "end": {
+    "cpu_utilization_percent": {
+      "host_system": 2.3,
+      "host_total": 3.4,
+      "host_user": 1.1,
+      "remote_idle": 100.0,
+      "remote_system": 0.0,
+      "remote_total": 0.0,
+      "remote_user": 0.0
+    },
+    "streams": [
+      {
+        "udp": {
+          "bytes": 3482624,
+          "jitter_ms": 0.25,
+          "lost_percent": 0.497367,
+          "out_of_order": 0,
+          "packets": 3401,
+          "seconds": 20.0
+        }
+      }
+    ],
+    "sum": {
+      "bytes": 3482624,
+      "jitter_ms": 0.25,
+      "lost_percent": 0.497367,
+      "out_of_order": 0,
+      "packets": 3401,
+      "seconds": 20.0
+    },
+    "sum_received": {
+      "bytes": 3482624,
+      "jitter_ms": 0.25,
+      "lost_percent": 0.497367,
+      "out_of_order": 0,
+      "packets": 3401,
+      "seconds": 20.0
+    }
+  },
+  "start": {
+    "connected": [
+      {
+        "local_host": "10.10.0.2",
+        "local_port": 5001,
+        "remote_host": "10.10.0.1",
+        "remote_port": 5201
+      }
+    ],
+    "system": "Linux mininet-host 6.8.0",
+    "test_start": {
+      "blksize": 1024,
+      "blocks": 0,
+      "bytes": 0,
+      "duration": 20,
+      "num_streams": 1,
+      "omit": 0,
+      "protocol": "UDP",
+      "reverse": 0,
+      "target_bitrate": 1400000,
+      "tos": 0
+    },
+    "timestamp": {
+      "timesecs": 1796000010
+    },
+    "version": "iperf 3.16"
+  }
+}
