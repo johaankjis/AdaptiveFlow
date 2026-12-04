@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only environment verifier for MapleLeaf M2B Ubuntu 24.04.5 LTS emulation.
+"""Read-only environment verifier for MapleLeaf Ubuntu 24.04 / 26.04 LTS emulation.
 
 This script uses ONLY the Python 3.11+ / 3.12+ standard library and is strictly
 read-only: it never installs packages, never modifies networking or physical
@@ -258,6 +258,19 @@ def extract_first_line_version(stdout: str, stderr: str) -> str:
     return "unknown"
 
 
+#: Ubuntu LTS releases supported for live emulation, matched exactly on
+#: ``VERSION_ID`` major.minor. 24.04 is the original M2B reference host; 26.04
+#: was added after the operator host was upgraded to Ubuntu 26.04.1 LTS
+#: (2026-12-04). Every other release, including interim releases, fails.
+SUPPORTED_UBUNTU_RELEASES: tuple[str, ...] = ("24.04", "26.04")
+
+
+def _ubuntu_release(version_id: str) -> str | None:
+    """``"26.04"`` for VERSION_ID ``26.04`` or ``26.04.1``; ``None`` otherwise."""
+    match = re.fullmatch(r"(\d{2}\.\d{2})(?:\.\d+)?", version_id)
+    return match.group(1) if match else None
+
+
 def check_os_and_arch(probes: EnvProbes) -> tuple[CheckItem, dict[str, Any]]:
     raw = probes.read_text(Path("/etc/os-release"))
     parsed = parse_os_release(raw)
@@ -266,17 +279,22 @@ def check_os_and_arch(probes: EnvProbes) -> tuple[CheckItem, dict[str, Any]]:
     pretty_name = parsed.get("PRETTY_NAME", "unknown")
     arch = probes.uname_machine()
 
-    is_ubuntu_2404 = os_id == "ubuntu" and version_id.startswith("24.04")
+    release = _ubuntu_release(version_id)
+    is_supported_ubuntu = os_id == "ubuntu" and release in SUPPORTED_UBUNTU_RELEASES
     is_amd64 = arch in {"x86_64", "amd64"}
-    passed = is_ubuntu_2404 and is_amd64
+    passed = is_supported_ubuntu and is_amd64
 
     info = {
         "id": os_id,
         "version_id": version_id,
         "pretty_name": pretty_name,
         "architecture": arch,
+        "supported_ubuntu_releases": list(SUPPORTED_UBUNTU_RELEASES),
     }
     detail = f"{pretty_name} (ID={os_id}, VERSION_ID={version_id}, arch={arch})"
+    if not passed:
+        detail += (f"; supported: Ubuntu {' or '.join(SUPPORTED_UBUNTU_RELEASES)} LTS "
+                   f"on amd64")
     return CheckItem("os_release", passed, detail, info), info
 
 

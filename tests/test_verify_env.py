@@ -403,5 +403,93 @@ class TestSetupScriptAndDocs(unittest.TestCase):
         )
 
 
+
+
+UBUNTU_2604_OS_RELEASE = """\
+PRETTY_NAME="Ubuntu 26.04.1 LTS"
+NAME="Ubuntu"
+VERSION_ID="26.04"
+VERSION="26.04.1 LTS"
+ID=ubuntu
+ID_LIKE=debian
+"""
+
+
+def _with_os_release(probes, text, machine=None):
+    """The Ubuntu probes with a different /etc/os-release (and architecture)."""
+    import dataclasses
+
+    original = probes.read_text
+
+    def read_text(path):
+        if path == Path("/etc/os-release"):
+            return text
+        return original(path)
+
+    changes = {"read_text": read_text}
+    if machine is not None:
+        changes["uname_machine"] = lambda: machine
+    return dataclasses.replace(probes, **changes)
+
+
+def _os_release_text(version_id, pretty, os_id="ubuntu"):
+    return (f'PRETTY_NAME="{pretty}"\nNAME="Ubuntu"\nVERSION_ID="{version_id}"\n'
+            f"ID={os_id}\n")
+
+
+class SupportedUbuntuReleaseTest(unittest.TestCase):
+    """os_release accepts exactly the supported LTS releases (M6A.2 host upgrade)."""
+
+    def _check(self, probes):
+        item, info = verify_mod.check_os_and_arch(probes)
+        return item, info
+
+    def test_ubuntu_2604_1_lts_passes(self):
+        item, info = self._check(_with_os_release(make_ubuntu_2404_probes(),
+                                                  UBUNTU_2604_OS_RELEASE))
+        self.assertTrue(item.passed, item.detail)
+        self.assertEqual(info["version_id"], "26.04")
+        self.assertEqual(info["pretty_name"], "Ubuntu 26.04.1 LTS")
+
+    def test_ubuntu_2404_still_passes(self):
+        item, _ = self._check(make_ubuntu_2404_probes())
+        self.assertTrue(item.passed, item.detail)
+
+    def test_point_release_version_ids_are_accepted(self):
+        for version_id in ("24.04.5", "26.04.1"):
+            with self.subTest(version_id=version_id):
+                item, _ = self._check(_with_os_release(
+                    make_ubuntu_2404_probes(), _os_release_text(version_id, "Ubuntu")))
+                self.assertTrue(item.passed, item.detail)
+
+    def test_other_releases_and_systems_fail(self):
+        cases = [("22.04", "ubuntu"), ("25.10", "ubuntu"), ("26.10", "ubuntu"),
+                 ("24.041", "ubuntu"), ("2604", "ubuntu"), ("", "ubuntu"),
+                 ("26.04", "debian"), ("12", "debian")]
+        for version_id, os_id in cases:
+            with self.subTest(version_id=version_id, os_id=os_id):
+                item, _ = self._check(_with_os_release(
+                    make_ubuntu_2404_probes(),
+                    _os_release_text(version_id, "x", os_id=os_id)))
+                self.assertFalse(item.passed, item.detail)
+                self.assertIn("supported: Ubuntu 24.04 or 26.04 LTS", item.detail)
+
+    def test_ubuntu_2604_on_arm64_fails(self):
+        item, _ = self._check(_with_os_release(make_ubuntu_2404_probes(),
+                                               UBUNTU_2604_OS_RELEASE, machine="aarch64"))
+        self.assertFalse(item.passed)
+
+    def test_full_verifier_is_ready_on_ubuntu_2604(self):
+        probes = _with_os_release(make_ubuntu_2404_probes(), UBUNTU_2604_OS_RELEASE)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = verify_mod.main(["--json", "--repo-root", str(REPO_ROOT)], probes=probes)
+        payload = json.loads(buf.getvalue())
+        checks = {c["name"]: c for c in payload["checks"]}
+        self.assertTrue(checks["os_release"]["passed"], checks["os_release"])
+        self.assertEqual(rc, 0, [c for c in payload["checks"] if not c["passed"]])
+        self.assertTrue(payload["ready_for_live_emulation"])
+
+
 if __name__ == "__main__":
     unittest.main()
