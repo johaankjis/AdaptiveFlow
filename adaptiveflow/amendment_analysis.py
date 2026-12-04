@@ -22,7 +22,9 @@ from __future__ import annotations
 from collections import deque
 from decimal import Decimal
 from fractions import Fraction
+import json
 import math
+from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 from .m4c import PROTOCOL, arm_order
@@ -51,9 +53,12 @@ __all__ = [
     "compute_pilot_sample_size",
     "evaluate_pilot_readiness",
     "exact_wilcoxon_signed_rank",
+    "extract_per_seed_predictions",
+    "find_incomplete_blocks",
     "hodges_lehmann_estimate_and_ci",
     "holm_adjust",
     "plan_block_replacements",
+    "score_s5_matched_seeds",
     "score_s5_predictions",
 ]
 
@@ -170,6 +175,25 @@ def _to_fraction(value: Any, label: str = "value") -> Fraction:
         if not value.is_finite():
             raise ValueError(f"{label} must be finite, got {value!r}")
         return Fraction(value)
+    raise TypeError(f"{label} must be a real number, got {type(value).__name__}")
+
+
+def _to_exact_decimal_fraction(value: Any, label: str = "value") -> Fraction:
+    """Convert a real number to an exact Fraction using decimal parsing for floats."""
+    if isinstance(value, bool):
+        raise TypeError(f"{label} must be a real number, not bool")
+    if isinstance(value, Fraction):
+        return value
+    if isinstance(value, int):
+        return Fraction(value, 1)
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError(f"{label} must be finite, got {value!r}")
+        return Fraction(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"{label} must be finite, got {value!r}")
+        return Fraction(str(value))
     raise TypeError(f"{label} must be a real number, got {type(value).__name__}")
 
 
@@ -300,7 +324,10 @@ def compute_pilot_sample_size(
             f"(missing={missing}, unexpected={extra})"
         )
 
-    z_sum = PLANNING_Z_ALPHA + PLANNING_Z_POWER
+    z_sum_exact = _to_exact_decimal_fraction(
+        PLANNING_Z_ALPHA, "z_alpha"
+    ) + _to_exact_decimal_fraction(PLANNING_Z_POWER, "z_power")
+    z_sum_sq = z_sum_exact * z_sum_exact
     per_hypothesis: dict[str, dict[str, Any]] = {}
     ceil_values: list[int] = []
 
@@ -311,20 +338,29 @@ def compute_pilot_sample_size(
                 f"{hyp_id} requires exactly {PILOT_ELIGIBLE_BLOCKS_PER_TOPOLOGY} "
                 f"eligible pilot differences, got {len(raw_seq)}"
             )
-        vals = [_to_finite_float(v, f"{hyp_id}[{idx}]") for idx, v in enumerate(raw_seq)]
-        mean_val = sum(vals) / len(vals)
-        variance_ddof1 = sum((v - mean_val) ** 2 for v in vals) / (len(vals) - 1)
-        sd = math.sqrt(variance_ddof1)
-        delta = float(PRIMARY_HYPOTHESES[hyp_id]["delta"])
-        raw_n = (z_sum * sd / delta) ** 2
-        ceil_n = math.ceil(raw_n)
+        vals_exact = [
+            _to_exact_decimal_fraction(v, f"{hyp_id}[{idx}]")
+            for idx, v in enumerate(raw_seq)
+        ]
+        n_pilot = len(vals_exact)
+        mean_exact = sum(vals_exact, Fraction(0, 1)) / n_pilot
+        variance_ddof1_exact = (
+            sum((v - mean_exact) ** 2 for v in vals_exact) / (n_pilot - 1)
+        )
+        delta_exact = _to_exact_decimal_fraction(
+            PRIMARY_HYPOTHESES[hyp_id]["delta"], f"{hyp_id}.delta"
+        )
+        raw_n_exact = (z_sum_sq * variance_ddof1_exact) / (delta_exact * delta_exact)
+        ceil_n = math.ceil(raw_n_exact)
+        sd = math.sqrt(float(variance_ddof1_exact))
         ceil_values.append(ceil_n)
         per_hypothesis[hyp_id] = {
-            "n_pilot": len(vals),
-            "mean": mean_val,
+            "n_pilot": n_pilot,
+            "mean": float(mean_exact),
             "sd_ddof1": sd,
-            "delta": delta,
-            "raw_n": raw_n,
+            "delta": float(delta_exact),
+            "raw_n": float(raw_n_exact),
+            "raw_n_exact": _fraction_str(raw_n_exact),
             "ceil_n": ceil_n,
         }
 
@@ -712,10 +748,101 @@ def _primary_topology_order(seed: int) -> tuple[str, str]:
     return ("diamond-balanced-v1", "diamond-v1")
 
 
+def _validate_block_key(item: Any, label: str = "block") -> tuple[int, str]:
+    if not (isinstance(item, tuple) and len(item) == 2):
+        raise TypeError(f"each {label} entry must be a (seed, topology) 2-tuple")
+    seed, topo = item
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise TypeError(f"{label} seed must be int, got {type(seed).__name__}")
+    if topo not in TOPOLOGIES:
+        raise ValueError(f"unknown topology {topo!r}; expected one of {TOPOLOGIES}")
+    return (seed, topo)
+
+
+def _validate_completed_arms_by_block(
+    completed_arms_by_block: Mapping[tuple[int, str], Iterable[str]],
+) -> dict[tuple[int, str], frozenset[str]]:
+    normalized: dict[tuple[int, str], frozenset[str]] = {}
+    for raw_key, arms in completed_arms_by_block.items():
+        key = _validate_block_key(raw_key, "completed_arms_by_block")
+        if isinstance(arms, (str, bytes)):
+            raise TypeError(f"completed arms for {key!r} must be an iterable of arm names, not str")
+        arm_set: set[str] = set()
+        for arm in arms:
+            if not isinstance(arm, str):
+                raise TypeError(f"arm name in {key!r} must be str, got {type(arm).__name__}")
+            if arm not in ARMS:
+                raise ValueError(f"unknown arm {arm!r} in {key!r}; expected one of {ARMS}")
+            arm_set.add(arm)
+        normalized[key] = frozenset(arm_set)
+    return normalized
+
+
+def find_incomplete_blocks(
+    scheduled_blocks: Iterable[tuple[int, str]],
+    completed_arms_by_block: Mapping[tuple[int, str], Iterable[str]],
+) -> dict[str, Any]:
+    """Classify scheduled ``(seed, topology)`` blocks as complete or incomplete.
+
+    Under Amendment 1 Section 4, a ``(seed, topology)`` block is complete only
+    when all four registered arms completed eligibly; any block missing one or
+    more arms or missing its topology record altogether is incomplete and must
+    be excluded and replaced as a full four-arm block without discarding an
+    eligible block for the other topology on the same seed.
+    """
+    completed_map = _validate_completed_arms_by_block(completed_arms_by_block)
+    required_arms = frozenset(ARMS)
+    seen: set[tuple[int, str]] = set()
+    complete_blocks: list[tuple[int, str]] = []
+    incomplete_blocks: list[dict[str, Any]] = []
+    excluded_blocks: list[tuple[int, str]] = []
+
+    for raw_key in scheduled_blocks:
+        key = _validate_block_key(raw_key, "scheduled_blocks")
+        if key in seen:
+            raise ValueError(f"duplicate scheduled block {key!r}")
+        seen.add(key)
+        seed, topo = key
+        if key not in completed_map:
+            incomplete_blocks.append(
+                {
+                    "seed": seed,
+                    "topology": topo,
+                    "present_arms": [],
+                    "missing_arms": list(ARMS),
+                    "reason": "missing-topology-block",
+                }
+            )
+            excluded_blocks.append(key)
+            continue
+        present = completed_map[key]
+        if present != required_arms:
+            incomplete_blocks.append(
+                {
+                    "seed": seed,
+                    "topology": topo,
+                    "present_arms": [a for a in ARMS if a in present],
+                    "missing_arms": [a for a in ARMS if a not in present],
+                    "reason": "missing-arms",
+                }
+            )
+            excluded_blocks.append(key)
+        else:
+            complete_blocks.append(key)
+
+    return {
+        **_metadata(),
+        "complete_blocks": complete_blocks,
+        "incomplete_blocks": incomplete_blocks,
+        "excluded_blocks": excluded_blocks,
+    }
+
+
 def plan_block_replacements(
     target_n: int,
     *,
     excluded_blocks: Iterable[tuple[int, str]] = (),
+    completed_arms_by_block: Mapping[tuple[int, str], Iterable[str]] | None = None,
     reserve_seeds: Sequence[int] = RESERVE_SEEDS,
 ) -> dict[str, Any]:
     """Simulate ordered full four-arm ``(seed, topology)`` block replacement scheduling.
@@ -723,8 +850,11 @@ def plan_block_replacements(
     * Accepts ``target_n`` in ``[10, 20]`` (confirmatory) or ``3`` (pilot-only).
     * Primary seeds ``3001 .. 3000 + target_n`` run in ascending order with M4C's
       alternating topology order.
-    * An excluded ``(seed, topology)`` discards that full four-arm block while
-      keeping the eligible block on the other topology.
+    * An excluded or incomplete ``(seed, topology)`` discards that full four-arm
+      block while keeping the eligible block on the other topology.
+    * When ``completed_arms_by_block`` is supplied, any scheduled ``(seed, topology)``
+      block missing from that mapping or missing any of the four registered arms
+      is automatically classified as incomplete, excluded, and replaced.
     * The current primary seed's topology pair completes before queued
       replacements run in FIFO exclusion order from ``reserve_seeds``
       (default ``3021..3040``), each using frozen ``adaptiveflow.m4c.arm_order``.
@@ -750,30 +880,59 @@ def plan_block_replacements(
 
     excluded_set: set[tuple[int, str]] = set()
     for item in excluded_blocks:
-        if not (isinstance(item, tuple) and len(item) == 2):
-            raise TypeError("each excluded_blocks entry must be a (seed, topology) 2-tuple")
-        seed, topo = item
-        if isinstance(seed, bool) or not isinstance(seed, int):
-            raise TypeError(f"excluded seed must be int, got {type(seed).__name__}")
-        if topo not in TOPOLOGIES:
-            raise ValueError(f"unknown topology {topo!r}; expected one of {TOPOLOGIES}")
-        if item in excluded_set:
-            raise ValueError(f"duplicate excluded block {item!r}")
-        excluded_set.add(item)
+        key = _validate_block_key(item, "excluded_blocks")
+        if key in excluded_set:
+            raise ValueError(f"duplicate excluded block {key!r}")
+        excluded_set.add(key)
+
+    completed_map = (
+        _validate_completed_arms_by_block(completed_arms_by_block)
+        if completed_arms_by_block is not None
+        else None
+    )
+    required_arms = frozenset(ARMS)
 
     reserve_queue = deque(reserve_list)
     pending_replacements: deque[dict[str, Any]] = deque()
     execution_log: list[dict[str, Any]] = []
     excluded_log: list[dict[str, Any]] = []
+    incomplete_blocks: list[dict[str, Any]] = []
     eligible_by_topology: dict[str, list[int]] = {topo: [] for topo in TOPOLOGIES}
     encountered_exclusions: set[tuple[int, str]] = set()
+    scheduled_keys: set[tuple[int, str]] = set()
     reserve_used: list[int] = []
     halted = False
 
     def _run_block(seed: int, topo: str, role: str, replaces_seed: int | None) -> None:
         key = (seed, topo)
-        eligible = key not in excluded_set
-        entry = {
+        scheduled_keys.add(key)
+        exclusion_reason: str | None = None
+        missing_arms: list[str] = []
+
+        if key in excluded_set:
+            eligible = False
+            exclusion_reason = "explicit-exclusion"
+            encountered_exclusions.add(key)
+            if completed_map is not None:
+                present = completed_map.get(key, frozenset())
+                missing_arms = [a for a in ARMS if a not in present]
+        elif completed_map is not None:
+            if key not in completed_map:
+                eligible = False
+                exclusion_reason = "missing-topology-block"
+                missing_arms = list(ARMS)
+            else:
+                present = completed_map[key]
+                if present != required_arms:
+                    eligible = False
+                    exclusion_reason = "missing-arms"
+                    missing_arms = [a for a in ARMS if a not in present]
+                else:
+                    eligible = True
+        else:
+            eligible = True
+
+        entry: dict[str, Any] = {
             "step": len(execution_log) + 1,
             "seed": seed,
             "topology": topo,
@@ -782,11 +941,23 @@ def plan_block_replacements(
             "eligible": eligible,
             "replaces_seed": replaces_seed,
         }
+        if completed_map is not None:
+            entry["exclusion_reason"] = exclusion_reason
+            entry["missing_arms"] = missing_arms
         execution_log.append(entry)
         if eligible:
             eligible_by_topology[topo].append(seed)
         else:
-            encountered_exclusions.add(key)
+            if exclusion_reason in ("missing-topology-block", "missing-arms"):
+                incomplete_blocks.append(
+                    {
+                        "seed": seed,
+                        "topology": topo,
+                        "role": role,
+                        "reason": exclusion_reason,
+                        "missing_arms": missing_arms,
+                    }
+                )
             excluded_log.append(entry)
             pending_replacements.append({"topology": topo, "replaces_seed": seed})
 
@@ -814,6 +985,14 @@ def plan_block_replacements(
             f"excluded_blocks contains blocks that were never scheduled: {unreached_exclusions}"
         )
 
+    if completed_map is not None and not halted:
+        unscheduled_completed = sorted(set(completed_map) - scheduled_keys)
+        if unscheduled_completed:
+            raise ValueError(
+                "completed_arms_by_block contains blocks that were never scheduled: "
+                f"{unscheduled_completed}"
+            )
+
     return {
         **_metadata(),
         "target_n": target_n,
@@ -822,6 +1001,7 @@ def plan_block_replacements(
         "execution_log": execution_log,
         "eligible_blocks_by_topology": eligible_by_topology,
         "excluded_log": excluded_log,
+        "incomplete_blocks": incomplete_blocks,
         "reserve_used": reserve_used,
         "reserve_remaining": list(reserve_queue),
         "unreplaced_exclusions": list(pending_replacements),
@@ -1008,4 +1188,400 @@ def score_s5_predictions(
         "models": model_summary,
         "scored_cells": scored_cells,
         "unscored_cells": unscored_cells,
+    }
+
+
+_REPO = Path(__file__).resolve().parents[1]
+_DEFAULT_PRIMARY_PREDICTIONS_PATH = _REPO / "protocol" / "m4c" / "predictions.json"
+_DEFAULT_RESERVE_COMPANION_PATH = (
+    _REPO / "protocol" / "m4c" / "predictions-reserve-3021-3040.json"
+)
+
+
+def _extract_cells_mapping(document: Mapping[str, Any], label: str) -> Mapping[str, Any]:
+    if not isinstance(document, Mapping):
+        raise TypeError(f"{label} must be a mapping, got {type(document).__name__}")
+    nested = document.get("predictions")
+    if isinstance(nested, Mapping) and isinstance(nested.get("cells"), Mapping):
+        return nested["cells"]
+    cells = document.get("cells")
+    if isinstance(cells, Mapping):
+        return cells
+    raise ValueError(f"{label} does not contain a valid 'cells' mapping")
+
+
+def _index_predictions_with_sources(
+    primary_predictions: Mapping[str, Any],
+    reserve_companion: Mapping[str, Any] | None = None,
+) -> tuple[
+    dict[str, dict[tuple[str, str, int], dict[str, float]]],
+    dict[tuple[str, str, int], str],
+]:
+    per_seed: dict[str, dict[tuple[str, str, int], dict[str, float]]] = {
+        "queue": {},
+        "fluid": {},
+    }
+    sources: dict[tuple[str, str, int], str] = {}
+
+    docs: list[tuple[str, Mapping[str, Any]]] = [("primary", primary_predictions)]
+    if reserve_companion is not None:
+        docs.append(("reserve-companion", reserve_companion))
+
+    for source_label, doc in docs:
+        cells = _extract_cells_mapping(doc, source_label)
+        for cell_key, cell in cells.items():
+            if not isinstance(cell, Mapping):
+                raise ValueError(f"{source_label} cell {cell_key!r} must be a mapping")
+            model = cell.get("model")
+            topo = cell.get("topology")
+            arm = cell.get("arm")
+            if model not in per_seed:
+                raise ValueError(f"{source_label} cell {cell_key!r} has unsupported model {model!r}")
+            if topo not in TOPOLOGIES:
+                raise ValueError(f"{source_label} cell {cell_key!r} has unknown topology {topo!r}")
+            if arm not in ARMS:
+                raise ValueError(f"{source_label} cell {cell_key!r} has unknown arm {arm!r}")
+            per_block = cell.get("per_block")
+            if not isinstance(per_block, Sequence) or isinstance(per_block, (str, bytes)):
+                raise ValueError(f"{source_label} cell {cell_key!r} is missing 'per_block' list")
+            for block in per_block:
+                if not isinstance(block, Mapping):
+                    raise ValueError(f"{source_label} cell {cell_key!r} contains non-mapping block")
+                seed = block.get("block_seed")
+                if isinstance(seed, bool) or not isinstance(seed, int):
+                    raise ValueError(
+                        f"{source_label} cell {cell_key!r} has invalid block_seed {seed!r}"
+                    )
+                key = (topo, arm, seed)
+                if key in per_seed[model]:
+                    raise ValueError(
+                        f"duplicate {model} prediction for ({topo!r}, {arm!r}, {seed})"
+                    )
+                metrics_row: dict[str, float] = {}
+                for field in ("congested_loss_pct", "route_changes", "p95_queue_delay_ms"):
+                    if field in block and block[field] is not None:
+                        metrics_row[field] = _to_finite_float(
+                            block[field], f"{source_label}[{model}][{key}][{field}]"
+                        )
+                per_seed[model][key] = metrics_row
+                prev_source = sources.get(key)
+                if prev_source is not None and prev_source != source_label:
+                    raise ValueError(
+                        f"conflicting prediction sources for {key!r}: {prev_source!r} vs {source_label!r}"
+                    )
+                sources[key] = source_label
+
+    return per_seed, sources
+
+
+def extract_per_seed_predictions(
+    primary_predictions: Mapping[str, Any],
+    reserve_companion: Mapping[str, Any] | None = None,
+) -> dict[str, dict[tuple[str, str, int], dict[str, float]]]:
+    """Index per-block predictions by ``(topology, arm, seed)`` for queue and fluid models."""
+    per_seed, _ = _index_predictions_with_sources(primary_predictions, reserve_companion)
+    return per_seed
+
+
+def score_s5_matched_seeds(
+    measured_by_seed: Mapping[tuple[str, str, int], Mapping[str, RealInput | None]],
+    *,
+    primary_predictions: Mapping[str, Any] | None = None,
+    reserve_companion: Mapping[str, Any] | None = None,
+    per_seed_predictions: Mapping[
+        str, Mapping[tuple[str, str, int], Mapping[str, RealInput | None]]
+    ]
+    | None = None,
+    models: Sequence[str] = ("queue", "fluid"),
+) -> dict[str, Any]:
+    """Score S5 predictions on exact matched ``(topology_id, arm, seed)`` entries.
+
+    * Each measured ``(topology_id, arm, seed)`` is matched against the frozen
+      prediction for that exact same seed from ``protocol/m4c/predictions.json``
+      (seeds ``3001..3020``) or the reserve companion
+      ``protocol/m4c/predictions-reserve-3021-3040.json`` (seeds ``3021..3040``).
+    * Any measured seed without a frozen prediction in every model raises
+      ``ValueError`` (never averaged in, never silently skipped).
+    * Per-seed comparisons are reported in ``per_seed_scored`` and
+      ``per_seed_summary``, and cell-level S5 scoring aggregates each
+      ``(topology, arm, metric)`` cell over its matched executed seeds using the
+      frozen M4C Section 9 rules and tolerances via :func:`score_s5_predictions`.
+    """
+    model_list = list(models)
+    if len(model_list) != 2 or set(model_list) != {"queue", "fluid"}:
+        raise ValueError("S5 requires exactly one queue model and one fluid model")
+
+    if per_seed_predictions is not None:
+        if primary_predictions is not None or reserve_companion is not None:
+            raise ValueError(
+                "pass either per_seed_predictions or primary_predictions/reserve_companion, not both"
+            )
+        for model in model_list:
+            if model not in per_seed_predictions:
+                raise ValueError(f"per_seed_predictions is missing model {model!r}")
+        pred_index = per_seed_predictions
+        seed_sources: dict[tuple[str, str, int], str] = {}
+    else:
+        if primary_predictions is None:
+            primary_doc = json.loads(
+                _DEFAULT_PRIMARY_PREDICTIONS_PATH.read_text(encoding="utf-8")
+            )
+            if reserve_companion is None and _DEFAULT_RESERVE_COMPANION_PATH.is_file():
+                companion_doc: Mapping[str, Any] | None = json.loads(
+                    _DEFAULT_RESERVE_COMPANION_PATH.read_text(encoding="utf-8")
+                )
+            else:
+                companion_doc = reserve_companion
+        else:
+            primary_doc = primary_predictions
+            companion_doc = reserve_companion
+        pred_index, seed_sources = _index_predictions_with_sources(
+            primary_doc, companion_doc
+        )
+
+    grouped_seeds: dict[tuple[str, str], list[int]] = {}
+    used_seed_sources: dict[int, str] = {}
+
+    for raw_key, meas_row in measured_by_seed.items():
+        if not (isinstance(raw_key, tuple) and len(raw_key) == 3):
+            raise TypeError(
+                "measured_by_seed keys must be (topology_id, arm, seed) 3-tuples"
+            )
+        topo, arm, seed = raw_key
+        if topo not in TOPOLOGIES:
+            raise ValueError(f"unknown topology {topo!r}; expected one of {TOPOLOGIES}")
+        if arm not in ARMS:
+            raise ValueError(f"unknown arm {arm!r}; expected one of {ARMS}")
+        if isinstance(seed, bool) or not isinstance(seed, int):
+            raise TypeError(f"seed must be int, got {type(seed).__name__}")
+        if not isinstance(meas_row, Mapping):
+            raise TypeError(
+                f"measured row for {raw_key!r} must be a mapping, got {type(meas_row).__name__}"
+            )
+        for model in model_list:
+            if raw_key not in pred_index[model]:
+                raise ValueError(
+                    f"unmatched seed {seed} for ({topo!r}, {arm!r}): "
+                    f"no frozen {model} prediction available"
+                )
+        grouped_seeds.setdefault((topo, arm), []).append(seed)
+        used_seed_sources[seed] = seed_sources.get(raw_key, "custom")
+
+    for seeds in grouped_seeds.values():
+        seeds.sort()
+
+    matched_measured_cells: dict[tuple[str, str], dict[str, float | None]] = {}
+    matched_predicted_cells: dict[str, dict[tuple[str, str], dict[str, float | None]]] = {
+        m: {} for m in model_list
+    }
+    per_seed_scored: list[dict[str, Any]] = []
+    per_seed_unscored: list[dict[str, Any]] = []
+    per_seed_model_correct: dict[str, int] = {m: 0 for m in model_list}
+    per_seed_model_metric_correct: dict[str, dict[str, int]] = {
+        m: {metric: 0 for metric in S5_SCORED_METRICS} for m in model_list
+    }
+    per_seed_metric_denoms: dict[str, int] = {metric: 0 for metric in S5_SCORED_METRICS}
+
+    for topo in TOPOLOGIES:
+        for arm in ARMS:
+            cell_key = (topo, arm)
+            seeds = grouped_seeds.get(cell_key)
+            if not seeds:
+                continue
+            cell_meas: dict[str, float | None] = {}
+            cell_pred: dict[str, dict[str, float | None]] = {m: {} for m in model_list}
+
+            for metric in S5_SCORED_METRICS:
+                metric_meas_vals: list[float] = []
+                metric_base_rtts: list[float] = []
+                metric_pred_raw: dict[str, list[float]] = {m: [] for m in model_list}
+                cell_metric_complete = True
+
+                for seed in seeds:
+                    seed_key = (topo, arm, seed)
+                    meas_row = measured_by_seed[seed_key]
+                    reasons: list[str] = []
+                    meas_val: float | None = None
+                    base_rtt: float | None = None
+
+                    if meas_row.get(metric) is None:
+                        reasons.append("missing measured value")
+                    else:
+                        meas_val = _to_finite_float(
+                            meas_row[metric], f"measured[{seed_key}][{metric}]"
+                        )
+                        if metric == "congested_p95_rtt_ms":
+                            if meas_val <= 0.0:
+                                reasons.append("non-positive measured congested p95 RTT")
+                            if meas_row.get("uncongested_mean_rtt_ms") is None:
+                                reasons.append(
+                                    "missing measured uncongested_mean_rtt_ms baseline"
+                                )
+                            else:
+                                base_rtt = _to_finite_float(
+                                    meas_row["uncongested_mean_rtt_ms"],
+                                    f"measured[{seed_key}][uncongested_mean_rtt_ms]",
+                                )
+                                if base_rtt <= 0.0:
+                                    reasons.append(
+                                        "non-positive measured uncongested RTT baseline"
+                                    )
+
+                    seed_model_preds: dict[str, float] = {}
+                    seed_model_raw: dict[str, float] = {}
+                    for model in model_list:
+                        pred_row = pred_index[model][seed_key]
+                        if metric == "congested_p95_rtt_ms":
+                            raw_delay = pred_row.get("p95_queue_delay_ms")
+                            if raw_delay is None:
+                                if model == "fluid":
+                                    delay_ms = 0.0
+                                else:
+                                    reasons.append(f"missing {model} p95_queue_delay_ms")
+                                    continue
+                            else:
+                                delay_ms = _to_finite_float(
+                                    raw_delay,
+                                    f"predicted[{model}][{seed_key}][p95_queue_delay_ms]",
+                                )
+                                if delay_ms < 0.0 or (model == "fluid" and delay_ms != 0.0):
+                                    raise ValueError(
+                                        f"{model} queue delay is invalid for {seed_key}: {delay_ms}"
+                                    )
+                            seed_model_raw[model] = delay_ms
+                            if base_rtt is not None:
+                                seed_model_preds[model] = base_rtt + delay_ms
+                        else:
+                            raw_pred = pred_row.get(metric)
+                            if raw_pred is None:
+                                reasons.append(f"missing {model} {metric}")
+                                continue
+                            pred_val = _to_finite_float(
+                                raw_pred, f"predicted[{model}][{seed_key}][{metric}]"
+                            )
+                            seed_model_raw[model] = pred_val
+                            seed_model_preds[model] = pred_val
+
+                    if reasons or meas_val is None or len(seed_model_preds) != len(model_list):
+                        cell_metric_complete = False
+                        per_seed_unscored.append(
+                            {
+                                "topology": topo,
+                                "arm": arm,
+                                "seed": seed,
+                                "metric": metric,
+                                "reasons": reasons,
+                            }
+                        )
+                        continue
+
+                    per_seed_metric_denoms[metric] += 1
+                    seed_outcomes: dict[str, dict[str, Any]] = {}
+                    for model in model_list:
+                        pred_val = seed_model_preds[model]
+                        ok = _score_s5_cell(metric, pred_val, meas_val)
+                        if ok:
+                            per_seed_model_correct[model] += 1
+                            per_seed_model_metric_correct[model][metric] += 1
+                        seed_outcomes[model] = {
+                            "predicted": pred_val,
+                            "correct": ok,
+                        }
+                        metric_pred_raw[model].append(seed_model_raw[model])
+
+                    metric_meas_vals.append(meas_val)
+                    if base_rtt is not None:
+                        metric_base_rtts.append(base_rtt)
+
+                    per_seed_scored.append(
+                        {
+                            "topology": topo,
+                            "arm": arm,
+                            "seed": seed,
+                            "prediction_source": seed_sources.get(seed_key, "custom"),
+                            "metric": metric,
+                            "measured": meas_val,
+                            "models": seed_outcomes,
+                        }
+                    )
+
+                if cell_metric_complete and metric_meas_vals:
+                    n_seeds = len(seeds)
+                    cell_meas[metric] = sum(metric_meas_vals) / n_seeds
+                    if metric == "congested_p95_rtt_ms":
+                        cell_meas["uncongested_mean_rtt_ms"] = (
+                            sum(metric_base_rtts) / n_seeds
+                        )
+                        for model in model_list:
+                            cell_pred[model]["p95_queue_delay_ms"] = (
+                                sum(metric_pred_raw[model]) / n_seeds
+                            )
+                    else:
+                        for model in model_list:
+                            cell_pred[model][metric] = (
+                                sum(metric_pred_raw[model]) / n_seeds
+                            )
+                else:
+                    cell_meas[metric] = None
+                    for model in model_list:
+                        if metric == "congested_p95_rtt_ms":
+                            cell_pred[model]["p95_queue_delay_ms"] = (
+                                0.0 if model == "fluid" else None
+                            )
+                        else:
+                            cell_pred[model][metric] = None
+
+            matched_measured_cells[cell_key] = cell_meas
+            for model in model_list:
+                matched_predicted_cells[model][cell_key] = cell_pred[model]
+
+    cell_result = score_s5_predictions(
+        matched_measured_cells,
+        matched_predicted_cells,
+        models=model_list,
+    )
+    for entry in cell_result["scored_cells"]:
+        entry["matched_seeds"] = list(
+            grouped_seeds.get((entry["topology"], entry["arm"]), ())
+        )
+    for entry in cell_result["unscored_cells"]:
+        entry["matched_seeds"] = list(
+            grouped_seeds.get((entry["topology"], entry["arm"]), ())
+        )
+
+    per_seed_denom = len(per_seed_scored)
+    per_seed_summary: dict[str, dict[str, Any]] = {}
+    for model in model_list:
+        by_metric: dict[str, dict[str, Any]] = {}
+        for metric in S5_SCORED_METRICS:
+            m_den = per_seed_metric_denoms[metric]
+            m_ok = per_seed_model_metric_correct[model][metric]
+            by_metric[metric] = {
+                "correct": m_ok,
+                "denominator": m_den,
+                "proportion": (m_ok / m_den) if m_den else None,
+            }
+        per_seed_summary[model] = {
+            "correct": per_seed_model_correct[model],
+            "denominator": per_seed_denom,
+            "proportion": (per_seed_model_correct[model] / per_seed_denom)
+            if per_seed_denom
+            else None,
+            "by_metric": by_metric,
+        }
+
+    return {
+        **cell_result,
+        "matched_seeds_by_cell": {
+            f"{topo}|{arm}": list(grouped_seeds[(topo, arm)])
+            for topo in TOPOLOGIES
+            for arm in ARMS
+            if (topo, arm) in grouped_seeds
+        },
+        "prediction_sources_by_seed": {
+            seed: source for seed, source in sorted(used_seed_sources.items())
+        },
+        "per_seed_scored": per_seed_scored,
+        "per_seed_unscored": per_seed_unscored,
+        "per_seed_summary": per_seed_summary,
     }

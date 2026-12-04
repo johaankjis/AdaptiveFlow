@@ -1,19 +1,19 @@
-# M4C Protocol Amendment 1 (Draft — Pending Approval)
+# M4C Protocol Amendment 1 (Approved)
 
 - **Amendment ID:** `mapleleaf-m4c-protocol-v1-amendment-1`
 - **Amends:** `mapleleaf-m4c-protocol-v1` ([`docs/m4c-experimental-protocol.md`](m4c-experimental-protocol.md))
-- **Status:** **DRAFT — PENDING JOHAAN APPROVAL; NOT ACTIVATED**
+- **Status:** **APPROVED (Johaan, 2026-12-04)**
 - **Basis:** Independent M5C methodology review ([`docs/m5c-protocol-decisions.md`](m5c-protocol-decisions.md)), M5B protocol clarifications ([`docs/m5b-protocol-clarifications.md`](m5b-protocol-clarifications.md)), and the frozen M4C protocol and prediction artifacts.
 
-> **Governance and non-activation notice.** Under the preamble of
+> **Governance and approval notice.** Under the preamble of
 > [`docs/m4c-experimental-protocol.md`](m4c-experimental-protocol.md), any
 > clarification or amendment to `mapleleaf-m4c-protocol-v1` must state its
 > reason, be approved and committed **before** the affected trials (prior to
 > the pilot and prior to inspecting any prospective outcomes), and be reported
-> in the paper. This document is a **draft proposal only**. Nothing in this
-> amendment is activated until Johaan explicitly approves it.
+> in the paper. This amendment was **approved by Johaan on 2026-12-04** prior
+> to any prospective pilot or confirmatory trials (see Section 8).
 >
-> **Unchanged frozen references.** This draft preserves byte-for-byte the
+> **Unchanged frozen references.** This amendment preserves byte-for-byte the
 > frozen M4C protocol document (`docs/m4c-experimental-protocol.md`), the
 > machine-readable protocol core (`adaptiveflow/m4c.py`), the frozen
 > topologies (`scenarios/diamond-v1.json`,
@@ -385,18 +385,18 @@ primary family of size $M \in \{5, 3\}$:
 4. **Reordering excluded from `S5`:** Measured congested-phase `out_of_order`
    reordering and the queue model's whole-trial `reorder_exposed_pct` proxy are
    different physical quantities and must **not** enter any shared `S5` score.
-5. **Reserve-seed predictions (`3021`–`3040`) — recommendation pending approval:**
+5. **Reserve-seed predictions (`3021`–`3040`) — separately frozen companion selected (Johaan, 2026-12-04):**
    The frozen file `protocol/m4c/predictions.json` covers primary seeds
    `3001`–`3020` only and **must never be modified or regenerated**.
-   - **Recommended default (pending Johaan approval prior to pilot):**
-     Approve creating a **separate pre-pilot reserve-seed prediction companion
-     file** (for example `protocol/m4c/predictions-reserve-3021-3040.json`),
-     generated deterministically via the unchanged
+   - **Selected option (approved by Johaan on 2026-12-04 prior to pilot):**
+     Use the **separate pre-pilot reserve-seed prediction companion file**
+     `protocol/m4c/predictions-reserve-3021-3040.json`, generated
+     deterministically via the unchanged
      `adaptiveflow.m4c.pre_registered_predictions(blocks=range(3021, 3041))`
-     and committed **before** any live trial runs, so replacement blocks can be
-     scored on matched executed seeds. *This companion file is NOT created in
-     M5D and remains pending approval.*
-   - **Alternative if companion is not approved:** Restrict `S5` scoring to
+     and committed **before** any live trial runs, so replacement blocks are
+     scored on matched executed seeds. (See Section 8 for the recorded
+     companion SHA-256 fingerprint.)
+   - **Not selected (historical alternative):** Restrict `S5` scoring to
      executed eligible blocks whose seeds are covered by the existing frozen
      `protocol/m4c/predictions.json` (`3001`–`3020`), and report the count of
      matched versus reserve-only eligible blocks per topology.
@@ -416,8 +416,8 @@ primary family of size $M \in \{5, 3\}$:
    drift via operational controls and diagnostics rather than altering the
    frozen order.
 2. **Fixed inter-trial cooldown and clean teardown:** Enforce a **fixed
-   inter-trial cooldown** (proposed default: **30 s**, pending Johaan
-   approval) after verified Mininet/OVS/process/namespace teardown completes
+   inter-trial cooldown** (**30 s**, approved by Johaan on 2026-12-04) after
+   verified Mininet/OVS/process/namespace teardown completes
    and before the next trial starts. Verify zero lingering `iperf3`, `ping`,
    controller, namespace, or stale OVS bridge/flow state between trials.
 3. **Host-load and environment records:** Run all four arms of a
@@ -487,10 +487,19 @@ instrumentation readiness.
 
 ---
 
-## 8. Approval Record (Pending)
+## 8. Approval Record
 
-| Item | Proposed Default | Status |
-| --- | --- | --- |
-| Amendment 1 (`mapleleaf-m4c-protocol-v1-amendment-1`) | Adopt Sections 1–7 as pre-pilot binding clarification | **Pending Johaan approval (not activated)** |
-| Fixed inter-trial cooldown duration | 30 s after verified clean teardown | **Pending Johaan approval** |
-| Separate pre-pilot reserve-seed prediction companion (`3021`–`3040`) | Recommended: approve generating a separate companion file before pilot; fallback: restrict `S5` to matched `3001`–`3020` seeds | **Pending Johaan approval (not created)** |
+| Item | Decision | Approver | Date | Status |
+| --- | --- | --- | --- | --- |
+| Amendment 1 (`mapleleaf-m4c-protocol-v1-amendment-1`) | Adopt Sections 1–7 as pre-pilot binding clarification | Johaan | 2026-12-04 | **APPROVED** |
+| Fixed inter-trial cooldown duration | 30 s after verified clean teardown | Johaan | 2026-12-04 | **APPROVED** |
+| Separate pre-pilot reserve-seed prediction companion (`3021`–`3040`) | Selected separately frozen reserve-seed prediction companion (`protocol/m4c/predictions-reserve-3021-3040.json`) instead of restricting `S5` to `3001`–`3020` | Johaan | 2026-12-04 | **SELECTED / APPROVED** |
+
+### Frozen Reserve-Seed Prediction Companion Fingerprint
+
+- **Companion file:** `protocol/m4c/predictions-reserve-3021-3040.json`
+- **Companion SHA-256:** `e0428ae14d3c53ae24a8dad22ae14326e138efbc975c3ea5aa657a7a9c2aa7c2`
+- **Reserve seed range:** `3021`–`3040`
+- **Generator:** `adaptiveflow.m4c.pre_registered_predictions(blocks=range(3021, 3041))`
+- **Unchanged original predictions file:** `protocol/m4c/predictions.json`
+- **Original predictions SHA-256:** `34437123a804d3ebd7e03e11fa956e49edc3c9726280e04f3463d5c37fef86f8`
