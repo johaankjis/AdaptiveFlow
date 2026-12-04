@@ -6,6 +6,9 @@
 :class:`mapleleaf.reactive_execution.ForwardingInterface`, in the same shape
 as :class:`mapleleaf.reactive_execution.ReactiveExecutionEngine`.  It is
 ready for the controller to call in M6A; the controller is not wired to it.
+Offline, :func:`adaptiveflow.mock_experiment.run_mock_experiment` with
+``execution_path="forwarding-engine"`` (M5F) drives it through the simulator
+with deterministic counter telemetry and a recording fake forwarding plane.
 
 Telemetry adapter
 -----------------
@@ -191,6 +194,11 @@ class AdaptiveFlowExecutionEngine:
     @property
     def policy_id(self) -> str:
         return self._arm
+
+    @property
+    def policy_name(self) -> str:
+        """``name`` of the registered policy object the arm's factory built."""
+        return self._policy.name
 
     @property
     def required_interfaces(self) -> tuple[str, ...]:
