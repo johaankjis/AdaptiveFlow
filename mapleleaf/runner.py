@@ -907,14 +907,17 @@ def _configured_policy_id(routing_policy: str, plan: RoutePlan) -> str:
     """The configured routing policy is the run's policy identity.
 
     The static route plan is always built by the shortest-path planner, so its
-    ``policy_id`` names the initial forwarding plan.  A conventional trial's
-    plan must agree with the configured policy; a reactive trial starts from
-    that same static plan and is identified by its configured policy.
+    ``policy_id`` names the initial forwarding plan.  Every routing policy
+    starts from that same static plan (M5E finding 4): a supplied plan built
+    by any other planner is rejected whatever the configured policy, before
+    the caller creates an output directory or starts a backend.  The run is
+    then identified by its configured policy.
     """
-    if routing_policy == ROUTING_POLICY_CONVENTIONAL and plan.policy_id != routing_policy:
+    if plan.policy_id != POLICY_ID_BASELINE:
         raise ValueError(
             f"route plan policy {plan.policy_id!r} does not match the configured "
-            f"conventional policy {routing_policy!r}"
+            f"static shortest-path planner {POLICY_ID_BASELINE!r} required for "
+            f"routing policy {routing_policy!r}"
         )
     return routing_policy
 
