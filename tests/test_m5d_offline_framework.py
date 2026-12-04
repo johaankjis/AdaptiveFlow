@@ -55,6 +55,12 @@ class ReactiveFakeBackend(FakeBackend):
     switch and a ``flow_mod_delete``/``flow_mod_install`` pair without routes
     were enough.  The switch itself is unchanged: one ``switch-route`` from
     the s2 path to the s3 path at ``SWITCH_AT_S``.
+
+    M6A.1 review findings 5(b) and 5(e) (worker A fix round) tightened the
+    rule again, so this fake now behaves as the controller does: every
+    non-error poll lists the planned interfaces it read (every port
+    binding), and the switch removes the previous route's rule on each of
+    its switches before installing the new route's rule on each of its.
     """
 
     POLL_S = 0.5
@@ -94,12 +100,14 @@ class ReactiveFakeBackend(FakeBackend):
             with open(self.decision_log_path, "a", encoding="utf-8") as handle:
                 handle.write(json.dumps(record, sort_keys=True) + "\n")
             if switch:
+                mods = [("flow_mod_remove", old, sw) for sw in old[1:-1]]
+                mods += [("flow_mod_install", new, sw) for sw in new[1:-1]]
                 with open(self._events_path, "a", encoding="utf-8") as handle:
-                    for step, (kind, route) in enumerate(
-                            (("flow_mod_remove", old), ("flow_mod_install", new)), start=1):
+                    for step, (kind, route, sw) in enumerate(mods, start=1):
                         handle.write(json.dumps({
                             "timestamp_s": 1700000041.0, "monotonic_s": now + 0.001 * step,
-                            "event_type": kind, "dpid": 1, "switch_id": "s1",
+                            "event_type": kind, "dpid": self.plan.switch_dpids[sw],
+                            "switch_id": sw,
                             "detail": {"priority": 100, "route": route},
                         }) + "\n")
         poll_log = Path(self.decision_log_path).parent / "controller_polls.jsonl"
@@ -110,7 +118,8 @@ class ReactiveFakeBackend(FakeBackend):
                 "monotonic_s": now, "timestamp_s": 1700000000.0 + t,
                 "interval_s": None if self._previous_poll_s is None
                 else now - self._previous_poll_s,
-                "nominal_interval_s": self.POLL_S, "interfaces_read": [],
+                "nominal_interval_s": self.POLL_S,
+                "interfaces_read": sorted({b.interface_name for b in self.plan.port_bindings}),
                 "status": "decided" if k > 0 else "warm-up",
             }, sort_keys=True) + "\n")
         self._previous_poll_s = now
