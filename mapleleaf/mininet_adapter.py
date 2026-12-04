@@ -763,13 +763,13 @@ def check_root_command(argv: Sequence[str]) -> tuple[str, ...]:
 
 #: The read-only version probes of the M6A.1 environment snapshot
 #: (``mapleleaf.capture_writer.write_environment_snapshot``): exactly these
-#: argument vectors and nothing else.  ``nproc`` gives the CPU count that
-#: selects the per-CPU governor files.
+#: argument vectors and nothing else.  The CPU set comes from
+#: ``/sys/devices/system/cpu/online`` and the os-ken version from package
+#: metadata (os-ken >= 4.0 has no ``osken-manager`` CLI), so neither
+#: ``nproc`` nor ``osken-manager`` is run.
 VERSION_PROBE_COMMANDS: tuple[tuple[str, ...], ...] = (
     ("iperf3", "--version"),
     ("mn", "--version"),
-    ("nproc",),
-    ("osken-manager", "--version"),
     ("ovs-vsctl", "--version"),
     ("tc", "-V"),
 )

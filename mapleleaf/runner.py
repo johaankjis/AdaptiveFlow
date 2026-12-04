@@ -316,10 +316,10 @@ _MOCK_VERSION_OUTPUTS: dict[tuple[str, ...], str] = {
     ("iperf3", "--version"): "iperf 3 (offline mock)",
     ("tc", "-V"): _MOCK_TC_VERSION,
     ("mn", "--version"): "mininet offline-mock",
-    ("osken-manager", "--version"): "osken-manager offline-mock",
-    ("nproc",): "2",
 }
 #: Offline-mock environment files (M6A.1 environment snapshot).
+#: Number of synthetic CPUs (``/sys/devices/system/cpu/online`` = "0-1").
+_MOCK_CPU_COUNT = 2
 _MOCK_ENVIRONMENT_TEXT: dict[str, str] = {
     "/proc/version": "Linux version offline-mock (synthetic environment)\n",
     "/etc/os-release": 'NAME="offline-mock"\nID=offline-mock\n',
@@ -750,7 +750,7 @@ class OfflineMockBackend:
         checked = check_environment_path(path)
         if checked.endswith("/cpufreq/scaling_governor"):
             cpu = int(checked.split("/")[5][len("cpu"):])
-            if cpu < int(_MOCK_VERSION_OUTPUTS[("nproc",)]):
+            if cpu < _MOCK_CPU_COUNT:  # matches the synthetic cpu/online "0-1"
                 return "offline-mock\n"
             raise FileNotFoundError(checked)
         try:

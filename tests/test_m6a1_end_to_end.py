@@ -228,7 +228,7 @@ class FourArmCaptureTest(_Shared):
 
     def test_ready_captures_are_v3_documents_with_every_m6a1_evidence_class(self):
         ready = [(key, value) for key, value in self.runs.items() if value[3]["ready"]]
-        self.assertGreaterEqual(len(ready), 4)    # both conventional + zero-switch arms
+        self.assertEqual(len(ready), len(self.runs))    # every arm on both diamonds
         for (topology, arm), (run, _, _, readiness) in ready:
             with self.subTest(topology=topology, arm=arm):
                 document = readiness["capture"]
@@ -238,7 +238,13 @@ class FourArmCaptureTest(_Shared):
                 self.assertEqual([q["queue_id"] for q in document["queue_capture"]["queues"]],
                                  sorted(QUEUES))
                 diagnostics = document["m6a1_diagnostics"]
-                self.assertEqual(diagnostics["first_switch_phase"], "none")
+                # Manager reconciliation: since worker B's batched transition
+                # derivation, route-switching runs collect ready too; only
+                # zero-switch runs have no first-switch phase.
+                if _switches(run) == 0:
+                    self.assertEqual(diagnostics["first_switch_phase"], "none")
+                else:
+                    self.assertNotEqual(diagnostics["first_switch_phase"], "none")
                 self.assertEqual(sorted(diagnostics["receiver_flow_metrics"]),
                                  ["congested", "uncongested"])
                 for coverage in diagnostics["probe_coverage"].values():
@@ -251,19 +257,13 @@ class FourArmCaptureTest(_Shared):
                     self.assertEqual(poll["max_interval_s"], 0.5)
 
 
-class KnownCollectorLimitationTest(_Shared):
-    @unittest.expectedFailure
+class EveryTrialCollectsReadyTest(_Shared):
     def test_every_trial_collects_ready(self):
-        """EXPECTED FAILURE until the collector's transition derivation is fixed.
+        """Every arm on both diamonds collects ready, switching runs included.
 
-        Runs whose engine switches routes block in
-        ``measurement_collection._derive_transitions``: it pairs one
-        ``flow_mod_install`` with each ``switch-route`` decision, but a route
-        application is one route-carrying install per flow-mod of the new
-        route (as the live controller emits it), and a decision at the trial
-        end has its installs outside ``(0, trial_duration_s)``.  When the
-        collector is fixed this test passes and unittest reports an
-        UNEXPECTED SUCCESS (a failed run): then remove this decorator.
+        Formerly an expected failure: the collector paired one
+        ``flow_mod_install`` with each ``switch-route`` decision.  Worker B's
+        batched transition derivation (M6A.1 review finding B1) fixed it.
         """
         for (topology, arm), (_, _, _, readiness) in self.runs.items():
             with self.subTest(topology=topology, arm=arm):
@@ -798,7 +798,7 @@ class LiveConstructionTest(unittest.TestCase):
     def test_version_probe_and_environment_allow_lists(self):
         self.assertEqual(
             set(VERSION_PROBE_COMMANDS),
-            set(capture_writer._VERSION_COMMANDS.values()) | {("nproc",)})
+            set(capture_writer._VERSION_COMMANDS.values()))
         calls = []
         backend = MininetBackend(command_runner=lambda argv, t: calls.append(argv) or (0, "", ""))
         for argv in (["tc", "-s", "qdisc"], ["ip", "-V"], ["bash", "-c", "id"],
