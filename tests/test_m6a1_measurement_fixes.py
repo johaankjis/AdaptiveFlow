@@ -800,10 +800,9 @@ class V3SchemaConsistencyTest(unittest.TestCase):
 
     def test_the_collected_fixture_capture_validates_when_jsonschema_is_available(self):
         try:
-            import jsonschema  # noqa: F401
+            import jsonschema
         except ImportError:
             self.skipTest("jsonschema is not installed; structural consistency is covered")
-        import jsonschema
 
         report = collect_capture(FIXTURE_RUN_DIR, source_execution_mode="live-mininet")
         self.assertTrue(report["ready"], report["reasons"])
