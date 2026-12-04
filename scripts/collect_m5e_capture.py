@@ -2,12 +2,22 @@
 """Collect one live run's raw capture files into an instrumentation capture document.
 
 Reads the run directory READ-ONLY (never writes into it), assembles a
-``mapleleaf.instrumentation-capture-v2`` capture document from the raw
-capture files, validates it, and writes a fresh output directory with the
-capture document (``capture.json``) and a readiness report
-(``readiness.json``).  Exit status 0 means ready, 2 means blocked or
-invalid input.  Nothing is imputed or inferred from the evidence; a
-blocked result lists explicit reasons.
+capture document from the raw capture files, validates it, and writes a
+fresh output directory with the capture document (``capture.json``) and
+a readiness report (``readiness.json``).  Exit status 0 means ready, 2
+means blocked or invalid input.  Nothing is imputed or inferred from the
+evidence; a blocked result lists explicit reasons.
+
+The assembled document's schema depends on the run's capture plan: a
+legacy plan (no ``layout_version``) produces a
+``mapleleaf.instrumentation-capture-v2`` document, and an M6A.1-layout
+plan (``layout_version`` ``m6a1``) produces the additive
+``mapleleaf.instrumentation-capture-v3`` document, which carries the
+``m6a1_diagnostics`` block on top of v2 (first-switch phase, controller
+poll summary with post-end teardown notes, per-phase probe coverage and
+lost replies, duplicate-reply accounting, receiver flow metrics,
+trial-end-censored transition ids, reverse-path asymmetry and the
+optional controller CPU summary).
 
 Provenance is decided by the synthetic fixture marker, not by the label
 argument: a run directory carrying ``capture/FIXTURE`` is a synthetic

@@ -70,14 +70,26 @@ _TC_COMMAND_TIMEOUT_S = 5.0
 #: The exact commands are part of the Ubuntu compatibility contract
 #: (docs/m6a1-ubuntu-tool-compatibility.md); whether a given tool
 #: supports the flag is confirmed on Ubuntu, never assumed here.
+#: Review fix: ``osken-manager`` no longer exists in os-ken >= 4, so the
+#: os-ken version is recorded from package metadata through the injected
+#: ``package_version`` callable instead of a CLI probe.
 _VERSION_COMMANDS: dict[str, tuple[str, ...]] = {
     # key order is irrelevant: output is serialised with sort_keys=True.
     "openvswitch": ("ovs-vsctl", "--version"),
     "iperf3": ("iperf3", "--version"),
     "iproute2": ("tc", "-V"),
     "mininet": ("mn", "--version"),
-    "os-ken": ("osken-manager", "--version"),
 }
+
+#: The distribution package whose version is recorded through the injected
+#: ``package_version`` callable (``os-ken >= 4`` removed the
+#: ``osken-manager`` CLI entirely).
+OS_KEN_PACKAGE = "os-ken"
+
+#: The kernel's online-CPU list (comma-separated ids and ``A-B`` ranges,
+#: e.g. ``0-3,5``); each listed CPU's ``scaling_governor`` is read from
+#: ``/sys/devices/system/cpu/cpu<N>/cpufreq/``.
+_CPU_ONLINE_PATH = "/sys/devices/system/cpu/online"
 
 
 class CaptureError(Exception):
@@ -271,15 +283,22 @@ def write_environment_snapshot(
     *,
     run_root_command: Callable[..., Any],
     read_text: Callable[[str], str],
+    package_version: Callable[[str], str | None] | None = None,
 ) -> Path:
     """Write ``capture/environment_<stage>.json`` (stage before/after).
 
     Records the kernel, OS release, Python and tool versions (mininet,
-    Open vSwitch, OS-Ken, iperf3, iproute2/``tc``) through the injected
-    root-command runner; the per-CPU scaling governors, ``/proc/loadavg``
-    and ``/proc/meminfo`` through the injected ``read_text``.  A field
-    that cannot be read is recorded as ``null`` with a reason under
-    ``unreadable_fields`` -- never dropped.
+    Open vSwitch, iperf3, iproute2/``tc``) through the injected
+    root-command runner; the OS-Ken version through the injected
+    ``package_version`` callable (os-ken >= 4 removed the
+    ``osken-manager`` CLI, so the version comes from package metadata --
+    the runner wires ``importlib.metadata.version``); the per-CPU scaling
+    governors (the CPU list from ``/sys/devices/system/cpu/online``),
+    ``/proc/loadavg`` and ``/proc/meminfo`` through the injected
+    ``read_text``.  A field that cannot be read -- including the os-ken
+    version when no ``package_version`` probe is injected or the probe
+    raises -- is recorded as ``null`` with a reason under
+    ``unreadable_fields``, never dropped.
     """
     if stage not in ENVIRONMENT_STAGES:
         raise ValueError(f"stage must be one of {ENVIRONMENT_STAGES}, got {stage!r}")
@@ -295,9 +314,11 @@ def write_environment_snapshot(
         tool: _version_output(run_root_command, argv, f"tool_versions.{tool}", unreadable)
         for tool, argv in sorted(_VERSION_COMMANDS.items())
     }
-    document["cpu_count"] = _cpu_count(run_root_command, unreadable)
-    document["scaling_governors"] = _scaling_governors(
-        run_root_command, read_text, document["cpu_count"], unreadable
+    document["tool_versions"]["os-ken"] = _package_version(
+        package_version, OS_KEN_PACKAGE, unreadable
+    )
+    document["cpu_count"], document["scaling_governors"] = _cpu_list_and_governors(
+        read_text, unreadable
     )
     document["loadavg"] = _read_or_none(read_text, "/proc/loadavg", "loadavg", unreadable)
     document["meminfo"] = _read_or_none(read_text, "/proc/meminfo", "meminfo", unreadable)
@@ -348,39 +369,83 @@ def _version_output(
     return output
 
 
-def _cpu_count(run_root_command: Callable[..., Any], unreadable: dict[str, str]) -> int | None:
-    try:
-        result = run_root_command(["nproc"], timeout_s=_VERSION_COMMAND_TIMEOUT_S)
-        if result.returncode != 0:
-            unreadable["cpu_count"] = f"exit code {result.returncode}"
-            return None
-        count = int(str(result.stdout).strip())
-        if count < 1:
-            unreadable["cpu_count"] = f"nproc reported {count!r}"
-            return None
-        return count
-    except Exception as error:
-        _record_unreadable(unreadable, "cpu_count", error)
-        return None
-
-
-def _scaling_governors(
-    run_root_command: Callable[..., Any],
-    read_text: Callable[[str], str],
-    cpu_count: int | None,
+def _package_version(
+    package_version: Callable[[str], str | None] | None,
+    package: str,
     unreadable: dict[str, str],
-) -> dict[str, str | None] | None:
-    if cpu_count is None or cpu_count <= 0:
-        unreadable.setdefault(
-            "scaling_governors", "CPU count unknown, per-CPU governor unreadable"
+) -> str | None:
+    """The package's version through the injected probe (null + reason)."""
+    field = f"tool_versions.{package}"
+    if package_version is None:
+        unreadable[field] = (
+            "no package_version probe was provided (the runner wires "
+            "importlib.metadata.version)"
         )
         return None
+    try:
+        version = package_version(package)
+    except Exception as error:  # the probe raising is an unreadable field
+        _record_unreadable(unreadable, field, error)
+        return None
+    if version is None:
+        unreadable[field] = f"the package_version probe returned no {package!r} version"
+        return None
+    return str(version)
+
+
+def _parse_cpu_online(text: str) -> list[int]:
+    """Parse ``/sys/devices/system/cpu/online`` (``0-3,5``) into CPU ids."""
+    cpus: list[int] = []
+    for token in text.strip().split(","):
+        token = token.strip()
+        if not token:
+            continue
+        if "-" in token:
+            low_text, _, high_text = token.partition("-")
+            low, high = int(low_text), int(high_text)
+            if high < low:
+                raise ValueError(f"inverted CPU range {token!r}")
+            cpus.extend(range(low, high + 1))
+        else:
+            cpus.append(int(token))
+    if not cpus:
+        raise ValueError("the online CPU list is empty")
+    return sorted(set(cpus))
+
+
+def _cpu_list_and_governors(
+    read_text: Callable[[str], str],
+    unreadable: dict[str, str],
+) -> tuple[int | None, dict[str, str | None] | None]:
+    """The online CPU count and per-CPU scaling governors (review fix).
+
+    The CPU list comes from ``/sys/devices/system/cpu/online`` (ranges like
+    ``0-3,5``), never from ``nproc``; each listed CPU's
+    ``scaling_governor`` is then read from sysfs.  An unreadable online
+    list leaves both fields ``null`` with reasons.
+    """
+    try:
+        online = _read_or_none(read_text, _CPU_ONLINE_PATH, "cpu_count", unreadable)
+        if online is None:
+            unreadable.setdefault(
+                "scaling_governors",
+                "the online CPU list is unreadable, per-CPU governor unreadable",
+            )
+            return None, None
+        cpus = _parse_cpu_online(online)
+    except ValueError as error:
+        unreadable["cpu_count"] = f"unparsable online CPU list: {error}"
+        unreadable.setdefault(
+            "scaling_governors",
+            "the online CPU list is unparsable, per-CPU governor unreadable",
+        )
+        return None, None
     governors: dict[str, str | None] = {}
-    for cpu in range(cpu_count):
+    for cpu in cpus:
         governors[str(cpu)] = _read_or_none(
             read_text,
             f"/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_governor",
             f"scaling_governors.cpu{cpu}",
             unreadable,
         )
-    return governors
+    return len(cpus), governors

@@ -49,7 +49,7 @@ for _path in (str(REPO), str(TESTS_DIR)):
 import test_m5e_measurement as m5e  # noqa: E402
 from mapleleaf import capture_writer, measurement_collection, metrics  # noqa: E402
 from mapleleaf.capture_writer import CaptureError, QdiscSampler  # noqa: E402
-from mapleleaf.emulation_contracts import HostCommandResult  # noqa: E402
+from mapleleaf.emulation_contracts import ControllerEvent, HostCommandResult  # noqa: E402
 from mapleleaf.measurement_evidence import (  # noqa: E402
     SCHEMA_NAME_V3,
     validate_capture,
@@ -75,6 +75,10 @@ INTERFACES = m5e.INTERFACES
 PLANNED_INTERFACES = [name for _ends, name, _cap in INTERFACES]
 NOMINAL_CONTROLLER_POLL_INTERVAL_S = 0.5
 M6A1_RUN_ID = "live-run-002"
+SWITCH_DPIDS = m5e.SWITCH_DPIDS
+INITIAL_RULES = m5e.INITIAL_RULES
+EXPECTED_ROUTE = m5e.EXPECTED_ROUTE
+ALTERNATE_ROUTE = m5e.ALTERNATE_ROUTE
 
 # --- The iperf3 client (sender-side) numbers --------------------------
 
@@ -157,7 +161,11 @@ def _client_iperf_document(sent: int, seconds: float) -> dict:
 
 
 def _environment_document(stage: str) -> dict:
-    """A deterministic synthetic environment snapshot."""
+    """A deterministic synthetic environment snapshot.
+
+    Review fix: the os-ken version is recorded from package metadata (a
+    bare version string), not an ``osken-manager --version`` probe.
+    """
     return {
         "schema": "mapleleaf.environment-snapshot-v1",
         "stage": stage,
@@ -169,13 +177,97 @@ def _environment_document(stage: str) -> dict:
             "iproute2": "iproute2-5.15.0",
             "mininet": "2.3.0",
             "openvswitch": "ovs-vsctl (Open vSwitch) 2.17.5",
-            "os-ken": "osken-manager 4.2.0",
+            "os-ken": "4.2.0",
         },
         "cpu_count": 4,
         "scaling_governors": {str(cpu): "performance" for cpu in range(4)},
         "loadavg": "0.31 0.24 0.19 1/987 12345",
         "meminfo": "MemTotal: 16332060 kB\nMemFree: 12000432 kB",
         "unreadable_fields": {},
+    }
+
+
+#: The flow-mod specs a route application carries (IPv4 and ARP).
+_FLOW_MOD_SPECS = ("ipv4_unicast", "arp_unicast")
+
+
+def _m6a1_controller_events(route_change_times: tuple) -> list[ControllerEvent]:
+    """Controller events in the real controller's emission shape.
+
+    The controller (the live one and the offline mock share one code path
+    through ``mapleleaf.policy_loop``) applies one route change with one
+    route-carrying remove AND one install per flow-mod spec per switch on
+    the path: 3 switches x (IPv4 + ARP) = 6 removes then 6 installs per
+    decision, the removes of the outgoing route first.  Initial setup,
+    the table-miss packet-in and the teardown/disconnect events follow
+    the M5E fixture's shape.
+    """
+    events: list[ControllerEvent] = []
+
+    def add(event_type, dpid, switch_id, elapsed_s, detail):
+        events.append(
+            ControllerEvent(
+                timestamp_s=ANCHOR_WALL_S + elapsed_s,
+                monotonic_s=ANCHOR_MONOTONIC_S + elapsed_s,
+                event_type=event_type,
+                dpid=dpid,
+                switch_id=switch_id,
+                detail=dict(detail),
+            )
+        )
+
+    for dpid in SWITCH_DPIDS:
+        add("switch_connected", dpid, None, -10.0 + 0.1 * dpid, {"dpid": dpid})
+    add("controller_ready", 0, None, -9.5, {"ready": True})
+    for index in range(INITIAL_RULES):
+        dpid = 1 + (index % 4)
+        add("flow_mod_install", dpid, f"s{dpid}", -9.0 + 0.05 * index,
+            {"priority": 100, "table_id": 0})
+    current = EXPECTED_ROUTE
+    for change_s in sorted(float(t) for t in route_change_times):
+        target = ALTERNATE_ROUTE if current == EXPECTED_ROUTE else EXPECTED_ROUTE
+        step = 0
+        for switch in current[1:-1]:
+            for spec in _FLOW_MOD_SPECS:
+                step += 1
+                add("flow_mod_remove", int(switch[1]), switch,
+                    change_s + 0.0001 * step, {"route": list(current), "kind": spec})
+        for switch in target[1:-1]:
+            for spec in _FLOW_MOD_SPECS:
+                step += 1
+                add("flow_mod_install", int(switch[1]), switch,
+                    change_s + 0.0001 * step, {"route": list(target), "kind": spec})
+        current = target
+    if route_change_times:
+        add("table-miss", 2, "s2", max(route_change_times) + 0.3,
+            {"table_id": 0, "reason": "packet-in"})
+    add("flow_mod_remove", 2, "s2", 60.5,
+        {"route": list(EXPECTED_ROUTE), "kind": "teardown"})
+    add("flow_mod_remove", 3, "s3", 60.8,
+        {"route": list(ALTERNATE_ROUTE), "kind": "teardown"})
+    for dpid in SWITCH_DPIDS:
+        add("switch_disconnected", dpid, f"s{dpid}", 61.0 + 0.1 * dpid, {})
+    return events
+
+
+def _controller_cpu_document() -> dict:
+    """A deterministic synthetic controller CPU record (review fix).
+
+    ``capture/controller_cpu.json`` (schema ``mapleleaf.controller-cpu-v1``)
+    is required for a live-mininet M6A.1-layout capture, so the synthetic
+    live-format fixture carries one: 1200 ticks of controller CPU over the
+    60 s trial (12.0 CPU seconds, a 0.2 CPU fraction).
+    """
+    return {
+        "schema": "mapleleaf.controller-cpu-v1",
+        "pid": 4242,
+        "clock_ticks_per_s": 100,
+        "utime_ticks_start": 3_000,
+        "stime_ticks_start": 1_200,
+        "utime_ticks_end": 3_800,
+        "stime_ticks_end": 1_600,
+        "monotonic_start_s": ANCHOR_MONOTONIC_S,
+        "monotonic_end_s": ANCHOR_MONOTONIC_S + TRIAL_DURATION_S,
     }
 
 
@@ -214,7 +306,7 @@ def build_m6a1_run(root, *, run_id: str = M6A1_RUN_ID, route_change_times=None) 
     (raw_dir / "controller_events.jsonl").write_text(
         "\n".join(
             json.dumps(event.to_dict(), sort_keys=True)
-            for event in m5e._controller_events(route_change_times)
+            for event in _m6a1_controller_events(route_change_times)
         )
         + "\n",
         encoding="utf-8",
@@ -267,6 +359,10 @@ def build_m6a1_run(root, *, run_id: str = M6A1_RUN_ID, route_change_times=None) 
         (capture_dir / f"environment_{stage}.json").write_text(
             json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
+    (capture_dir / "controller_cpu.json").write_text(
+        json.dumps(_controller_cpu_document(), indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
     capture_writer.write_fixture_marker(
         run_dir,
         "Synthetic M6A.1-layout live-format fixture built deterministically "
@@ -620,11 +716,19 @@ class QdiscSamplerTest(M6A1TestCase):
 
 
 class EnvironmentSnapshotTest(M6A1TestCase):
-    """write_environment_snapshot records fields or null+reason."""
+    """write_environment_snapshot records fields or null+reason.
 
-    def _write(self, run, *, runner, read_text):
+    Review fix: the os-ken version comes from the injected
+    ``package_version`` probe (package metadata; osken-manager no longer
+    exists in os-ken >= 4) and the CPU list from
+    ``/sys/devices/system/cpu/online`` -- no ``osken-manager`` and no
+    ``nproc`` command is ever run.
+    """
+
+    def _write(self, run, *, runner, read_text, package_version=None):
         return capture_writer.write_environment_snapshot(
-            run, "before", run_root_command=runner, read_text=read_text
+            run, "before", run_root_command=runner, read_text=read_text,
+            package_version=package_version,
         )
 
     def test_full_snapshot(self):
@@ -632,20 +736,25 @@ class EnvironmentSnapshotTest(M6A1TestCase):
         outputs = {
             ("mn", "--version"): _result(stdout="Mininet 2.3.0\n"),
             ("ovs-vsctl", "--version"): _result(stdout="ovs-vsctl (Open vSwitch) 2.17.5\n"),
-            ("osken-manager", "--version"): _result(stdout="", stderr="osken-manager 4.2.0\n"),
             ("iperf3", "--version"): _result(stdout="iperf 3.9\n"),
             ("tc", "-V"): _result(stdout="", stderr="iproute2-5.15.0\n"),
-            ("nproc",): _result(stdout="2\n"),
         }
         files = {
             "/proc/version": "Linux version 6.8.0\n",
             "/etc/os-release": "ID=ubuntu\n",
             "/proc/loadavg": "0.31 0.24 0.19 1/987 12345\n",
             "/proc/meminfo": "MemTotal: 16332060 kB\n",
+            "/sys/devices/system/cpu/online": "0-1\n",
             "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor": "performance\n",
             "/sys/devices/system/cpu/cpu1/cpufreq/scaling_governor": "powersave\n",
         }
-        path = self._write(run, runner=_FakeRootRunner(outputs), read_text=files.__getitem__)
+        calls = []
+        path = self._write(
+            run,
+            runner=_FakeRootRunner(outputs, calls),
+            read_text=files.__getitem__,
+            package_version=lambda name: "4.2.0" if name == "os-ken" else None,
+        )
         document = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(document["schema"], "mapleleaf.environment-snapshot-v1")
         self.assertEqual(document["stage"], "before")
@@ -653,23 +762,56 @@ class EnvironmentSnapshotTest(M6A1TestCase):
         self.assertEqual(document["os_release"], "ID=ubuntu")
         self.assertEqual(document["tool_versions"]["mininet"], "Mininet 2.3.0")
         self.assertEqual(document["tool_versions"]["iproute2"], "iproute2-5.15.0")
-        self.assertEqual(document["tool_versions"]["os-ken"], "osken-manager 4.2.0")
+        self.assertEqual(document["tool_versions"]["os-ken"], "4.2.0")
         self.assertEqual(document["cpu_count"], 2)
         self.assertEqual(
             document["scaling_governors"], {"0": "performance", "1": "powersave"}
         )
         self.assertEqual(document["loadavg"], "0.31 0.24 0.19 1/987 12345")
         self.assertEqual(document["unreadable_fields"], {})
+        # No osken-manager and no nproc: the only commands probed are the
+        # four remaining version probes.
+        self.assertEqual(
+            sorted(argv for argv, _timeout in calls),
+            sorted({("iperf3", "--version"), ("mn", "--version"),
+                    ("ovs-vsctl", "--version"), ("tc", "-V")}),
+        )
+
+    def test_cpu_online_ranges_are_parsed(self):
+        run = self.tmp / "run"
+        outputs = {
+            ("mn", "--version"): _result(returncode=127),
+            ("ovs-vsctl", "--version"): _result(returncode=127),
+            ("iperf3", "--version"): _result(returncode=127),
+            ("tc", "-V"): _result(returncode=127),
+        }
+
+        def read_text(path):
+            if path == "/sys/devices/system/cpu/online":
+                return "0-3,5\n"
+            if path.startswith("/sys/devices/system/cpu/cpu"):
+                return "performance\n"
+            return "placeholder\n"
+
+        path = self._write(
+            run, runner=_FakeRootRunner(outputs), read_text=read_text,
+            package_version=lambda name: "9.9.9",
+        )
+        document = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(document["cpu_count"], 5)
+        self.assertEqual(
+            document["scaling_governors"],
+            {str(cpu): "performance" for cpu in (0, 1, 2, 3, 5)},
+        )
+        self.assertNotIn("cpu_count", document["unreadable_fields"])
 
     def test_unreadable_fields_are_null_with_reason(self):
         run = self.tmp / "run"
         outputs = {
             ("mn", "--version"): _result(returncode=127, stderr="not found"),
             ("ovs-vsctl", "--version"): _result(stdout="ovs-vsctl (Open vSwitch) 2.17.5\n"),
-            ("osken-manager", "--version"): _result(stdout="osken-manager 4.2.0\n"),
             ("iperf3", "--version"): _result(stdout="iperf 3.9\n"),
             ("tc", "-V"): _result(stdout="", stderr="iproute2-5.15.0\n"),
-            ("nproc",): _result(stdout="0\n"),
         }
 
         def read_text(path):
@@ -679,15 +821,37 @@ class EnvironmentSnapshotTest(M6A1TestCase):
                 raise PermissionError(path)
             return "placeholder\n"
 
+        # No package_version probe: the os-ken version is null with a reason.
         path = self._write(run, runner=_FakeRootRunner(outputs), read_text=read_text)
         document = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(document["kernel"], None)
         self.assertEqual(document["meminfo"], None)
         self.assertEqual(document["tool_versions"]["mininet"], None)
+        self.assertEqual(document["tool_versions"]["os-ken"], None)
+        self.assertEqual(document["cpu_count"], None)
         self.assertEqual(document["scaling_governors"], None)
-        for field in ("kernel", "meminfo", "tool_versions.mininet", "cpu_count"):
+        for field in ("kernel", "meminfo", "tool_versions.mininet",
+                      "tool_versions.os-ken", "cpu_count"):
             self.assertIn(field, document["unreadable_fields"])
         self.assertIn("scaling_governors", document["unreadable_fields"])
+
+    def test_a_raising_package_version_probe_is_null_with_reason(self):
+        run = self.tmp / "run"
+        outputs = {}
+        for argv in (("mn", "--version"), ("ovs-vsctl", "--version"),
+                     ("iperf3", "--version"), ("tc", "-V")):
+            outputs[argv] = _result(returncode=127)
+
+        def broken_probe(name):
+            raise ModuleNotFoundError(name)
+
+        path = self._write(
+            run, runner=_FakeRootRunner(outputs), read_text=lambda p: "x\n",
+            package_version=broken_probe,
+        )
+        document = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(document["tool_versions"]["os-ken"], None)
+        self.assertIn("tool_versions.os-ken", document["unreadable_fields"])
 
     def test_bad_stage_is_rejected(self):
         with self.assertRaises(ValueError):
@@ -696,6 +860,7 @@ class EnvironmentSnapshotTest(M6A1TestCase):
                 "during",
                 run_root_command=_FakeRootRunner({}),
                 read_text=lambda p: "",
+                package_version=lambda name: None,
             )
 
 

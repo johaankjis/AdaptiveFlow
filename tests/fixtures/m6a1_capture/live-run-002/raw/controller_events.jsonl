@@ -17,10 +17,30 @@
 {"detail": {"priority": 100, "table_id": 0}, "dpid": 4, "event_type": "flow_mod_install", "monotonic_s": 4991.55, "switch_id": "s4", "timestamp_s": 1795999991.55}
 {"detail": {"priority": 100, "table_id": 0}, "dpid": 1, "event_type": "flow_mod_install", "monotonic_s": 4991.6, "switch_id": "s1", "timestamp_s": 1795999991.6}
 {"detail": {"priority": 100, "table_id": 0}, "dpid": 2, "event_type": "flow_mod_install", "monotonic_s": 4991.65, "switch_id": "s2", "timestamp_s": 1795999991.65}
-{"detail": {"kind": "l2_unicast", "route": ["h1", "s1", "s2", "s4", "h2"]}, "dpid": 2, "event_type": "flow_mod_remove", "monotonic_s": 5045.005, "switch_id": "s2", "timestamp_s": 1796000045.005}
-{"detail": {"kind": "l2_unicast", "route": ["h1", "s1", "s3", "s4", "h2"]}, "dpid": 2, "event_type": "flow_mod_install", "monotonic_s": 5045.01, "switch_id": "s2", "timestamp_s": 1796000045.01}
-{"detail": {"kind": "l2_unicast", "route": ["h1", "s1", "s3", "s4", "h2"]}, "dpid": 2, "event_type": "flow_mod_remove", "monotonic_s": 5050.005, "switch_id": "s2", "timestamp_s": 1796000050.005}
-{"detail": {"kind": "l2_unicast", "route": ["h1", "s1", "s2", "s4", "h2"]}, "dpid": 2, "event_type": "flow_mod_install", "monotonic_s": 5050.01, "switch_id": "s2", "timestamp_s": 1796000050.01}
+{"detail": {"kind": "ipv4_unicast", "route": ["h1", "s1", "s2", "s4", "h2"]}, "dpid": 1, "event_type": "flow_mod_remove", "monotonic_s": 5045.0001, "switch_id": "s1", "timestamp_s": 1796000045.0001}
+{"detail": {"kind": "arp_unicast", "route": ["h1", "s1", "s2", "s4", "h2"]}, "dpid": 1, "event_type": "flow_mod_remove", "monotonic_s": 5045.0002, "switch_id": "s1", "timestamp_s": 1796000045.0002}
+{"detail": {"kind": "ipv4_unicast", "route": ["h1", "s1", "s2", "s4", "h2"]}, "dpid": 2, "event_type": "flow_mod_remove", "monotonic_s": 5045.0003, "switch_id": "s2", "timestamp_s": 1796000045.0003}
+{"detail": {"kind": "arp_unicast", "route": ["h1", "s1", "s2", "s4", "h2"]}, "dpid": 2, "event_type": "flow_mod_remove", "monotonic_s": 5045.0004, "switch_id": "s2", "timestamp_s": 1796000045.0004}
+{"detail": {"kind": "ipv4_unicast", "route": ["h1", "s1", "s2", "s4", "h2"]}, "dpid": 4, "event_type": "flow_mod_remove", "monotonic_s": 5045.0005, "switch_id": "s4", "timestamp_s": 1796000045.0005}
+{"detail": {"kind": "arp_unicast", "route": ["h1", "s1", "s2", "s4", "h2"]}, "dpid": 4, "event_type": "flow_mod_remove", "monotonic_s": 5045.0006, "switch_id": "s4", "timestamp_s": 1796000045.0006}
+{"detail": {"kind": "ipv4_unicast", "route": ["h1", "s1", "s3", "s4", "h2"]}, "dpid": 1, "event_type": "flow_mod_install", "monotonic_s": 5045.0007, "switch_id": "s1", "timestamp_s": 1796000045.0007}
+{"detail": {"kind": "arp_unicast", "route": ["h1", "s1", "s3", "s4", "h2"]}, "dpid": 1, "event_type": "flow_mod_install", "monotonic_s": 5045.0008, "switch_id": "s1", "timestamp_s": 1796000045.0008}
+{"detail": {"kind": "ipv4_unicast", "route": ["h1", "s1", "s3", "s4", "h2"]}, "dpid": 3, "event_type": "flow_mod_install", "monotonic_s": 5045.0009, "switch_id": "s3", "timestamp_s": 1796000045.0009}
+{"detail": {"kind": "arp_unicast", "route": ["h1", "s1", "s3", "s4", "h2"]}, "dpid": 3, "event_type": "flow_mod_install", "monotonic_s": 5045.001, "switch_id": "s3", "timestamp_s": 1796000045.001}
+{"detail": {"kind": "ipv4_unicast", "route": ["h1", "s1", "s3", "s4", "h2"]}, "dpid": 4, "event_type": "flow_mod_install", "monotonic_s": 5045.0011, "switch_id": "s4", "timestamp_s": 1796000045.0011}
+{"detail": {"kind": "arp_unicast", "route": ["h1", "s1", "s3", "s4", "h2"]}, "dpid": 4, "event_type": "flow_mod_install", "monotonic_s": 5045.0012, "switch_id": "s4", "timestamp_s": 1796000045.0012}
+{"detail": {"kind": "ipv4_unicast", "route": ["h1", "s1", "s3", "s4", "h2"]}, "dpid": 1, "event_type": "flow_mod_remove", "monotonic_s": 5050.0001, "switch_id": "s1", "timestamp_s": 1796000050.0001}
+{"detail": {"kind": "arp_unicast", "route": ["h1", "s1", "s3", "s4", "h2"]}, "dpid": 1, "event_type": "flow_mod_remove", "monotonic_s": 5050.0002, "switch_id": "s1", "timestamp_s": 1796000050.0002}
+{"detail": {"kind": "ipv4_unicast", "route": ["h1", "s1", "s3", "s4", "h2"]}, "dpid": 3, "event_type": "flow_mod_remove", "monotonic_s": 5050.0003, "switch_id": "s3", "timestamp_s": 1796000050.0003}
+{"detail": {"kind": "arp_unicast", "route": ["h1", "s1", "s3", "s4", "h2"]}, "dpid": 3, "event_type": "flow_mod_remove", "monotonic_s": 5050.0004, "switch_id": "s3", "timestamp_s": 1796000050.0004}
+{"detail": {"kind": "ipv4_unicast", "route": ["h1", "s1", "s3", "s4", "h2"]}, "dpid": 4, "event_type": "flow_mod_remove", "monotonic_s": 5050.0005, "switch_id": "s4", "timestamp_s": 1796000050.0005}
+{"detail": {"kind": "arp_unicast", "route": ["h1", "s1", "s3", "s4", "h2"]}, "dpid": 4, "event_type": "flow_mod_remove", "monotonic_s": 5050.0006, "switch_id": "s4", "timestamp_s": 1796000050.0006}
+{"detail": {"kind": "ipv4_unicast", "route": ["h1", "s1", "s2", "s4", "h2"]}, "dpid": 1, "event_type": "flow_mod_install", "monotonic_s": 5050.0007, "switch_id": "s1", "timestamp_s": 1796000050.0007}
+{"detail": {"kind": "arp_unicast", "route": ["h1", "s1", "s2", "s4", "h2"]}, "dpid": 1, "event_type": "flow_mod_install", "monotonic_s": 5050.0008, "switch_id": "s1", "timestamp_s": 1796000050.0008}
+{"detail": {"kind": "ipv4_unicast", "route": ["h1", "s1", "s2", "s4", "h2"]}, "dpid": 2, "event_type": "flow_mod_install", "monotonic_s": 5050.0009, "switch_id": "s2", "timestamp_s": 1796000050.0009}
+{"detail": {"kind": "arp_unicast", "route": ["h1", "s1", "s2", "s4", "h2"]}, "dpid": 2, "event_type": "flow_mod_install", "monotonic_s": 5050.001, "switch_id": "s2", "timestamp_s": 1796000050.001}
+{"detail": {"kind": "ipv4_unicast", "route": ["h1", "s1", "s2", "s4", "h2"]}, "dpid": 4, "event_type": "flow_mod_install", "monotonic_s": 5050.0011, "switch_id": "s4", "timestamp_s": 1796000050.0011}
+{"detail": {"kind": "arp_unicast", "route": ["h1", "s1", "s2", "s4", "h2"]}, "dpid": 4, "event_type": "flow_mod_install", "monotonic_s": 5050.0012, "switch_id": "s4", "timestamp_s": 1796000050.0012}
 {"detail": {"reason": "packet-in", "table_id": 0}, "dpid": 2, "event_type": "table-miss", "monotonic_s": 5050.3, "switch_id": "s2", "timestamp_s": 1796000050.3}
 {"detail": {"kind": "teardown", "route": ["h1", "s1", "s2", "s4", "h2"]}, "dpid": 2, "event_type": "flow_mod_remove", "monotonic_s": 5060.5, "switch_id": "s2", "timestamp_s": 1796000060.5}
 {"detail": {"kind": "teardown", "route": ["h1", "s1", "s3", "s4", "h2"]}, "dpid": 3, "event_type": "flow_mod_remove", "monotonic_s": 5060.8, "switch_id": "s3", "timestamp_s": 1796000060.8}

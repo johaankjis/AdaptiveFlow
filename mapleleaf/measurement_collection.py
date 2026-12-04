@@ -221,16 +221,46 @@ Transition (route-switch) delivery evidence
 
 For each ``switch-route`` decision in the decision log (numbered
 ``swap-001``, ``swap-002``, ... in chronological decision order), the rule
-application is the first mid-trial ``flow_mod_install`` event at or after
-the decision whose ``detail["route"]`` is the decision's new route.  The
-packet delivery gap brackets that application with probe deliveries: the
-probe reply wall times are converted to the monotonic scale through the
-shared anchor offset (a recorded-origin conversion, not an inference),
+application evidence depends on the capture plan layout:
+
+* **Legacy layout (M5E/M5F, unchanged):** the rule application is the
+  first unconsumed mid-trial ``flow_mod_install`` event at or after the
+  decision whose ``detail["route"]`` is the decision's new route; one
+  install is consumed per decision and every other mid-trial install is
+  an unexplained inconsistency.  The single-install M5E fixtures collect
+  exactly as before.
+* **M6A.1 layout (batched applications):** the controller (live and mock
+  alike, one code path) applies one route-carrying install -- and remove
+  -- per flow-mod spec per switch on the path, so a decision's rule
+  application is ONE BATCH: all installs carrying the decision's target
+  route at or after the decision, before the next switch-route decision
+  and before the trial end plus a bounded completion grace (one nominal
+  controller poll interval, so a switch decided just before the end whose
+  installs complete just after the end is still corroborated).
+  ``rule_applied_monotonic_s`` is the batch COMPLETION (the latest
+  monotonic time in the batch), the batch must cover every switch on the
+  target route that the controller manages (a switch is "managed" when it
+  appears as a ``switch_id`` in the controller event log; the expected
+  switches are the target route's nodes that are managed switches), and
+  switch-route decisions are corroborated only inside the same window as
+  installs, ``(0, trial_duration_s)`` relative to the anchor -- decisions
+  at or after the trial end (the live controller keeps polling until
+  teardown) are diagnostics only, and so are their installs.
+
+The packet delivery gap brackets the application with probe deliveries:
+the probe reply wall times are converted to the monotonic scale through
+the shared anchor offset (a recorded-origin conversion, not an inference),
 giving the last delivery before and the first delivery after the rule
-application.  A decision with no matching rule event, a mid-trial rule
-event with no matching decision, or a missing delivery bracket is
-inconsistent and BLOCKS the collection.  A healthy zero-switch trial has
-no ``switch-route`` decisions and no transitions, and validates.
+application.  A decision with no matching batch, a batch that misses an
+expected switch, a mid-trial install with no matching decision, or a
+missing delivery bracket is inconsistent and BLOCKS the collection.  One
+bounded exception (M6A.1): when the application completes after the LAST
+recorded probe delivery and the trial ends before a further delivery was
+due (less than one probe interval remains), the delivery gap is
+RIGHT-CENSORED by the trial end -- the transition id is recorded in the
+``censored_transitions`` diagnostic instead of a gap record and nothing
+is imputed.  A healthy zero-switch trial has no ``switch-route`` decisions
+and no transitions, and validates.
 
 Readiness result
 ================
@@ -293,6 +323,7 @@ __all__ = [
     "parse_qdisc_snapshots",
     "parse_receiver_counts",
     "parse_receiver_flow_metrics",
+    "parse_controller_cpu_record",
 ]
 
 # --- Raw file locations ------------------------------------------------------
@@ -344,6 +375,36 @@ LOSS_CROSSCHECK_TOLERANCE_PCT = 0.5
 
 #: Schema of the readiness report returned by :func:`collect_capture`.
 COLLECTION_REPORT_SCHEMA = "mapleleaf.m5e-collection-readiness-v1"
+
+#: M6A.1 review fix: per-trial capture failures, written by the runner as
+#: one ``mapleleaf.capture-error-v1`` JSON object per line.  A non-empty
+#: file means at least one capture sample failed: the capture is
+#: incomplete and can never be ready.
+CAPTURE_ERRORS_REL = "capture/capture_errors.jsonl"
+CAPTURE_ERROR_SCHEMA = "mapleleaf.capture-error-v1"
+
+#: M6A.1 review fix: the optional controller CPU record
+#: ``capture/controller_cpu.json`` (schema ``mapleleaf.controller-cpu-v1``),
+#: written by the runner around the controller's lifetime.  Required for a
+#: live-mininet M6A.1-layout capture, optional for offline runs.
+CONTROLLER_CPU_REL = "capture/controller_cpu.json"
+CONTROLLER_CPU_SCHEMA = "mapleleaf.controller-cpu-v1"
+_CONTROLLER_CPU_KEYS = (
+    "schema",
+    "pid",
+    "clock_ticks_per_s",
+    "utime_ticks_start",
+    "stime_ticks_start",
+    "utime_ticks_end",
+    "stime_ticks_end",
+    "monotonic_start_s",
+    "monotonic_end_s",
+)
+
+#: Tolerance for matching a rule application batch to its switch-route
+#: decision (the controller's monotonic clock and the decision log's share
+#: one reading per poll).
+_DECISION_MATCH_EPS_S = 1e-9
 
 #: Raw monotonic clocks read time since boot; a reading at or above this
 #: bound (~31.7 years of uptime) is on the unix-epoch wall scale and is
@@ -751,6 +812,82 @@ def parse_environment_snapshot(source: Any, *, stage: str) -> dict[str, Any]:
             f"environment snapshot stage must be {stage!r}, got {document['stage']!r}"
         )
     return document
+
+
+def parse_controller_cpu_record(source: Any) -> dict[str, Any]:
+    """Parse ``capture/controller_cpu.json`` (path or mapping).
+
+    Exactly the keys ``schema`` (const ``mapleleaf.controller-cpu-v1``),
+    ``pid``, ``clock_ticks_per_s``, ``utime_ticks_start``,
+    ``stime_ticks_start``, ``utime_ticks_end``, ``stime_ticks_end``,
+    ``monotonic_start_s`` and ``monotonic_end_s``: the controller's CPU
+    time in ``/proc`` clock ticks (``utime``+``stime``) sampled around the
+    trial, with the raw monotonic seconds of both samples.  Returns the
+    CPU summary used in the capture diagnostics: ``cpu_seconds``
+    (``(utime_end - utime_start) + (stime_end - stime_start)`` ticks
+    divided by ``clock_ticks_per_s``), ``elapsed_s`` and ``cpu_fraction``.
+    """
+    document = _load_json_document(source, "controller CPU record")
+    expected = set(_CONTROLLER_CPU_KEYS)
+    missing = sorted(expected - set(document))
+    unknown = sorted(set(document) - expected)
+    if missing or unknown:
+        raise ValueError(
+            f"controller CPU record must have exactly the keys "
+            f"{sorted(expected)}; missing: {missing}, unexpected: {unknown}"
+        )
+    if document["schema"] != CONTROLLER_CPU_SCHEMA:
+        raise ValueError(
+            f"controller CPU record schema must be {CONTROLLER_CPU_SCHEMA!r}, "
+            f"got {document['schema']!r}"
+        )
+    pid = _require_count(document["pid"], "controller CPU record pid")
+    if pid < 1:
+        raise ValueError(f"controller CPU record pid must be >= 1, got {pid}")
+    ticks_per_s = _require_count(
+        document["clock_ticks_per_s"], "controller CPU record clock_ticks_per_s"
+    )
+    if ticks_per_s < 1:
+        raise ValueError(
+            f"controller CPU record clock_ticks_per_s must be >= 1, got {ticks_per_s}"
+        )
+    ticks: dict[str, int] = {}
+    for key in ("utime_ticks_start", "stime_ticks_start", "utime_ticks_end", "stime_ticks_end"):
+        ticks[key] = _require_count(document[key], f"controller CPU record {key}")
+    if ticks["utime_ticks_end"] < ticks["utime_ticks_start"]:
+        raise ValueError(
+            "controller CPU record utime_ticks_end precedes utime_ticks_start; "
+            "CPU time never runs backward"
+        )
+    if ticks["stime_ticks_end"] < ticks["stime_ticks_start"]:
+        raise ValueError(
+            "controller CPU record stime_ticks_end precedes stime_ticks_start; "
+            "CPU time never runs backward"
+        )
+    start = _require_finite_number(
+        document["monotonic_start_s"], "controller CPU record monotonic_start_s", minimum=0.0
+    )
+    end = _require_finite_number(
+        document["monotonic_end_s"], "controller CPU record monotonic_end_s", minimum=0.0
+    )
+    if not end > start:
+        raise ValueError(
+            f"controller CPU record monotonic_end_s must be after "
+            f"monotonic_start_s, got [{start}, {end}]"
+        )
+    if end >= MONOTONIC_SCALE_LIMIT_S:
+        raise ValueError(
+            "controller CPU record monotonic_end_s is on the unix-epoch "
+            "wall-clock scale; raw monotonic clocks read time since boot"
+        )
+    cpu_ticks = (ticks["utime_ticks_end"] - ticks["utime_ticks_start"]) + (
+        ticks["stime_ticks_end"] - ticks["stime_ticks_start"]
+    )
+    return {
+        "cpu_seconds": cpu_ticks / ticks_per_s,
+        "elapsed_s": end - start,
+        "cpu_fraction": (cpu_ticks / ticks_per_s) / (end - start),
+    }
 
 
 _MONO_STAMP = re.compile(r"^#\s*mono\s+(\d+(?:\.\d+)?)\s*$")
@@ -1175,18 +1312,33 @@ def _derive_transitions(
     observations: list[dict[str, Any]],
     anchor: dict[str, Any],
     trial_duration_s: float,
-) -> tuple[list[dict[str, Any]], list[str]]:
+    *,
+    batch: bool = False,
+    grace_s: float = 0.0,
+    probe_interval_s: float | None = None,
+) -> tuple[list[dict[str, Any]], list[str], list[str]]:
     """Derive transition records aligned to rule application and probe gaps.
 
-    One transition per ``switch-route`` decision, numbered ``swap-001``...
-    in decision order.  The rule application is the first unconsumed
-    mid-trial ``flow_mod_install`` whose route matches the decision's new
-    route at or after the decision time.  The delivery bracket comes from
-    the probe replies around the application.  Nothing is imputed: a
-    missing application, bracket or correspondence is an explicit reason.
+    One transition per in-window ``switch-route`` decision, numbered
+    ``swap-001``... in decision order.  Legacy layout: the rule application
+    is the first unconsumed mid-trial ``flow_mod_install`` whose route
+    matches the decision's new route at or after the decision time (the
+    M5E single-install behaviour, unchanged).  M6A.1 layout (``batch``):
+    the application is one BATCH of installs -- every install carrying the
+    decision's target route at or after the decision, before the next
+    switch-route decision and before the trial end plus ``grace_s`` --
+    whose completion is the latest monotonic time in the batch; the batch
+    must cover every managed switch on the target route.  The delivery
+    bracket comes from the probe replies around the application; when the
+    application completes after the last recorded delivery and the trial
+    ends before a further delivery was due (less than one probe interval
+    remains), the gap is right-censored and the transition id is reported
+    in ``censored`` instead of a transition record.  Nothing is imputed: a
+    missing batch, coverage or bracket is an explicit reason.
     """
     reasons: list[str] = []
     anchor_mono = anchor["monotonic_s"]
+    trial_end_mono = anchor_mono + trial_duration_s
     installs = [
         event
         for event in events
@@ -1196,36 +1348,38 @@ def _derive_transitions(
     probe_monos = _probe_monotonic(observations, anchor)
     used: set[int] = set()
     transitions: list[dict[str, Any]] = []
-    for index, decision in enumerate(switch_decisions):
-        target_route = list(decision["route"])
-        transition_id = f"swap-{index + 1:03d}"
-        match = None
-        for position, event in enumerate(installs):
-            if position in used:
-                continue
-            if event.monotonic_s + _EPS < decision["monotonic_s"]:
-                continue
-            if list(event.detail.get("route") or []) == target_route:
-                match = position
-                break
-        if match is None:
-            reasons.append(
-                f"inconsistent: switch-route decision {transition_id} at monotonic "
-                f"{decision['monotonic_s']}s has no matching route rule application "
-                f"event (a mid-trial flow_mod_install carrying route {target_route})"
-            )
-            continue
-        used.add(match)
-        applied = installs[match].monotonic_s
+    censored: list[str] = []
+
+    def _record(transition_id: str, applied: float) -> None:
         before = max((m for m in probe_monos if m < applied), default=None)
         after = min((m for m in probe_monos if m > applied), default=None)
-        if before is None or after is None:
+        if before is None:
             reasons.append(
                 f"incomplete: transition {transition_id} has no probe delivery "
                 f"bracket around the rule application at monotonic {applied}s "
                 f"(last delivery before and first delivery after are both required)"
             )
-            continue
+            return
+        if after is None:
+            # Bounded censoring: the delivery stream ended before the
+            # application completed, and the trial ends before a further
+            # delivery was due (less than one probe interval remains).
+            # The gap is right-censored by the trial end -- recorded as a
+            # censored transition id, never imputed as a delivery.
+            if (
+                probe_interval_s is not None
+                and probe_interval_s > 0
+                and trial_end_mono - applied < probe_interval_s + _EPS
+                and applied >= (max(probe_monos) if probe_monos else -math.inf)
+            ):
+                censored.append(transition_id)
+                return
+            reasons.append(
+                f"incomplete: transition {transition_id} has no probe delivery "
+                f"bracket around the rule application at monotonic {applied}s "
+                f"(last delivery before and first delivery after are both required)"
+            )
+            return
         transitions.append(
             {
                 "transition_id": transition_id,
@@ -1235,13 +1389,110 @@ def _derive_transitions(
                 "packet_delivery_gap_ms": (after - before) * 1000.0,
             }
         )
-    for position, event in enumerate(installs):
-        if position not in used:
+
+    if not batch:
+        # Legacy layout: exactly the M5E single-install pairing.
+        for index, decision in enumerate(switch_decisions):
+            target_route = list(decision["route"])
+            transition_id = f"swap-{index + 1:03d}"
+            match = None
+            for position, event in enumerate(installs):
+                if position in used:
+                    continue
+                if event.monotonic_s + _EPS < decision["monotonic_s"]:
+                    continue
+                if list(event.detail.get("route") or []) == target_route:
+                    match = position
+                    break
+            if match is None:
+                reasons.append(
+                    f"inconsistent: switch-route decision {transition_id} at monotonic "
+                    f"{decision['monotonic_s']}s has no matching route rule application "
+                    f"event (a mid-trial flow_mod_install carrying route {target_route})"
+                )
+                continue
+            used.add(match)
+            _record(transition_id, installs[match].monotonic_s)
+        for position, event in enumerate(installs):
+            if position not in used:
+                reasons.append(
+                    f"inconsistent: mid-trial flow_mod_install at monotonic "
+                    f"{event.monotonic_s}s has no matching switch-route decision"
+                )
+        return transitions, reasons, censored
+
+    # M6A.1 layout: batched applications over the same decision window as
+    # installs.  Decisions outside (0, trial_duration_s) are diagnostics
+    # only -- the live controller keeps polling until teardown -- and so
+    # are the installs they emit after the trial end.
+    managed_switches = {event.switch_id for event in events if event.switch_id}
+    batch_candidates = [
+        event
+        for event in events
+        if event.event_type == "flow_mod_install"
+        and 0 < event.monotonic_s - anchor_mono - _EPS
+        < trial_duration_s + max(0.0, grace_s)
+    ]
+    in_window_positions = [
+        position
+        for position, decision in enumerate(switch_decisions)
+        if 0 < decision["monotonic_s"] - anchor_mono < trial_duration_s
+    ]
+    for ordinal, position in enumerate(in_window_positions):
+        decision = switch_decisions[position]
+        target_route = list(decision["route"])
+        transition_id = f"swap-{ordinal + 1:03d}"
+        next_decision_mono = (
+            switch_decisions[position + 1]["monotonic_s"]
+            if position + 1 < len(switch_decisions)
+            else math.inf
+        )
+        window_end = min(next_decision_mono, trial_end_mono + max(0.0, grace_s))
+        application = [
+            event
+            for index, event in enumerate(batch_candidates)
+            if index not in used
+            and not event.monotonic_s + _EPS < decision["monotonic_s"]
+            and event.monotonic_s < window_end
+            and list(event.detail.get("route") or []) == target_route
+        ]
+        if not application:
+            reasons.append(
+                f"inconsistent: switch-route decision {transition_id} at monotonic "
+                f"{decision['monotonic_s']}s has no matching route rule application "
+                f"event (a mid-trial flow_mod_install carrying route {target_route})"
+            )
+            continue
+        used.update(
+            index
+            for index, event in enumerate(batch_candidates)
+            if any(event is candidate for candidate in application)
+        )
+        covered_switches = {event.switch_id for event in application}
+        expected_switches = [node for node in target_route if node in managed_switches]
+        missing_switches = [
+            node for node in expected_switches if node not in covered_switches
+        ]
+        if missing_switches:
+            reasons.append(
+                f"inconsistent: the route rule application batch of switch-route "
+                f"decision {transition_id} (route {target_route}, completed at "
+                f"monotonic {max(e.monotonic_s for e in application)}s) does not "
+                f"cover the expected switch(es) {missing_switches} on the target "
+                f"route; the controller emits one route-carrying install per "
+                f"flow-mod spec per switch on the path"
+            )
+            continue
+        _record(transition_id, max(event.monotonic_s for event in application))
+    for index, event in enumerate(batch_candidates):
+        if index in used:
+            continue
+        if event.monotonic_s - anchor_mono - _EPS < trial_duration_s:
             reasons.append(
                 f"inconsistent: mid-trial flow_mod_install at monotonic "
                 f"{event.monotonic_s}s has no matching switch-route decision"
             )
-    return transitions, reasons
+    return transitions, reasons, censored
 
 
 def _check_clock_offsets(
@@ -1354,7 +1605,22 @@ def _check_controller_poll_log(
     nominal_fallback_s: float,
     reasons: list[str],
 ) -> dict[str, Any]:
-    """Validate ``raw/controller_polls.jsonl`` and summarise the poll loop."""
+    """Validate ``raw/controller_polls.jsonl`` and summarise the poll loop.
+
+    In-trial polls (monotonic time at or before the trial end) are held to
+    the full contract: an error poll, a gap above 1.5x the nominal
+    interval or a poll that did not read every planned interface blocks
+    readiness.  Polls AFTER the trial end (the live controller keeps
+    polling until teardown) are teardown diagnostics: their error polls,
+    gaps and missing interfaces are recorded as non-blocking
+    ``teardown_notes`` in the summary, never as blocking reasons.
+    """
+    trial_end_mono = anchor["monotonic_s"] + trial_duration_s
+
+    def _is_teardown(record: dict[str, Any]) -> bool:
+        return record["monotonic_s"] > trial_end_mono
+
+    teardown_notes: list[str] = []
     summary = {
         "poll_count": len(records),
         "nominal_interval_s": records[0]["nominal_interval_s"],
@@ -1365,9 +1631,17 @@ def _check_controller_poll_log(
             records[0]["monotonic_s"] - anchor["monotonic_s"],
             records[-1]["monotonic_s"] - anchor["monotonic_s"],
         ],
+        "teardown_notes": teardown_notes,
     }
-    for position, record in enumerate(records):
-        if record["status"] == "error":
+    for record in records:
+        if record["status"] != "error":
+            continue
+        if _is_teardown(record):
+            teardown_notes.append(
+                f"poll {record['poll_index']} after the trial end has status "
+                f"'error' (teardown; recorded, not blocking)"
+            )
+        else:
             reasons.append(
                 f"invalid: {_POLL_LOG_REL} - poll {record['poll_index']} has "
                 f"status 'error'; an error poll blocks readiness"
@@ -1415,31 +1689,54 @@ def _check_controller_poll_log(
         sequential_float_sum(intervals) / len(intervals) if intervals else None
     )
     nominal = summary["nominal_interval_s"]
-    for interval in intervals:
+    for interval, later_record in zip(intervals, records[1:]):
         if interval > POLL_GAP_FACTOR * nominal:
-            reasons.append(
-                f"invalid: {_POLL_LOG_REL} - poll gap {interval}s exceeds "
-                f"{POLL_GAP_FACTOR}x the nominal interval {nominal}s"
-            )
-            break
+            if _is_teardown(later_record):
+                # The gap ENDS after the trial end: a teardown boundary,
+                # not an in-trial coverage failure.
+                teardown_notes.append(
+                    f"poll gap {interval}s up to poll "
+                    f"{later_record['poll_index']} crosses the trial end "
+                    f"(teardown; recorded, not blocking)"
+                )
+            else:
+                reasons.append(
+                    f"invalid: {_POLL_LOG_REL} - poll gap {interval}s exceeds "
+                    f"{POLL_GAP_FACTOR}x the nominal interval {nominal}s"
+                )
+                break
     for record in records:
         if record["status"] == "error":
             continue  # error polls are reported separately; they may stop early
         missing = sorted(set(planned_interfaces) - set(record["interfaces_read"]))
         if missing:
-            reasons.append(
-                f"inconsistent: {_POLL_LOG_REL} - poll {record['poll_index']} "
-                f"did not read the planned interfaces {missing}"
-            )
-            break
+            if _is_teardown(record):
+                teardown_notes.append(
+                    f"poll {record['poll_index']} after the trial end did not "
+                    f"read the planned interfaces {missing} (teardown; recorded, "
+                    f"not blocking)"
+                )
+            else:
+                reasons.append(
+                    f"inconsistent: {_POLL_LOG_REL} - poll {record['poll_index']} "
+                    f"did not read the planned interfaces {missing}"
+                )
+                break
     first_relative = records[0]["monotonic_s"] - anchor["monotonic_s"]
-    last_relative = records[-1]["monotonic_s"] - anchor["monotonic_s"]
-    if last_relative < trial_duration_s - POLL_GAP_FACTOR * nominal:
+    in_trial = [r for r in records if not _is_teardown(r)]
+    if not in_trial:
         reasons.append(
-            f"incomplete: {_POLL_LOG_REL} - the last poll is at "
-            f"{last_relative}s elapsed, before the trial end "
-            f"{trial_duration_s}s; poll coverage is incomplete"
+            f"incomplete: {_POLL_LOG_REL} - no poll falls at or before the "
+            f"trial end {trial_duration_s}s; poll coverage is incomplete"
         )
+    else:
+        last_relative = in_trial[-1]["monotonic_s"] - anchor["monotonic_s"]
+        if last_relative < trial_duration_s - POLL_GAP_FACTOR * nominal:
+            reasons.append(
+                f"incomplete: {_POLL_LOG_REL} - the last in-trial poll is at "
+                f"{last_relative}s elapsed, before the trial end "
+                f"{trial_duration_s}s; poll coverage is incomplete"
+            )
     if first_relative > 2.0 * nominal:
         reasons.append(
             f"incomplete: {_POLL_LOG_REL} - the first poll is at "
@@ -1516,6 +1813,174 @@ def _check_environment_snapshots(root: Path, reasons: list[str]) -> None:
             )
         except _READ_ERRORS as error:
             reasons.append(f"invalid: {relative} - {error}")
+
+
+def _check_capture_errors_log(root: Path, reasons: list[str]) -> None:
+    """A non-empty ``capture/capture_errors.jsonl`` blocks readiness.
+
+    The runner appends one ``mapleleaf.capture-error-v1`` record per failed
+    capture sample (a qdisc sample whose ``tc`` call failed, an environment
+    snapshot that raised, ...).  Any recorded failure means the capture is
+    incomplete: readiness is blocked and the failed stages are named in
+    the reason.  An unreadable file blocks too -- never a silent pass.
+    """
+    path = root / CAPTURE_ERRORS_REL
+    if not path.exists():
+        return
+    try:
+        lines = [
+            line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()
+        ]
+    except _READ_ERRORS as error:
+        reasons.append(f"invalid: {CAPTURE_ERRORS_REL} - {error}")
+        return
+    if not lines:
+        return
+    stages: set[str] = set()
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue  # the count alone blocks; a malformed line is kept out of the stage list
+        if isinstance(record, dict) and isinstance(record.get("stage"), str):
+            stages.add(record["stage"])
+    detail = f" (stage(s): {sorted(stages)})" if stages else ""
+    reasons.append(
+        f"incomplete: {CAPTURE_ERRORS_REL} - {len(lines)} recorded capture "
+        f"failure(s){detail}; a capture with failed samples is incomplete and "
+        f"can never be ready"
+    )
+
+
+def _read_controller_cpu(
+    root: Path, *, live: bool, reasons: list[str]
+) -> dict[str, Any] | None:
+    """Read the optional ``capture/controller_cpu.json`` (M6A.1 review fix).
+
+    When present the record's CPU summary is reported in the capture
+    diagnostics.  Its absence blocks only a live-mininet M6A.1 capture
+    (the controller's CPU cost is amendment 6.4 evidence); for offline
+    runs the record is optional and the diagnostic is ``null``.
+    """
+    path = root / CONTROLLER_CPU_REL
+    try:
+        return parse_controller_cpu_record(path)
+    except FileNotFoundError:
+        if live:
+            reasons.append(
+                f"missing: {CONTROLLER_CPU_REL} - no controller CPU record "
+                f"(utime/stime ticks and monotonic span of the controller "
+                f"process); a live-mininet M6A.1 capture requires it"
+            )
+        return None
+    except _READ_ERRORS as error:
+        reasons.append(f"invalid: {CONTROLLER_CPU_REL} - {error}")
+        return None
+
+
+def _reverse_path_asymmetry(
+    counter_samples: Sequence[Any],
+    phases: list[dict[str, Any]],
+    *,
+    managed_switches: set[str],
+    expected_route: Sequence[str],
+    reasons: list[str],
+) -> dict[str, dict[str, Any]]:
+    """Per-phase forward vs reverse byte volumes on the access links (6.4).
+
+    The forward direction is the workload's data path (``expected_route``'s
+    first node toward its last).  Access links are the counter-sampled
+    links with one endpoint that is not a managed switch (a host); the
+    interface of such a link belongs to its switch endpoint (the interface
+    name carries it as its prefix).  Forward bytes on the source host's
+    access link are the bytes RECEIVED by the switch (traffic leaving the
+    source host); on the destination host's access link they are the bytes
+    TRANSMITTED by the switch (traffic arriving at the destination host).
+    The reverse direction is the opposite counter of the same interfaces.
+    Diagnostic only; missing inputs (no source or destination access
+    interface among the samples) block with an explicit reason.
+    """
+    source_host = str(expected_route[0])
+    destination_host = str(expected_route[-1])
+    by_interface: dict[tuple[str, str], list[Any]] = {}
+    endpoints_of: dict[tuple[str, str], tuple[str, str]] = {}
+    for sample in counter_samples:
+        key = (sample.link_id, sample.interface_name)
+        by_interface.setdefault(key, []).append(sample)
+        endpoints_of[key] = tuple(sample.endpoints)
+    # Per access interface: (interface key, forward field, reverse field).
+    # On the source host's access link the forward traffic (source host ->
+    # data path) ARRIVES at the switch (rx); on the destination host's
+    # access link it LEAVES the switch toward the host (tx).  The reverse
+    # direction is the opposite counter of the same interface.
+    sides: dict[str, list[tuple[tuple[str, str], str, str]]] = {
+        source_host: [],
+        destination_host: [],
+    }
+    for key in sorted(by_interface):
+        endpoints = endpoints_of[key]
+        owners = [end for end in endpoints if key[1].startswith(f"{end}-")]
+        if len(owners) != 1:
+            continue  # the interface's switch endpoint is ambiguous
+        owner = owners[0]
+        hosts = [end for end in endpoints if end != owner]
+        if len(hosts) != 1:
+            continue
+        host = hosts[0]
+        if host in managed_switches or owner in (source_host, destination_host):
+            continue  # a core link, or an interface owned by a host endpoint
+        if host not in sides:
+            continue  # an access link off the data path
+        if host == source_host:
+            sides[host].append((key, "rx_bytes", "tx_bytes"))
+        else:
+            sides[host].append((key, "tx_bytes", "rx_bytes"))
+    for host, found in sorted(sides.items()):
+        if not found:
+            reasons.append(
+                f"missing: {_COUNTERS_REL} - no directional counters on the "
+                f"{host!r} access link of the {source_host}->{destination_host} "
+                f"data path; the reverse-path asymmetry diagnostic (amendment "
+                f"6.4) requires rx_bytes and tx_bytes on both access links"
+            )
+    asymmetry: dict[str, dict[str, Any]] = {}
+    for phase in phases:
+        forward_bytes = 0
+        reverse_bytes = 0
+        for _key, forward_field, reverse_field in (
+            sides[source_host] + sides[destination_host]
+        ):
+            series = sorted(by_interface[_key], key=lambda s: s.elapsed_s)
+            baseline = None
+            end_sample = None
+            for sample in series:
+                if sample.elapsed_s <= phase["start_s"] + 0.05:
+                    baseline = sample
+                if sample.elapsed_s <= phase["end_s"] + 0.05:
+                    end_sample = sample
+            if baseline is None or end_sample is None or baseline is end_sample:
+                reasons.append(
+                    f"incomplete: {_COUNTERS_REL} - no counter pair inside "
+                    f"phase {phase['phase_id']!r} on the "
+                    f"{source_host}->{destination_host} access links; the "
+                    f"reverse-path asymmetry diagnostic needs a counter "
+                    f"sample at or before the phase start and one inside it"
+                )
+                continue
+            forward_bytes += getattr(end_sample, forward_field) - getattr(
+                baseline, forward_field
+            )
+            reverse_bytes += getattr(end_sample, reverse_field) - getattr(
+                baseline, reverse_field
+            )
+        asymmetry[phase["phase_id"]] = {
+            "forward_bytes": forward_bytes,
+            "reverse_bytes": reverse_bytes,
+            "reverse_forward_ratio": (
+                reverse_bytes / forward_bytes if forward_bytes > 0 else None
+            ),
+        }
+    return asymmetry
 
 
 def _validate_poll_log_for_layout(
@@ -1826,6 +2291,48 @@ def collect_capture(run_dir: str | Path, *, source_execution_mode: str) -> dict[
                 continue
             assert snapshots is not None and relative is not None
             times = [snapshot["monotonic_s"] for snapshot in snapshots]
+            if m6a1 and anchor is not None:
+                # M6A.1 review fix: qdisc coverage.  A gap between
+                # consecutive samples above 1.5x the declared sample
+                # interval, or a sample span that does not cover the
+                # trial, blocks readiness -- the queue evidence is
+                # incomplete and no occupancy is imputed for the gap.
+                # (A missing clock anchor is already a blocking reason;
+                # without it no sample time can be placed.)
+                declared_interval = plan["qdisc_sample_interval_s"]
+                for earlier, later in zip(times, times[1:]):
+                    if later - earlier > POLL_GAP_FACTOR * declared_interval + _EPS:
+                        reasons.append(
+                            f"incomplete: {relative} - qdisc sample gap "
+                            f"{later - earlier}s at monotonic {later}s exceeds "
+                            f"{POLL_GAP_FACTOR}x the declared sample interval "
+                            f"{declared_interval}s"
+                        )
+                        break
+                first_relative_qdisc = times[0] - anchor["monotonic_s"]
+                last_relative_qdisc = times[-1] - anchor["monotonic_s"]
+                trial_duration_qdisc = (
+                    workload["trial_duration_s"] if workload is not None else 0.0
+                )
+                if first_relative_qdisc > declared_interval + _EPS:
+                    reasons.append(
+                        f"incomplete: {relative} - the first qdisc sample is at "
+                        f"{first_relative_qdisc}s elapsed, later than one "
+                        f"declared sample interval {declared_interval}s from "
+                        f"the anchor"
+                    )
+                if (
+                    last_relative_qdisc
+                    < trial_duration_qdisc
+                    - POLL_GAP_FACTOR * declared_interval
+                    - _EPS
+                ):
+                    reasons.append(
+                        f"incomplete: {relative} - the last qdisc sample is at "
+                        f"{last_relative_qdisc}s elapsed, the trial ran "
+                        f"{trial_duration_qdisc}s; sample coverage of the "
+                        f"trial is incomplete"
+                    )
             if any(later <= earlier for earlier, later in zip(times, times[1:])):
                 reasons.append(
                     f"invalid: {relative} - qdisc snapshot timestamps are not "
@@ -1984,6 +2491,12 @@ def collect_capture(run_dir: str | Path, *, source_execution_mode: str) -> dict[
                         f"percentage-point cross-check tolerance"
                     )
         _check_environment_snapshots(root, reasons)
+        _check_capture_errors_log(root, reasons)
+        controller_cpu = _read_controller_cpu(
+            root,
+            live=source_execution_mode == SOURCE_EXECUTION_MODE_LIVE,
+            reasons=reasons,
+        )
         poll_summary = _validate_poll_log_for_layout(
             root,
             reasons,
@@ -1994,6 +2507,7 @@ def collect_capture(run_dir: str | Path, *, source_execution_mode: str) -> dict[
         )
     else:
         poll_summary = None
+        controller_cpu = None
 
     if reasons:
         return _report(
@@ -2038,9 +2552,29 @@ def collect_capture(run_dir: str | Path, *, source_execution_mode: str) -> dict[
             )
 
     route_rule_events = _map_route_events(events, anchor)
-    transitions, transition_reasons = _derive_transitions(
-        switch_decisions, events, observations, anchor, workload["trial_duration_s"]
-    )
+    censored_transitions: list[str] = []
+    if m6a1:
+        # M6A.1 layout: one application BATCH per in-window switch-route
+        # decision, with the bounded completion grace of the declared
+        # nominal controller poll interval.
+        transitions, transition_reasons, censored_transitions = _derive_transitions(
+            switch_decisions,
+            events,
+            observations,
+            anchor,
+            workload["trial_duration_s"],
+            batch=True,
+            grace_s=plan["nominal_controller_poll_interval_s"],
+            probe_interval_s=(
+                summary["measurement_intervals"]["probe_interval_s"]
+                if summary is not None
+                else None
+            ),
+        )
+    else:
+        transitions, transition_reasons, censored_transitions = _derive_transitions(
+            switch_decisions, events, observations, anchor, workload["trial_duration_s"]
+        )
     reasons.extend(transition_reasons)
 
     if reasons:
@@ -2085,10 +2619,16 @@ def collect_capture(run_dir: str | Path, *, source_execution_mode: str) -> dict[
                 else None
             )
             received_replies = len(per_phase_rtts[phase["phase_id"]])
+            # Review fix: lost replies are floored at zero.  A phase may
+            # hold MORE replies than the nominal interval count predicts
+            # (e.g. 41 replies in a 20 s window at a 0.5 s interval); the
+            # surplus is never a negative loss and never blocks.
             probe_coverage[phase["phase_id"]] = {
                 "expected_replies": expected,
                 "received_replies": received_replies,
-                "lost_replies": None if expected is None else expected - received_replies,
+                "lost_replies": (
+                    None if expected is None else max(0, expected - received_replies)
+                ),
             }
         receiver_flow_metrics: dict[str, Any] = {}
         for phase in phases:
@@ -2140,6 +2680,24 @@ def collect_capture(run_dir: str | Path, *, source_execution_mode: str) -> dict[
                 None if duplicates is None else duplicates["total"]
             ),
             "receiver_flow_metrics": receiver_flow_metrics,
+            # Review fix: transition ids whose delivery gap was
+            # right-censored by the trial end (no delivery followed the
+            # application and the trial ended before one was due).
+            "censored_transitions": list(censored_transitions),
+            # Review fix (amendment 6.4): per-phase forward data-path
+            # volume versus the reverse direction on the access links.
+            "reverse_path_asymmetry": _reverse_path_asymmetry(
+                counter_samples,
+                phases,
+                managed_switches={
+                    event.switch_id for event in events if event.switch_id
+                },
+                expected_route=summary["expected_route"],
+                reasons=reasons,
+            ),
+            # Review fix: the optional capture/controller_cpu.json record's
+            # summary (null when the record is absent: offline runs).
+            "controller_cpu": controller_cpu,
         }
         # Cross-check the summary's registered aggregate against the
         # receiver reports (the registered aggregate is the arithmetic
@@ -2221,14 +2779,28 @@ def collect_capture(run_dir: str | Path, *, source_execution_mode: str) -> dict[
             document,
             workload=workload,
             required_queue_ids=plan["queue_ids"],
-            expected_transition_ids=[
-                f"swap-{index + 1:03d}" for index in range(len(switch_decisions))
-            ],
+            expected_transition_ids=(
+                # M6A.1: exactly the transitions the collector recorded --
+                # the in-window decisions' ids minus the trial-end-censored
+                # ones (which carry no delivery-gap record).  Legacy: one
+                # id per switch-route decision, as before.
+                [transition["transition_id"] for transition in transitions]
+                if m6a1
+                else [
+                    f"swap-{index + 1:03d}" for index in range(len(switch_decisions))
+                ]
+            ),
             # A marked fixture's capture is synthetic and takes NO source
             # statement; only an unmarked (measured) capture carries the
             # stated source execution mode to the validator.
             source_execution_mode=(
                 source_execution_mode if capture_kind == MEASURED_KIND else None
+            ),
+            # M6A.1: the batched application window extends to the trial
+            # end plus the declared completion grace; legacy keeps the
+            # frozen (0, trial_duration_s) window.
+            transition_grace_s=(
+                plan["nominal_controller_poll_interval_s"] if m6a1 else 0.0
             ),
         )
     except ValueError as error:

@@ -406,6 +406,16 @@ def parse_link_counters_jsonl(path: str | os.PathLike[str]) -> list[LinkCounterS
     return samples
 
 
+def _interface_owner_matches(endpoint: str, interface_name: str) -> bool:
+    """True when ``interface_name`` carries ``endpoint`` as its switch prefix.
+
+    The emulated interface names are ``<switch_id>-eth<N>`` (e.g. ``s2-eth2``
+    is switch ``s2``'s second port), so an interface whose name starts with
+    ``<endpoint>-`` belongs to that endpoint.
+    """
+    return interface_name.startswith(f"{endpoint}-")
+
+
 def compute_link_utilization(
     samples: Iterable[LinkCounterSample],
     phases: Iterable[Mapping[str, Any]],
@@ -416,12 +426,52 @@ def compute_link_utilization(
     ``end_s`` (seconds relative to run start).  Counters are cumulative, so
     each phase's byte/packet counts are deltas between the sample just before
     the window opens and the last sample inside the window (inclusive).
+
+    Samples are grouped by ``(link_id, interface_name)`` and ONE canonical
+    interface is selected per link before any delta is taken: the counter
+    file may carry BOTH ends of a link, and subtracting consecutive
+    samples across different interfaces of the same link mixes the two
+    directions and yields wrong (even negative) deltas.  The canonical
+    interface is the one on the link's lexically smallest switch
+    endpoint -- the endpoint the interface name carries as its prefix --
+    matching the live backend's canonical choice; when that interface is
+    not among the sampled ones, or no interface name carries a link
+    endpoint as its prefix, the lexically smallest sampled interface name
+    is used instead.  With one interface per link (the historical
+    layout) the selection is that interface, so historical summaries are
+    reproduced exactly.
     """
-    by_link: dict[str, list[LinkCounterSample]] = {}
+    by_interface: dict[tuple[str, str], list[LinkCounterSample]] = {}
+    endpoints_of: dict[tuple[str, str], tuple[str, str]] = {}
     for sample in samples:
-        by_link.setdefault(sample.link_id, []).append(sample)
-    for link_samples in by_link.values():
-        link_samples.sort(key=lambda s: s.elapsed_s)
+        key = (sample.link_id, sample.interface_name)
+        by_interface.setdefault(key, []).append(sample)
+        endpoints_of.setdefault(key, tuple(sample.endpoints))
+    for interface_samples in by_interface.values():
+        interface_samples.sort(key=lambda s: s.elapsed_s)
+
+    # One canonical interface per link, selected deterministically.
+    interfaces_by_link: dict[str, list[tuple[str, str]]] = {}
+    for link_id, interface_name in by_interface:
+        interfaces_by_link.setdefault(link_id, []).append((link_id, interface_name))
+    canonical: dict[str, tuple[str, str]] = {}
+    for link_id, keys in interfaces_by_link.items():
+        if len(keys) == 1:
+            canonical[link_id] = keys[0]
+            continue
+        owned: list[tuple[str, tuple[str, str]]] = []
+        for key in keys:
+            endpoints = endpoints_of[key]
+            owners = [end for end in endpoints if _interface_owner_matches(end, key[1])]
+            if len(owners) == 1:
+                owned.append((owners[0], key))
+        if owned:
+            canonical[link_id] = min(owned, key=lambda item: (item[0], item[1][1]))[1]
+        else:
+            canonical[link_id] = min(keys, key=lambda key: key[1])
+    by_link: dict[str, list[LinkCounterSample]] = {
+        link_id: by_interface[key] for link_id, key in canonical.items()
+    }
 
     utilisation: dict[str, dict[str, dict[str, Any]]] = {}
     for phase in phases:
