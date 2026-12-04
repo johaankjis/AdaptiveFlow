@@ -138,12 +138,15 @@ unavailable historically::
         |                                rounding of the text form) with the
         |                                array of ``tc -j -s class show dev
         |                                <if>`` class objects appended (the
-        |                                HTB rate is a CLASS parameter, so
-        |                                the class objects carry
-        |                                ``options.rate`` -- the same rate
-        |                                evidence the text layout takes
-        |                                from its ``class htb ... rate``
-        |                                line).  Class statistics (the
+        |                                HTB rate is a CLASS parameter:
+        |                                iproute2 prints it as the class
+        |                                object's top-level ``rate`` in
+        |                                BYTES per second, which the
+        |                                collector multiplies by 8 -- the
+        |                                same rate evidence the text layout
+        |                                takes from its ``class htb ...
+        |                                rate`` line, where tc has already
+        |                                converted to bits).  Class statistics (the
         |                                class objects' nested ``stats``)
         |                                are ignored: the netem sample
         |                                comes only from the netem qdisc
@@ -728,14 +731,24 @@ def _finish_qdisc_json_snapshot(
     backlog_packets = _require_exact_int(
         netem["qlen"], f"{label}: netem stats qlen (exact packets)", minimum=0
     )
-    class_options = htb_classes[0].get("options")
-    if not isinstance(class_options, dict) or "rate" not in class_options:
-        raise ValueError(
-            f"{label}: the HTB class object has no options.rate (the HTB "
-            f"rate in bit/s)"
+    htb_class = htb_classes[0]
+    if "rate" not in htb_class:
+        nested = htb_class.get("options")
+        hint = (
+            "; it carries options.rate instead, which is not the iproute2 "
+            "layout, so its unit cannot be trusted"
+            if isinstance(nested, dict) and "rate" in nested else ""
         )
-    htb_rate_bps = _require_exact_int(
-        class_options["rate"], f"{label}: HTB class options.rate", minimum=1
+        raise ValueError(
+            f"{label}: the HTB class object has no top-level 'rate' (iproute2 "
+            f"prints HTB class parameters directly in the class object, "
+            f"with the rate in bytes per second){hint}"
+        )
+    # iproute2's JSON rate printer emits the kernel rate unchanged, in
+    # BYTES per second; only its text form converts to bits.  Convert to
+    # bit/s exactly.
+    htb_rate_bps = 8 * _require_exact_int(
+        htb_class["rate"], f"{label}: HTB class rate (bytes/s)", minimum=1
     )
     return {
         "monotonic_s": monotonic_s,

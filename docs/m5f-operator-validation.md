@@ -11,10 +11,10 @@ Implemented and verified offline in M5F (simulated or synthetic evidence only):
 | Four registered arms on both diamonds | `scripts/run_m5f_trial.py --mode offline-mock` runs all eight combinations. Both AdaptiveFlow arms run through the execution engine and the forwarding interface. Conventional and reactive mock outputs are byte-identical to the approved base. |
 | Policy identity | The arm ID agrees across configuration, route-plan provenance, decision records, summary and manifest for all four arms. |
 | Failure handling | Successful, zero-switch and failed executions are tested. A failed execution never verifies. Live mode refuses before creating output or a backend. |
-| Queue evidence | Exact `tc -s -j` JSON snapshots (`capture/qdisc_<queue_id>.json`) are the preferred source. Rounded `Kb`/`Mb` text blocks with an explicit reason, and class statistics cannot overwrite the netem backlog. |
+| Queue evidence | Exact `tc -s -j` JSON snapshots (`capture/qdisc_<queue_id>.json`) are the preferred source. Rounded `Kb`/`Mb` text blocks with an explicit reason, and class statistics cannot overwrite the netem backlog. The HTB class rate is read from the class object's top-level `rate`, which iproute2 prints in bytes/s, and converted to bit/s; this follows the iproute2 source and still needs confirming on Ubuntu. |
 | Provenance | Synthetic live-format fixtures carry `capture/FIXTURE` and always collect as `synthetic`. `measured` requires an unmarked run with a `live-mininet` source. New captures use the additive schema `schemas/instrumentation-capture-v2.schema.json`; the frozen v1 schema is unchanged. |
 | Probe accounting | `(DUP!)` replies add neither a received packet nor an RTT sample. |
-| Numerical reproducibility | Serialised sums use the order-defined `mapleleaf.numeric.sequential_float_sum`, so outputs are byte-identical on Python 3.11 and 3.14. See [numerical reproducibility](m5f-numerical-reproducibility.md). |
+| Numerical reproducibility | Serialised float sums use a fixed left-to-right order (`mapleleaf.numeric.sequential_float_sum`, `adaptiveflow.simulator.plain_sum`). All 2,880 files of 480 mock runs (seeds 3001–3040, all arms, both topologies, both execution paths) and the fixture capture are byte-identical on Python 3.11.2 and 3.14.10. See [numerical reproducibility](m5f-numerical-reproducibility.md). |
 
 Not yet verified, because it needs the live system:
 
@@ -22,6 +22,12 @@ Not yet verified, because it needs the live system:
 - No live collector writes the clock anchor, capture plan, queue snapshots or receiver reports yet. The formats are defined and parsed; producing them during a trial is M6A work.
 - The real Ubuntu output of `tc -s -j qdisc`, `tc -j -s class` (iproute2 after 6.1) and iperf3 `out_of_order` has not been checked.
 - No measured result exists. Every M5F result is simulated or synthetic.
+
+Residual notes from the independent review:
+
+- The frozen v1 capture schema still allows only `synthetic`. The validator keeps accepting v1 `measured` documents with a `live-mininet` source for M5E compatibility. New captures use v2, where schema and validator agree.
+- The synthetic fixture's `summary.json` says `execution_mode: live-mininet`, so step 4 passes `--source-execution-mode live-mininet`. The `capture/FIXTURE` marker still makes the capture `synthetic`.
+- A blocked unmarked run reports the kind it would have had (`measured`) in `readiness.json`, but writes no capture document.
 
 ### Carried-forward findings
 
@@ -35,7 +41,7 @@ Not yet verified, because it needs the live system:
 | 6 | Schema allows only synthetic | Additive v2 schema agrees with the validator; v1 frozen and still accepted for legacy documents |
 | 7 | `math.fsum` described as the 3.12+ `sum` | Wording corrected; tests now patch plain, Neumaier (matches CPython 3.12+) and `fsum` semantics |
 | 8 | Fragile precondition checks | Labelled as test-sensitivity preconditions with explanatory messages |
-| 9 | Production float `sum()` | Each site classified; serialised sums use the order-defined helper; a latent cross-version difference in collector `capture.json` (`rtt_mean_ms`) fixed |
+| 9 | Production float `sum()` | Each site classified. Serialised sums use order-defined helpers. Two latent cross-version differences fixed: collector `capture.json` (`rtt_mean_ms`) and mock `summary.json` from `simulator.summarize` (found by the independent review) |
 | 10 | Matplotlib on Python 3.12+ | Full suite with Matplotlib passes on Python 3.14.10 with Matplotlib 3.11.2; no test compares image bytes |
 
 ## Offline acceptance on Ubuntu
@@ -139,7 +145,7 @@ Use the approved M5F checkout and its `.venv`. Run these checks from the reposit
    tc -j -s class show dev s2-eth2
    ```
 
-   Record each sample in `capture/qdisc_<queue_id>.json` as a `# mono <raw monotonic seconds>` line followed by the verbatim qdisc JSON array and then the class JSON array, as documented in `mapleleaf/measurement_collection.py`. Record the iproute2 version, because class JSON output needs iproute2 later than 6.1.0. Pass when the intended netem leaf has integer byte and packet backlog, a 1,000-packet limit and the matching HTB class rate. Check the planned egress queues on each topology, including `s3-eth2` on the balanced topology. Confirm the 10 Mbit/s bottleneck and the topology's 100 or 10 Mbit/s alternate. A missing, inaccessible, or ambiguous virtual interface blocks the check.
+   Record each sample in `capture/qdisc_<queue_id>.json` as a `# mono <raw monotonic seconds>` line followed by the verbatim qdisc JSON array and then the class JSON array, as documented in `mapleleaf/measurement_collection.py`. Record the iproute2 version, because class JSON output needs iproute2 later than 6.1.0. In the class JSON, `rate` is a top-level key in bytes/s: 1250000 for a 10 Mbit/s class and 12500000 for 100 Mbit/s. If `rate` appears only under `options`, or its value times 8 does not equal the configured link rate, stop and report it, because the collector would block or mislabel the rate. Pass when the intended netem leaf has integer byte and packet backlog, a 1,000-packet limit and the matching HTB class rate. Check the planned egress queues on each topology, including `s3-eth2` on the balanced topology. Confirm the 10 Mbit/s bottleneck and the topology's 100 or 10 Mbit/s alternate. A missing, inaccessible, or ambiguous virtual interface blocks the check.
 
 3. Persist the shared wall/monotonic anchor once, the capture plan before traffic, and receiver, probe, queue, link and rule evidence through each phase. Verify the pinned iperf3 receiver with known intentionally reordered UDP inside the isolated emulation. Check per-stream `out_of_order` and the received-packet denominator. An incomplete trial capture blocks. A receiver capability limitation can trigger the registered fallback only under the conditions in [Amendment 1](m4c-protocol-amendment-1.md#12-reordering-capability-check-and-registered-three-test-holm-fallback).
 

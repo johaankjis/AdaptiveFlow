@@ -100,7 +100,7 @@ def simulate(
                     overloaded=outcome.dropped_bps > 1e-9,
                     switched=switched,
                     dropped_bps=outcome.dropped_bps,
-                    queue_bits=sum(outcome.queue_bits.values()),
+                    queue_bits=plain_sum(outcome.queue_bits.values()),
                     queue_delay_s=outcome.route_delay_s,
                 )
             )
@@ -177,6 +177,22 @@ def simulate(
     return result
 
 
+def plain_sum(values: Iterable[Any]) -> Any:
+    """Left-to-right sum, identical to the built-in ``sum`` of Python <= 3.11.
+
+    From Python 3.12 the built-in ``sum`` adds floats with compensated
+    (Neumaier) summation, which can change the last bit of a result.  The
+    simulator's summaries are serialised (mock ``summary.json`` files are
+    hashed into manifests), so float totals here use this fixed order.  The
+    accumulator starts at the integer ``0`` like the built-in, so integer
+    and empty sums keep their type.
+    """
+    total = 0
+    for value in values:
+        total += value
+    return total
+
+
 def _episodes(flags: Sequence[bool]) -> list[tuple[int, int]]:
     episodes, start = [], None
     for index, flag in enumerate(flags):
@@ -197,12 +213,14 @@ def summarize(
     high: float = 0.8,
     flap_window_s: float = 10.0,
     phases: Sequence[tuple[str, float, float]] = (),
-    sum_rates: Callable[[Iterable[float]], float] = sum,
+    sum_rates: Callable[[Iterable[float]], float] = plain_sum,
 ) -> dict[str, Any]:
     """Evaluation metrics for one run (design table 5.1).
 
     Registered predictions supply their original floating-point accumulation
-    rule for rate and backlog totals.
+    rule for rate and backlog totals.  Every float total uses a fixed
+    left-to-right order (:func:`plain_sum` by default), so a summary is
+    byte-identical on every Python version.
     """
     dt, steps = result.dt_s, result.steps
     duration = len(steps) * dt
@@ -254,18 +272,18 @@ def summarize(
         "flaps": flaps,
         "changes_per_minute": 60.0 * len(changes) / duration if duration > 0 else 0.0,
         "min_dwell_s": min(dwells) if dwells else None,
-        "mean_dwell_s": sum(dwells) / len(dwells) if dwells else None,
+        "mean_dwell_s": plain_sum(dwells) / len(dwells) if dwells else None,
         "flow_mods": flow_mods,
         "time_off_default_s": sum(1 for s in steps if s.route != network.default_route) * dt,
     }
     if queueing:
         # Queueing delay seen by the managed traffic, weighted by demand.
         weighted = [(s.queue_delay_s, s.demand_bps) for s in steps if s.demand_bps > 0]
-        total = sum(w for _d, w in weighted)
+        total = plain_sum(w for _d, w in weighted)
         delays = sorted(d for d, _w in weighted)
         stranded = sum_rates(c.get("stranded_bits", 0.0) for c in changes)
         summary.update({
-            "mean_queue_delay_ms": (1e3 * sum(d * w for d, w in weighted) / total
+            "mean_queue_delay_ms": (1e3 * plain_sum(d * w for d, w in weighted) / total
                                     if total > 0 else 0.0),
             "p95_queue_delay_ms": (1e3 * delays[int(round(0.95 * (len(delays) - 1)))]
                                    if delays else 0.0),

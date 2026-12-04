@@ -6,6 +6,20 @@ classification and remediation of production float-summation sites, the
 frozen M4C prediction verification on Python 3.11 and 3.14, and the
 cross-version Matplotlib test execution.
 
+**Independent review correction (M5F integration).** The first version of
+this note classified the simulator's summary sums as tolerance-only. They
+are not: offline mock runs serialise them into `summary.json`. Section 2
+now records the fix. The manager repeated the reviewer's experiment with
+480 mock runs (2,880 files) under Python 3.11.2 and 3.14.10:
+
+| Code | Files that differ, 3.11 vs 3.14 |
+|---|---|
+| Before the fix | 64 (32 `summary.json` and their 32 manifests) |
+| After the fix | 0 |
+
+On Python 3.11, every one of the 2,880 files is unchanged by the fix. The
+regression tests are in `tests/test_m5f_review_fixes.py`.
+
 ## 1. Plain vs Neumaier vs `math.fsum`
 
 Three distinct IEEE-754 binary64 summation algorithms appear in Python
@@ -72,8 +86,8 @@ briefly afterwards.
 | File:function (line) | Expression / quantity | What it feeds | Classification | Action / status |
 |---|---|---|---|---|
 | `adaptiveflow/m4c.py:_registered_sum` (L169, used L245, L259) | Explicit left-to-right accumulation (`total = 0; total += value`) | `pre_registered_predictions()` -> `protocol/m4c/predictions.json` and `protocol/m4c/predictions-reserve-3021-3040.json` (SHA-256 and exact JSON verified) | **Exact serialization required** | **Frozen (already order-defined).** Verified byte-identical on Python 3.11.2 and 3.14.10 (Section 3). |
-| `adaptiveflow/simulator.py:summarize` (L209–221, L266) | `offered`, `delivered`, `loss_pct`, `stranded` via `sum_rates` parameter (defaults to `sum`) | Frozen predictions inject `sum_rates=_registered_sum`; offline study/validation callers use default `sum` | **Exact when called from `m4c.py`** (uses `_registered_sum`); **tolerance legitimate** for exploratory study reports | Out of edit scope; frozen prediction path already uses `_registered_sum`. |
-| `adaptiveflow/simulator.py:simulate` (L103), `summarize` (L257, L264, L268) | `queue_bits`, `mean_dwell_s`, `mean_queue_delay_ms` | Offline simulation summaries (not written into frozen `predictions.json`) | **Tolerance / reporting** | Out of edit scope. |
+| `adaptiveflow/simulator.py:summarize` (rate and backlog totals via `sum_rates`) | `offered`, `delivered`, `loss_pct`, `stranded` | Frozen predictions inject `sum_rates=_registered_sum`. `adaptiveflow/mock_experiment.py` calls `summarize` with the default and writes the result to `summary.json`, whose SHA-256 goes into the manifest | **Exact serialization required** | **Corrected after the independent review.** The default was the built-in `sum`, so 32 of 480 mock `summary.json` files (seeds 3001–3040, all arms, both topologies, both execution paths) differed between Python 3.11 and 3.14. The default is now `simulator.plain_sum`, a type-preserving left-to-right sum identical to the Python 3.11 built-in. |
+| `adaptiveflow/simulator.py:simulate` (`queue_bits`), `summarize` (`mean_dwell_s`, demand weight total, `mean_queue_delay_ms`) | Per-step backlog over four core links; summary means | Same mock `summary.json` | **Exact serialization required** | **Corrected after the independent review:** these use `plain_sum`. Integer count sums in `summarize` are exact and unchanged. |
 | `adaptiveflow/queueing.py:managed_backlog_bits` (L116), `step` (L201) | Sum over core links on active route | Runtime step state (`stranded_bits`, `route_delay_s`) | **Runtime state** (2 core links per route on diamond topologies -> single binary64 addition `a + b`, identical under plain, Neumaier, and `fsum`) | Out of edit scope; verified exact on both frozen diamond topologies on 3.11.2 and 3.14.10. |
 | `adaptiveflow/evaluate.py:_spread` (L89) | `mean` of seeded metrics | Offline M4A evaluation summary | **Tolerance / reporting** | Out of edit scope. |
 | `adaptiveflow/study.py:_oracles` (L122, L136–137), `_mean` (L214) | Oracle bounds, variant summary means, bootstrap CIs | Offline M4B/M4C synthetic study statistics | **Tolerance / statistical summary** | Out of edit scope. |
@@ -112,7 +126,7 @@ is identical under plain, Neumaier, and `math.fsum`.
 Full test suite command from the repository root:
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 <python> -m unittest discover -s tests
+PYTHONDONTWRITEBYTECODE=1 MPLBACKEND=Agg <python> -m unittest discover -s tests
 ```
 
 | Environment | Python | Matplotlib | Tests run | Skips | Result | Notes |

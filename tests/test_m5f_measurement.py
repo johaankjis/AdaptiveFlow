@@ -173,17 +173,19 @@ def _tc_qdisc_json_array(queue_id: str, elapsed: int) -> list[dict]:
             "qlen": backlog_packets,
         },
         {
+            # iproute2 layout (tc/tc_class.c, tc/q_htb.c): HTB class
+            # parameters sit directly in the class object, and the JSON rate
+            # printer emits BYTES per second (lib/json_print.c
+            # print_color_rate converts to bits only for text output).
             "class": "htb",
             "handle": "8001:30",
             "root": True,
             "leaf": "0x8002",
-            "options": {
-                "prio": 0,
-                "rate": rate,
-                "ceil": rate,
-                "burst": 1600,
-                "cburst": 1600,
-            },
+            "prio": 0,
+            "rate": rate // 8,
+            "ceil": rate // 8,
+            "burst": 1600,
+            "cburst": 1600,
             "stats": {
                 "bytes": sent_bytes,
                 "packets": sent_pkt,
@@ -487,12 +489,12 @@ class JsonSnapshotInvalidInputTest(M5ETestCase):
             )
         self.assertIn("ambiguous", str(caught.exception))
         entries = _tc_qdisc_json_array("s2-s4-egress", 10)
-        del entries[2]["options"]["rate"]
+        del entries[2]["rate"]
         with self.assertRaises(ValueError) as caught:
             measurement_collection.parse_qdisc_json_snapshots(
                 f"# mono {ANCHOR_MONOTONIC_S:.6f}\n" + json.dumps(entries)
             )
-        self.assertIn("options.rate", str(caught.exception))
+        self.assertIn("no top-level 'rate'", str(caught.exception))
 
     def test_ambiguous_netem_object(self):
         entries = _tc_qdisc_json_array("s2-s4-egress", 10)
