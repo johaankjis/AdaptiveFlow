@@ -253,6 +253,7 @@ from .measurement_evidence import (
     SOURCE_EXECUTION_MODE_LIVE,
     validate_capture,
 )
+from .numeric import sequential_float_sum
 from .workload import read_workload
 
 __all__ = [
@@ -833,7 +834,15 @@ def _report(
 def _phase_probe_summary(
     phases: list[dict[str, Any]], anchor: dict[str, Any], observations: list[dict[str, Any]]
 ) -> dict[str, dict[str, Any]]:
-    """Per-phase probe statistics recomputed exactly as the validator does."""
+    """Per-phase probe statistics using the same order-defined helper as the validator.
+
+    Both the collector and ``measurement_evidence._validate_probe_summary``
+    compute ``rtt_mean_ms`` with :func:`mapleleaf.numeric.sequential_float_sum`
+    over ``rtt / len(rtts)`` so serialized capture documents stay
+    byte-identical across Python versions (matching Python <= 3.11) and agree
+    bit-for-bit with the validator's recomputation (which also permits
+    ``rel_tol=1e-9, abs_tol=1e-9`` when validating external documents).
+    """
     per_phase: dict[str, list[float]] = {phase["phase_id"]: [] for phase in phases}
     for observation in observations:
         relative_s = observation["wall_time_s"] - anchor["wall_time_s"]
@@ -849,7 +858,7 @@ def _phase_probe_summary(
             rank = max(1, math.ceil(0.95 * len(ordered)))
             summary[phase["phase_id"]] = {
                 "sample_count": len(rtts),
-                "rtt_mean_ms": sum(rtt / len(rtts) for rtt in rtts),
+                "rtt_mean_ms": sequential_float_sum(rtt / len(rtts) for rtt in rtts),
                 "rtt_p95_ms": ordered[rank - 1],
             }
         else:

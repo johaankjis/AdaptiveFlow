@@ -217,6 +217,7 @@ from __future__ import annotations
 import math
 from typing import Any, NoReturn
 
+from .numeric import sequential_float_sum
 from .workload import WorkloadValidationError, validate_workload
 
 __all__ = [
@@ -528,7 +529,7 @@ def _validate_probe_summary(
                 f"with the {len(rtts)} probe replies assigned to the half-open "
                 f"phase window"
             )
-        mean = sum(rtt / len(rtts) for rtt in rtts)
+        mean = sequential_float_sum(rtt / len(rtts) for rtt in rtts)
         _require_number(entry["rtt_mean_ms"], f"{entry_label}.rtt_mean_ms", exclusive_minimum=0.0)
         if not math.isclose(entry["rtt_mean_ms"], mean, **_ISCLOSE):
             _fail(

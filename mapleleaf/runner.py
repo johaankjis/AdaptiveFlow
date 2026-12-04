@@ -43,6 +43,7 @@ from mapleleaf.emulation_contracts import (
     TeardownReport,
 )
 from mapleleaf.manifest import build_manifest, validate_manifest
+from mapleleaf.numeric import sequential_float_sum
 from mapleleaf.routing import shortest_path
 from mapleleaf.topology import Topology, load_topology
 from mapleleaf.workload import (
@@ -236,7 +237,7 @@ def _mock_ping_text(args: Sequence[str]) -> str:
     )
     lines.append(
         "rtt min/avg/max/mdev = %.3f/%.3f/%.3f/0.000 ms"
-        % (min(rtts), sum(rtts) / len(rtts), max(rtts))
+        % (min(rtts), sequential_float_sum(rtts) / len(rtts), max(rtts))
     )
     return "\n".join(lines) + "\n"
 
@@ -760,8 +761,8 @@ def run_experiment(
             "flows": flows,
             "aggregate": {
                 "offered_rate_bps": phase["total_offered_rate_bps"],
-                "goodput_bps": sum(goodputs) if goodputs else None,
-                "loss_pct": sum(losses) / len(losses) if losses else None,
+                "goodput_bps": sequential_float_sum(goodputs) if goodputs else None,
+                "loss_pct": sequential_float_sum(losses) / len(losses) if losses else None,
             },
             "probe_rtt": ping_result["phases"].get(phase_id),
             "links": link_utilization.get(phase_id, {}),
