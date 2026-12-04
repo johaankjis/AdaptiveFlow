@@ -75,9 +75,11 @@ __all__ = [
     "read_poll_log",
     "read_sysfs_snapshot",
     "resolve_policy_configuration",
+    "SWITCH_WAIT_TIMEOUT_S",
     "snapshot_interfaces",
     "validate_snapshot",
     "verify_dynamic_execution",
+    "wait_for_planned_switches",
 ]
 
 POLL_SCHEMA = "mapleleaf.controller-poll-v1"
@@ -212,6 +214,42 @@ def snapshot_interfaces(plan: RoutePlan) -> tuple[str, ...]:
     for binding in plan.port_bindings:
         seen.setdefault(binding.interface_name, None)
     return tuple(seen)
+
+
+#: Bound on the live policy loop's wait for every planned switch to connect
+#: before its first poll (M6A.1 phase 2b: the controller startup race).
+SWITCH_WAIT_TIMEOUT_S = 15.0
+
+
+def wait_for_planned_switches(
+    planned: Iterable[int],
+    connected: Callable[[], Iterable[int]],
+    *,
+    sleep: Callable[[float], Any],
+    monotonic: Callable[[], float],
+    timeout_s: float = SWITCH_WAIT_TIMEOUT_S,
+    poll_s: float = 0.1,
+) -> tuple[int, ...]:
+    """Wait until every planned DPID has connected; return those still missing.
+
+    The policy loop must not poll before every planned switch has sent its
+    features reply (its interfaces may not exist yet and its rules are not
+    installed).  Returns ``()`` once all are connected, or the sorted missing
+    DPIDs when ``timeout_s`` elapsed first.  When all switches are already
+    connected nothing is read or slept: the loop starts exactly as before.
+    """
+    expected = set(int(d) for d in planned)
+    missing = sorted(expected - set(connected()))
+    if not missing:
+        return ()
+    deadline = monotonic() + float(timeout_s)
+    while True:
+        sleep(poll_s)
+        missing = sorted(expected - set(connected()))
+        if not missing:
+            return ()
+        if monotonic() >= deadline:
+            return tuple(missing)
 
 
 # ---------------------------------------------------------------------------

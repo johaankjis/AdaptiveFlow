@@ -31,7 +31,6 @@ import argparse
 import json
 import os
 import sys
-import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -56,16 +55,31 @@ EXPERIMENT_ID = "m6a1-trial"
 EXIT_OK, EXIT_FAILED, EXIT_USAGE = 0, 1, 2
 #: Start of the offline virtual monotonic clock (seconds).
 VIRTUAL_CLOCK_START_S = 1000.0
+#: The offline virtual WALL clock at the virtual monotonic start (unix epoch
+#: seconds, 2027-01-15T08:00:00Z).  Synthetic: an offline run's wall
+#: timestamps are virtual, so its outputs are reproducible byte for byte.
+VIRTUAL_WALL_START_S = 1_800_000_000.0
 
 
 class VirtualClock:
-    """Monotonic clock advanced only by its sleeper (offline mode)."""
+    """Monotonic clock advanced only by its sleeper (offline mode).
 
-    def __init__(self, start_s: float = VIRTUAL_CLOCK_START_S) -> None:
+    :meth:`wall` is the paired virtual wall clock (a fixed offset from the
+    monotonic reading, like a real host's clocks over one trial); the runner
+    and the offline mock read it, so the clock anchor, probe stamps, events
+    and poll records share one wall/monotonic offset.
+    """
+
+    def __init__(self, start_s: float = VIRTUAL_CLOCK_START_S,
+                 wall_start_s: float = VIRTUAL_WALL_START_S) -> None:
         self.now = float(start_s)
+        self._wall_offset = float(wall_start_s) - float(start_s)
 
     def __call__(self) -> float:
         return self.now
+
+    def wall(self) -> float:
+        return self.now + self._wall_offset
 
     def sleep(self, seconds: float) -> None:
         self.now += max(0.0, float(seconds))
@@ -155,6 +169,7 @@ def _report(args, call, result=None, error=None) -> dict[str, Any]:
         "policy_execution": execution,
         "policy_verification": None if result is None else result["policy_verification"],
         "teardown": None if result is None else result["teardown"],
+        "capture_errors": None if result is None else result.get("capture_errors", []),
         "error": error,
     }
 
@@ -192,7 +207,7 @@ def main(
     else:
         clock = VirtualClock()
         backend = (backend_factory("offline", clock) if backend_factory
-                   else OfflineMockBackend(monotonic_clock=clock, wall_clock=time.time))
+                   else OfflineMockBackend(monotonic_clock=clock, wall_clock=clock.wall))
         call = build_trial_call(args, backend=backend, clock=clock, sleeper=clock.sleep)
     try:
         result = run_experiment(**call)

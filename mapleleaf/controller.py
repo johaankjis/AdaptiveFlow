@@ -1040,11 +1040,42 @@ else:
             error_event = loop_error_event_type(config)
 
             def _poll() -> None:  # pragma: no cover - live-only polling loop
+                # M6A.1 phase 2b: never poll before every planned switch has
+                # connected (startup race); refuse after a bounded wait.
+                if not self._await_planned_switches(error_event):
+                    return
                 while True:
                     _hub.sleep(self.REACTIVE_POLL_S)
                     run_policy_poll(loop, self.event_log, error_event=error_event)
 
             _hub.spawn(_poll)
+
+        def _await_planned_switches(self, error_event: str) -> bool:
+            """Wait (bounded) for switch features from every planned DPID.
+
+            On timeout the loop refuses to start and one loop-error event
+            (``policy_loop_error``, or ``reactive_loop_error`` for the
+            reactive arm) names the missing DPIDs; no poll is made, so no
+            poll log exists and the runner cannot verify the trial.  A
+            missing interface after the switches connected is still a hard
+            telemetry error of the first poll.
+            """
+            from mapleleaf.policy_loop import SWITCH_WAIT_TIMEOUT_S, wait_for_planned_switches
+
+            missing = wait_for_planned_switches(
+                self.engine.dpids(), lambda: tuple(self._installed),
+                sleep=_hub.sleep, monotonic=time.monotonic,
+                timeout_s=SWITCH_WAIT_TIMEOUT_S, poll_s=self.READY_POLL_S,
+            )
+            if not missing:
+                return True
+            self.event_log.emit(
+                error_event, 0, None,
+                {"error": f"policy loop refused to start: planned switch DPID(s) "
+                          f"{list(missing)} did not connect within "
+                          f"{SWITCH_WAIT_TIMEOUT_S}s"},
+            )
+            return False
 
         def _topology_for_policy(self):
             """Reconstruct a Topology from the plan for the policy engine."""
