@@ -88,7 +88,7 @@ briefly afterwards.
 | `adaptiveflow/m4c.py:_registered_sum` (L169, used L245, L259) | Explicit left-to-right accumulation (`total = 0; total += value`) | `pre_registered_predictions()` -> `protocol/m4c/predictions.json` and `protocol/m4c/predictions-reserve-3021-3040.json` (SHA-256 and exact JSON verified) | **Exact serialization required** | **Frozen (already order-defined).** Verified byte-identical on Python 3.11.2 and 3.14.10 (Section 3). |
 | `adaptiveflow/simulator.py:summarize` (rate and backlog totals via `sum_rates`) | `offered`, `delivered`, `loss_pct`, `stranded` | Frozen predictions inject `sum_rates=_registered_sum`. `adaptiveflow/mock_experiment.py` calls `summarize` with the default and writes the result to `summary.json`, whose SHA-256 goes into the manifest | **Exact serialization required** | **Corrected after the independent review.** The default was the built-in `sum`, so 32 of 480 mock `summary.json` files (seeds 3001–3040, all arms, both topologies, both execution paths) differed between Python 3.11 and 3.14. The default is now `simulator.plain_sum`, a type-preserving left-to-right sum identical to the Python 3.11 built-in. |
 | `adaptiveflow/simulator.py:simulate` (`queue_bits`), `summarize` (`mean_dwell_s`, demand weight total, `mean_queue_delay_ms`) | Per-step backlog over four core links; summary means | Same mock `summary.json` | **Exact serialization required** | **Corrected after the independent review:** these use `plain_sum`. Integer count sums in `summarize` are exact and unchanged. |
-| `adaptiveflow/queueing.py:managed_backlog_bits` (L116), `step` (L201) | Sum over core links on active route | Runtime step state (`stranded_bits`, `route_delay_s`) | **Runtime state** (2 core links per route on diamond topologies -> single binary64 addition `a + b`, identical under plain, Neumaier, and `fsum`) | Out of edit scope; verified exact on both frozen diamond topologies on 3.11.2 and 3.14.10. |
+| `adaptiveflow/queueing.py:managed_backlog_bits` (L116), `step` (L201) | Sum over core links on active route | Runtime step state (`stranded_bits`, `route_delay_s`), which reaches `summary.json` through `reorder_exposed_pct` and `mean_queue_delay_ms` | **Exact only on two-link routes** (2 core links per route on diamond topologies -> single binary64 addition `a + b`, identical under plain, Neumaier, and `fsum`) | Out of edit scope; verified exact on both frozen diamond topologies on 3.11.2 and 3.14.10. |
 | `adaptiveflow/evaluate.py:_spread` (L89) | `mean` of seeded metrics | Offline M4A evaluation summary | **Tolerance / reporting** | Out of edit scope. |
 | `adaptiveflow/study.py:_oracles` (L122, L136–137), `_mean` (L214) | Oracle bounds, variant summary means, bootstrap CIs | Offline M4B/M4C synthetic study statistics | **Tolerance / statistical summary** | Out of edit scope. |
 | `adaptiveflow/recorded.py:load_recorded_trace` (L123), `_mean` (L150) | `ingress_coverage_s`, replay diagnostic means | Recorded-trace diagnostic checks | **Tolerance / diagnostic** | Out of edit scope. |
@@ -129,12 +129,14 @@ Full test suite command from the repository root:
 PYTHONDONTWRITEBYTECODE=1 MPLBACKEND=Agg <python> -m unittest discover -s tests
 ```
 
+Counts at the final M5F integration commit:
+
 | Environment | Python | Matplotlib | Tests run | Skips | Result | Notes |
 |---|---|---|---|---|---|---|
-| Stdlib 3.11 (`/usr/bin/python3`) | 3.11.2 | *(not installed)* | 1,107 | 38 | **OK** | Optional Matplotlib rendering tests skip cleanly |
-| Viz 3.11 (`/tmp/opencode/venvs/viz/bin/python`) | 3.11.2 | 3.9.2 | 1,107 | 0 | **OK** | All 38 Matplotlib rendering tests execute and pass (Matplotlib 3.9.2 emits upstream `PyparsingDeprecationWarning`s from `matplotlib._mathtext`) |
-| Stdlib 3.14 (`cpython-3.14.10`) | 3.14.10 | *(not installed)* | 1,107 | 38 | **OK** | Optional Matplotlib rendering tests skip cleanly |
-| Viz 3.14 (`/tmp/m5f-py314-viz/bin/python`) | 3.14.10 | 3.11.2 | 1,107 | 0 | **OK** | All 38 Matplotlib rendering tests execute and pass with zero warnings |
+| Stdlib 3.11 (`/usr/bin/python3`) | 3.11.2 | *(not installed)* | 1,115 | 38 | **OK** | Optional Matplotlib rendering tests skip cleanly |
+| Viz 3.11 (`/tmp/opencode/venvs/viz/bin/python`) | 3.11.2 | 3.9.2 | 1,115 | 0 | **OK** | All 38 Matplotlib rendering tests execute and pass (Matplotlib 3.9.2 emits upstream `PyparsingDeprecationWarning`s from `matplotlib._mathtext`) |
+| Stdlib 3.14 (`cpython-3.14.10`) | 3.14.10 | *(not installed)* | 1,115 | 38 | **OK** | Optional Matplotlib rendering tests skip cleanly |
+| Viz 3.14 (`/tmp/m5f-py314-viz/bin/python`) | 3.14.10 | 3.11.2 | 1,115 | 0 | **OK** | All 38 Matplotlib rendering tests execute and pass with zero warnings |
 
 ### Cross-version figure byte-identity implications
 

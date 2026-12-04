@@ -128,6 +128,10 @@ class MockSummaryCrossVersionTest(unittest.TestCase):
         cases = (
             ("conventional-shortest-path", 3006, DIAMOND, "policy"),
             ("reactive-congestion-v1", 3006, DIAMOND, "policy"),
+            # Exercises the summary means (mean_dwell_s, demand-weighted
+            # queue delay): with those on the built-in sum, this run's
+            # summary differs between Python 3.11 and 3.14.
+            ("reactive-congestion-v1", 3003, DIAMOND, "policy"),
             ("adaptiveflow-r1", 3006, BALANCED, "forwarding-engine"),
             ("adaptiveflow-r1-no-forecast", 3001, DIAMOND, "forwarding-engine"),
         )
