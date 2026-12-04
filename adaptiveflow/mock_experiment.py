@@ -407,7 +407,11 @@ def verify_mock_run(run_dir: "str | os.PathLike[str]") -> dict[str, Any]:
     ``missing``
         The manifest or a document it lists is absent.
     ``invalid``
-        Anything malformed, tampered or contradictory.
+        Anything malformed, tampered or contradictory, including (M5E
+        finding 3) a decision log whose record count differs from the
+        execution record's ``decision_record_count`` (verified and failed
+        runs alike) and any file in the run directory the manifest does not
+        list, such as a stray ``summary.json`` beside a failed execution.
     """
     root = Path(run_dir)
     report: dict[str, Any] = {"status": "invalid", "outcome": None, "policy_id": None,
@@ -447,6 +451,11 @@ def verify_mock_run(run_dir: "str | os.PathLike[str]") -> dict[str, Any]:
         for name in DOCUMENTS[:3]:
             if name not in listed:
                 return done("missing", f"manifest does not list {name}")
+        unlisted = sorted(entry.name for entry in root.iterdir()
+                          if entry.name != MANIFEST and entry.name not in listed)
+        if unlisted:
+            return done("invalid", f"run directory holds files the manifest does not "
+                                   f"list: {unlisted}")
         configuration = json.loads((root / "configuration.json").read_text(encoding="utf-8"))
         execution = json.loads((root / "execution.json").read_text(encoding="utf-8"))
         records = [json.loads(line) for line in
@@ -470,6 +479,10 @@ def verify_mock_run(run_dir: "str | os.PathLike[str]") -> dict[str, Any]:
             return done("invalid", "configuration or summary does not mark the run as simulated")
         if execution.get("status") != manifest.get("execution_status"):
             return done("invalid", "manifest and execution status disagree")
+        count = execution.get("decision_record_count")
+        if isinstance(count, bool) or not isinstance(count, int) or len(records) != count:
+            return done("invalid", f"decision log holds {len(records)} records but the "
+                                   f"execution record counts {count!r}")
         if execution["status"] == "failed":
             if "summary.json" in listed:
                 return done("invalid", "a failed execution has a summary")
