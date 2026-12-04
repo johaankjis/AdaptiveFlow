@@ -30,6 +30,15 @@ Two layers live in this module:
   connection and never modified mid-trial.  Unknown or looping traffic hits
   the table-miss drop rule, so nothing is ever flooded and no packet-in is
   ever generated.
+
+  Dynamic policies (M6A.1) change routes mid-trial through precompiled
+  candidate-route rules.  ``MAPLELEAF_ROUTING_POLICY`` names the policy:
+  reactive runs the built-in engine; any other non-conventional policy runs
+  the engine loaded from ``MAPLELEAF_POLICY_ENGINE`` (``package.module:factory``),
+  the only way this controller reaches an external engine.  Both run through
+  the shared :mod:`mapleleaf.policy_loop` every 0.5 s, which writes the
+  decision log and the poll log (``MAPLELEAF_CONTROLLER_POLLS``).  The
+  configuration and the engine are checked before readiness is announced.
 """
 
 from __future__ import annotations
@@ -46,11 +55,14 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from mapleleaf.emulation_contracts import (
     DEFAULT_CONTROLLER_HOST,
+    DEFAULT_CONTROLLER_POLL_INTERVAL_S,
     DEFAULT_CONTROLLER_PORT,
     ENV_CONTROLLER_EVENTS,
     ENV_CONTROLLER_PLAN,
+    ENV_CONTROLLER_POLLS,
     ENV_CONTROLLER_READY,
     ENV_DECISION_LOG,
+    ENV_POLICY_ENGINE,
     ENV_ROUTING_POLICY,
     ROUTING_POLICY_CONVENTIONAL,
     ROUTING_POLICY_REACTIVE,
@@ -72,6 +84,10 @@ EVENT_FLOW_MOD_REMOVE = "flow_mod_remove"
 EVENT_BARRIER_REPLY = "barrier_reply"
 EVENT_SWITCH_DISCONNECTED = "switch_disconnected"
 EVENT_REACTIVE_LOOP_ERROR = "reactive_loop_error"
+#: M6A.1: a failed poll of an external policy engine's loop.
+EVENT_POLICY_LOOP_ERROR = "policy_loop_error"
+#: M6A.1: a dynamic policy configuration refused before readiness.
+EVENT_POLICY_CONFIG_ERROR = "policy_config_error"
 
 #: Every missing/unreadable-telemetry error message starts with this prefix.
 #: ``scripts/verify_controller_startup.py`` relies on it to recognise the one
@@ -218,6 +234,173 @@ def build_link_deltas(
         )
         deltas[link_id] = [delta, 0]
     return {link: d[0] for link, d in deltas.items()}
+
+
+# ---------------------------------------------------------------------------
+# M6A.1: dynamic policies through the shared policy loop
+# ---------------------------------------------------------------------------
+
+
+def read_policy_configuration(environ: Mapping[str, str]):
+    """Read and validate the full routing-policy configuration (M6A.1).
+
+    ``MAPLELEAF_ROUTING_POLICY`` carries the policy ID itself.  Reactive keeps
+    the M3.1 guard of :func:`read_routing_config` (a decision log is
+    required).  Any other non-conventional policy needs
+    ``MAPLELEAF_POLICY_ENGINE`` and ``MAPLELEAF_DECISION_LOG``.  Every refusal
+    raises :class:`ControllerPlanError` before the controller announces
+    readiness.  Returns a :class:`mapleleaf.policy_loop.PolicyConfiguration`.
+    """
+    from mapleleaf.policy_loop import PolicyEngineError, resolve_policy_configuration
+
+    policy, decision_log = read_routing_config(environ)
+    try:
+        return resolve_policy_configuration(
+            policy,
+            decision_log=decision_log,
+            engine_spec=environ.get(ENV_POLICY_ENGINE) or None,
+            poll_log=environ.get(ENV_CONTROLLER_POLLS) or None,
+        )
+    except PolicyEngineError as exc:
+        raise ControllerPlanError(str(exc)) from exc
+
+
+class CandidateRuleForwarding:
+    """ForwardingInterface whose route changes go to an ``apply`` callback.
+
+    ``apply(route, install=...)`` installs or removes one candidate route's
+    precompiled rules; ``calls`` records every operation in order.
+    """
+
+    def __init__(self, apply: Callable[..., None]) -> None:
+        self._apply = apply
+        self.calls: list[tuple[str, tuple[str, ...]]] = []
+
+    def install_route(self, route: Sequence[str]) -> None:
+        self.calls.append(("install", tuple(route)))
+        self._apply(tuple(route), install=True)
+
+    def remove_route(self, route: Sequence[str]) -> None:
+        self.calls.append(("remove", tuple(route)))
+        self._apply(tuple(route), install=False)
+
+
+def build_policy_engine(
+    plan: RoutePlan,
+    config,
+    forwarding,
+    *,
+    nominal_interval_s: float = DEFAULT_CONTROLLER_POLL_INTERVAL_S,
+    link_deltas: Callable[..., Mapping[str, int]] | None = None,
+):
+    """The engine of a dynamic policy, ready for the shared policy loop.
+
+    Reactive: the unchanged ``ReactiveExecutionEngine`` behind a
+    :class:`mapleleaf.policy_loop.ReactiveLoopAdapter`.  Any other policy:
+    the engine built by the configured ``"package.module:factory"`` spec,
+    whose ``policy_id`` must equal the configured one.  Raises
+    :class:`ControllerPlanError` on refusal.
+    """
+    from mapleleaf.policy_loop import (
+        PolicyEngineError,
+        ReactiveLoopAdapter,
+        load_policy_engine,
+    )
+
+    if not config.dynamic:
+        raise ControllerPlanError(f"{config.policy_id!r} has no policy engine")
+    if not config.external:
+        from mapleleaf.reactive_execution import ReactiveExecutionEngine
+
+        engine = ReactiveExecutionEngine(topology_from_plan(plan), forwarding)
+        return ReactiveLoopAdapter(
+            engine, plan, nominal_interval_s=nominal_interval_s,
+            link_deltas=link_deltas or build_link_deltas,
+        )
+    try:
+        engine = load_policy_engine(
+            config.engine_spec, plan, config.policy_id, forwarding, dt_s=nominal_interval_s
+        )
+    except PolicyEngineError as exc:
+        raise ControllerPlanError(str(exc)) from exc
+    # The static plan installs one route at switch connection; an engine that
+    # starts from another route would disagree with the forwarding plane.
+    hosts = sorted(plan.hosts)
+    installed = plan.routes.get(f"{hosts[0]}->{hosts[1]}") if len(hosts) >= 2 else None
+    if installed is not None and tuple(engine.current_route) != tuple(installed):
+        raise ControllerPlanError(
+            f"policy engine starts on route {list(engine.current_route)}, but the "
+            f"static plan installs {list(installed)}"
+        )
+    return engine
+
+
+def make_sysfs_snapshot_reader(
+    plan: RoutePlan, sysfs_net_root: str = "/sys/class/net"
+) -> Callable[[], dict[str, dict[str, int]]]:
+    """Reader of ``tx_bytes``/``rx_bytes`` for every port binding of ``plan``.
+
+    Unreadable counters raise :class:`ControllerPlanError` with the
+    :data:`MISSING_TELEMETRY_PREFIX`; they are never read as idle.
+    """
+    from mapleleaf.policy_loop import read_sysfs_snapshot, snapshot_interfaces
+
+    interfaces = snapshot_interfaces(plan)
+
+    def read() -> dict[str, dict[str, int]]:
+        return read_sysfs_snapshot(
+            interfaces, sysfs_net_root=sysfs_net_root, error_type=ControllerPlanError
+        )
+
+    return read
+
+
+def build_policy_loop(
+    plan: RoutePlan,
+    config,
+    engine,
+    *,
+    read_snapshot: Callable[[], Mapping[str, Mapping[str, int]]],
+    monotonic_clock: Callable[[], float],
+    wall_clock: Callable[[], float],
+    nominal_interval_s: float = DEFAULT_CONTROLLER_POLL_INTERVAL_S,
+):
+    """The shared :class:`mapleleaf.policy_loop.PolicyLoop` for the controller."""
+    from mapleleaf.policy_loop import PolicyLoop, snapshot_interfaces
+
+    return PolicyLoop(
+        engine,
+        policy_id=config.policy_id,
+        read_snapshot=read_snapshot,
+        interfaces=snapshot_interfaces(plan),
+        monotonic_clock=monotonic_clock,
+        wall_clock=wall_clock,
+        decision_log_path=config.decision_log,
+        poll_log_path=config.poll_log,
+        nominal_interval_s=nominal_interval_s,
+        telemetry_error=ControllerPlanError,
+    )
+
+
+def loop_error_event_type(config) -> str:
+    """Reactive keeps ``reactive_loop_error``; external engines use ``policy_loop_error``."""
+    return EVENT_POLICY_LOOP_ERROR if config.external else EVENT_REACTIVE_LOOP_ERROR
+
+
+def run_policy_poll(loop, event_log: "ControllerEventLog", *, error_event: str):
+    """One guarded poll: any failure becomes a controller event, then re-raises.
+
+    Never dies silently (audit H2): a :class:`ControllerPlanError` is
+    reported with its message, any other exception with its type name.
+    """
+    try:
+        return loop.step()
+    except ControllerPlanError as exc:
+        event_log.emit(error_event, 0, None, {"error": str(exc)})
+        raise
+    except Exception as exc:  # noqa: BLE001 - every loop failure is observable
+        event_log.emit(error_event, 0, None, {"error": f"{type(exc).__name__}: {exc}"})
+        raise
 
 
 def load_controller_configuration(
@@ -787,30 +970,48 @@ else:
             self._datapaths: dict[int, Any] = {}
             self._candidate_rules: dict[tuple, tuple] = {}
             self._engine_loop = None
+            self._policy_engine = None
+            self._policy_config = None
+            self._forwarding = None
 
         def start(self):  # type: ignore[override]
-            policy, decision_log_path = read_routing_config(os.environ)
-            if policy == ROUTING_POLICY_REACTIVE:
-                # Run the preflight BEFORE announcing readiness (review
-                # finding 3): a bad configuration must never look "ready".
-                self._run_reactive_preflight()
+            try:
+                config = read_policy_configuration(os.environ)
+                if config.dynamic:
+                    # Preflight and engine construction run BEFORE readiness
+                    # is announced (review finding 3, M6A.1): a bad
+                    # configuration or a refused engine never looks "ready".
+                    self._run_policy_preflight(config)
+            except Exception as exc:
+                self.event_log.emit(
+                    EVENT_POLICY_CONFIG_ERROR, 0, None,
+                    {"error": f"{type(exc).__name__}: {exc}"},
+                )
+                raise
+            self._policy_config = config
             result = super().start()
             _hub.spawn(self._announce_ready)
-            if policy == ROUTING_POLICY_REACTIVE:
-                self._start_reactive_loop(decision_log_path)
+            if config.dynamic:
+                self._start_policy_loop(config)
             return result
 
-        def _run_reactive_preflight(self) -> None:
-            """M3.2: candidate-rule completeness must hold before start."""
+        def _run_policy_preflight(self, config) -> None:
+            """M3.2 candidate-rule completeness, then the policy engine."""
             plan_path = os.environ.get(ENV_CONTROLLER_PLAN)
             _, candidate_rules = load_controller_configuration(plan_path)
             validate_candidate_rules(self._topology_for_policy(), candidate_rules)
             self._candidate_rules = {
                 route: list(specs) for route, specs in candidate_rules.items()
             }
+            self._forwarding = CandidateRuleForwarding(self._apply_candidate_rules)
+            self._policy_engine = build_policy_engine(
+                self.engine.plan, config, self._forwarding,
+                nominal_interval_s=self.REACTIVE_POLL_S,
+                link_deltas=build_link_deltas,
+            )
 
-        #: Poll interval for the reactive utilization loop (seconds).
-        REACTIVE_POLL_S = 0.5
+        #: Poll interval of the policy loop (seconds); contract 3.1: 0.5 s.
+        REACTIVE_POLL_S = DEFAULT_CONTROLLER_POLL_INTERVAL_S
 
         @staticmethod
         def _counter_deltas(
@@ -819,103 +1020,29 @@ else:
             """Pure helper: per-interface tx-byte deltas between snapshots."""
             return {name: cur.get(name, 0) - prev.get(name, 0) for name in cur}
 
-        def _start_reactive_loop(self, decision_log_path: "str | None") -> None:
-            """M3.1/M3.2: the reactive execution loop.
+        def _start_policy_loop(self, config) -> None:
+            """M6A.1: every dynamic policy runs through the shared policy loop.
 
-            Candidate-rule completeness was validated by
-            :meth:`_run_reactive_preflight` before start; the poll loop is
-            wrapped so failures are reported through controller events
-            instead of dying silently.
+            The reader takes ``tx_bytes`` and ``rx_bytes`` of every port
+            binding (access and core) from sysfs; the clocks are read at
+            call time.  Each failed poll is reported as a controller event
+            (``reactive_loop_error`` or ``policy_loop_error``) and stops the
+            loop; it never dies silently.
             """
-            from mapleleaf.reactive_execution import (
-                LinkCounterDelta,
-                ReactiveExecutionEngine,
-                write_decision_log,
+            self._engine_loop = build_policy_loop(
+                self.engine.plan, config, self._policy_engine,
+                read_snapshot=make_sysfs_snapshot_reader(self.engine.plan),
+                monotonic_clock=lambda: time.monotonic(),
+                wall_clock=lambda: time.time(),
+                nominal_interval_s=self.REACTIVE_POLL_S,
             )
-
-            plan = self.engine.plan
-            switch_bindings = [
-                b for b in plan.port_bindings if b.peer_kind == "switch"
-            ]
-            capacities = {
-                f"{min(*b.link_endpoints)}-{max(*b.link_endpoints)}": b.capacity_bps
-                for b in switch_bindings
-            }
-
-            class _Forwarding:
-                """Datapath-backed ForwardingInterface for the engine."""
-
-                def __init__(fs) -> None:
-                    fs.calls: list[tuple[str, tuple[str, ...]]] = []
-
-                def install_route(fs, route) -> None:  # pragma: no cover
-                    fs.calls.append(("install", tuple(route)))
-                    self._apply_candidate_rules(tuple(route), install=True)
-
-                def remove_route(fs, route) -> None:  # pragma: no cover
-                    fs.calls.append(("remove", tuple(route)))
-                    self._apply_candidate_rules(tuple(route), install=False)
-
-            self._engine_loop = ReactiveExecutionEngine(
-                self._topology_for_policy(), _Forwarding()
-            )
-            previous: dict[str, int] = {}
-
-            def _read_counters() -> dict[str, int]:
-                values: dict[str, int] = {}
-                for b in switch_bindings:
-                    try:
-                        with open(
-                            f"/sys/class/net/{b.interface_name}/statistics/tx_bytes"
-                        ) as fh:
-                            values[b.interface_name] = int(fh.read().strip())
-                    except OSError as exc:
-                        raise ControllerPlanError(
-                            f"{MISSING_TELEMETRY_PREFIX}: cannot read counter for "
-                            f"interface {b.interface_name!r}: {exc}"
-                        ) from exc
-                return values
+            loop = self._engine_loop
+            error_event = loop_error_event_type(config)
 
             def _poll() -> None:  # pragma: no cover - live-only polling loop
-                nonlocal previous
                 while True:
                     _hub.sleep(self.REACTIVE_POLL_S)
-                    try:
-                        current = _read_counters()
-                        if previous:
-                            # canonical-link-id deltas; raises on missing telemetry
-                            link_deltas = build_link_deltas(
-                                switch_bindings, previous, current
-                            )
-                            records = self._engine_loop.observe(
-                                [
-                                    LinkCounterDelta(
-                                        link_id=link,
-                                        tx_bytes_delta=delta,
-                                        interval_s=self.REACTIVE_POLL_S,
-                                    )
-                                    for link, delta in link_deltas.items()
-                                ],
-                                capacities,
-                                time.monotonic(),
-                                timestamp_s=time.time(),
-                            )
-                            if records and decision_log_path:
-                                write_decision_log(decision_log_path, records)
-                        previous = current
-                    except ControllerPlanError as exc:
-                        # Explicit error reporting: never die silently.
-                        self.event_log.emit(
-                            EVENT_REACTIVE_LOOP_ERROR, 0, None, {"error": str(exc)}
-                        )
-                        raise
-                    except Exception as exc:  # noqa: BLE001 - audit H2: any loop
-                        # failure must be observable, never a silent greenlet death
-                        self.event_log.emit(
-                            EVENT_REACTIVE_LOOP_ERROR, 0, None,
-                            {"error": f"{type(exc).__name__}: {exc}"},
-                        )
-                        raise
+                    run_policy_poll(loop, self.event_log, error_event=error_event)
 
             _hub.spawn(_poll)
 
@@ -1073,6 +1200,7 @@ else:
 
 __all__ = [
     "BaselineRuleEngine",
+    "CandidateRuleForwarding",
     "ControllerEventLog",
     "ControllerEventSummary",
     "ControllerPlanError",
@@ -1081,6 +1209,8 @@ __all__ = [
     "EVENT_BARRIER_REPLY",
     "EVENT_CONTROLLER_READY",
     "EVENT_FLOW_MOD_INSTALL",
+    "EVENT_POLICY_CONFIG_ERROR",
+    "EVENT_POLICY_LOOP_ERROR",
     "EVENT_REACTIVE_LOOP_ERROR",
     "EVENT_SWITCH_CONNECTED",
     "EVENT_SWITCH_DISCONNECTED",
@@ -1093,6 +1223,8 @@ __all__ = [
     "append_controller_event",
     "build_candidate_rule_table",
     "build_link_deltas",
+    "build_policy_engine",
+    "build_policy_loop",
     "build_strict_delete_mod",
     "load_controller_configuration",
     "validate_candidate_rules",
@@ -1100,11 +1232,15 @@ __all__ = [
     "flow_specs_for_rule",
     "is_listening",
     "load_route_plan",
+    "loop_error_event_type",
+    "make_sysfs_snapshot_reader",
     "make_controller_event",
     "parse_proc_net_tcp_listeners",
     "read_controller_events",
+    "read_policy_configuration",
     "read_ready_marker",
     "read_routing_config",
+    "run_policy_poll",
     "summarize_controller_events",
     "table_miss_drop_spec",
     "topology_from_plan",

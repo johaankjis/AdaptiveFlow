@@ -51,10 +51,13 @@ from mapleleaf.emulation_contracts import (
     DEFAULT_SUBNET_PREFIX,
     ENV_CONTROLLER_EVENTS,
     ENV_CONTROLLER_PLAN,
+    ENV_CONTROLLER_POLLS,
     ENV_CONTROLLER_READY,
     ENV_DECISION_LOG,
+    ENV_POLICY_ENGINE,
     ENV_ROUTING_POLICY,
     POLICY_ID_BASELINE,
+    ROOT_COMMAND_ALLOWLIST,
     POLICY_VERSION_BASELINE,
     ROUTING_POLICY_CONVENTIONAL,
     ROUTING_POLICY_REACTIVE,
@@ -83,6 +86,7 @@ __all__ = [
     "build_controller_plan_document",
     "build_route_plan",
     "candidate_route_plans",
+    "check_root_command",
     "canonical_link_interfaces",
     "check_teardown_hygiene",
     "find_name_conflicts",
@@ -570,12 +574,13 @@ def build_controller_plan_document(
     This is the single writer of the controller input contract:
 
     * conventional: the bare ``RoutePlan`` document;
-    * reactive: ``{"plan": <RoutePlan>, "candidate_routes": {...}}`` with the
-      precompiled rules of every candidate route.
+    * reactive and every other (dynamic) policy (M6A.1): ``{"plan":
+      <RoutePlan>, "candidate_routes": {...}}`` with the precompiled rules of
+      every candidate route.
 
     Both shapes are read by ``controller.load_controller_configuration``.
     """
-    if routing_policy != ROUTING_POLICY_REACTIVE:
+    if routing_policy == ROUTING_POLICY_CONVENTIONAL:
         return plan.to_dict()
     from mapleleaf.controller import topology_from_plan
 
@@ -629,7 +634,17 @@ def build_controller_env(
     repo_root: "str | os.PathLike[str]" = _REPO_ROOT,
     routing_policy: str = ROUTING_POLICY_CONVENTIONAL,
     decision_log_path: "str | os.PathLike[str] | None" = None,
+    policy_engine: "str | None" = None,
+    poll_log_path: "str | os.PathLike[str] | None" = None,
 ) -> dict[str, str]:
+    """Controller process environment.
+
+    ``routing_policy`` is the policy ID itself.  For every dynamic
+    (non-conventional) policy the poll log path is exported as
+    ``MAPLELEAF_CONTROLLER_POLLS`` (default: ``controller_polls.jsonl`` beside
+    the decision log) and an external engine spec as
+    ``MAPLELEAF_POLICY_ENGINE``.  The conventional environment is unchanged.
+    """
     env = dict(base_env)
     env[ENV_CONTROLLER_PLAN] = os.fspath(plan_path)
     env[ENV_CONTROLLER_EVENTS] = os.fspath(events_path)
@@ -637,6 +652,19 @@ def build_controller_env(
     env[ENV_ROUTING_POLICY] = routing_policy
     if decision_log_path is not None:
         env[ENV_DECISION_LOG] = os.fspath(decision_log_path)
+    if policy_engine is not None and routing_policy in (
+        ROUTING_POLICY_CONVENTIONAL, ROUTING_POLICY_REACTIVE
+    ):
+        raise ValueError(f"built-in policy {routing_policy!r} takes no policy engine spec")
+    if routing_policy != ROUTING_POLICY_CONVENTIONAL:
+        if policy_engine is not None:
+            env[ENV_POLICY_ENGINE] = str(policy_engine)
+        if poll_log_path is None and decision_log_path is not None:
+            from mapleleaf.policy_loop import default_poll_log_path
+
+            poll_log_path = default_poll_log_path(decision_log_path)
+        if poll_log_path is not None:
+            env[ENV_CONTROLLER_POLLS] = os.fspath(poll_log_path)
     existing = env.get("PYTHONPATH")
     root = os.fspath(repo_root)
     env["PYTHONPATH"] = root if not existing else f"{root}{os.pathsep}{existing}"
@@ -707,6 +735,29 @@ class PopenManagedProcess:
             self.popen.kill()
 
 
+def check_root_command(argv: Sequence[str]) -> tuple[str, ...]:
+    """Allow-list for root-namespace commands: only ``tc`` and ``ip`` (M6A.1).
+
+    The program must be named exactly (no path, no shell), and every
+    argument must be a non-empty string without NUL.  Returns the command as
+    a tuple; raises :class:`ValueError` otherwise.
+    """
+    if isinstance(argv, (str, bytes)) or not isinstance(argv, Sequence):
+        raise ValueError("root command must be an argument sequence, not a string")
+    command = tuple(argv)
+    if not command:
+        raise ValueError("root command is empty")
+    for arg in command:
+        if not isinstance(arg, str) or not arg or "\x00" in arg:
+            raise ValueError(f"root command argument {arg!r} is not a plain string")
+    if command[0] not in ROOT_COMMAND_ALLOWLIST:
+        raise ValueError(
+            f"root command {command[0]!r} is not allowed; only "
+            f"{', '.join(ROOT_COMMAND_ALLOWLIST)} run in the root namespace"
+        )
+    return command
+
+
 def _default_command_runner(argv: Sequence[str], timeout_s: float) -> tuple[int, str, str]:
     proc = subprocess.run(
         list(argv),
@@ -764,6 +815,7 @@ class MininetBackend:
         self._owned_interfaces: tuple[str, ...] = ()
         self._host_processes: list[PopenManagedProcess] = []
         self._active = False
+        self.controller_env: dict[str, str] | None = None
 
     # -- discovery helpers ---------------------------------------------------
 
@@ -791,9 +843,19 @@ class MininetBackend:
         controller_port: int = DEFAULT_CONTROLLER_PORT,
         routing_policy: str = ROUTING_POLICY_CONVENTIONAL,
         decision_log_path: "str | os.PathLike[str] | None" = None,
+        policy_engine: "str | None" = None,
+        poll_log_path: "str | os.PathLike[str] | None" = None,
     ) -> None:
         if self._active:
             raise RuntimeError("MininetBackend already started; call stop() first")
+        # M6A.1: refuse a dynamic policy without its engine spec or decision
+        # log before anything is created (the controller would refuse too).
+        from mapleleaf.policy_loop import resolve_policy_configuration
+
+        resolve_policy_configuration(
+            routing_policy, decision_log=decision_log_path,
+            engine_spec=policy_engine, poll_log=poll_log_path,
+        )
         validate_plan_isolation(plan, controller_host)
         BaselineRuleEngine(plan)  # fail fast on an inconsistent plan
         if hasattr(os, "geteuid") and os.geteuid() != 0:
@@ -819,6 +881,8 @@ class MininetBackend:
                 controller_port,
                 routing_policy=routing_policy,
                 decision_log_path=decision_log_path,
+                policy_engine=policy_engine,
+                poll_log_path=poll_log_path,
             )
             self._start_mininet(plan, controller_host, controller_port)
         except BaseException:
@@ -835,6 +899,8 @@ class MininetBackend:
         *,
         routing_policy: str = ROUTING_POLICY_CONVENTIONAL,
         decision_log_path: "str | os.PathLike[str] | None" = None,
+        policy_engine: "str | None" = None,
+        poll_log_path: "str | os.PathLike[str] | None" = None,
     ) -> None:
         events_path.parent.mkdir(parents=True, exist_ok=True)
         ready_path.parent.mkdir(parents=True, exist_ok=True)
@@ -859,7 +925,14 @@ class MininetBackend:
             ready_path=ready_path,
             routing_policy=routing_policy,
             decision_log_path=decision_log_path,
+            policy_engine=policy_engine,
+            poll_log_path=poll_log_path,
         )
+        #: The MAPLELEAF_* configuration handed to the controller (the runner
+        #: checks its policy identity).
+        self.controller_env = {
+            key: value for key, value in env.items() if key.startswith("MAPLELEAF_")
+        }
         log_path = events_path.parent / "controller.log"
         self._controller_log = open(log_path, "ab")
         self.controller_process = subprocess.Popen(
@@ -1014,6 +1087,28 @@ class MininetBackend:
                 started_s=result.started_s,
                 ended_s=result.ended_s,
             )
+
+    def run_root_command(
+        self, argv: Sequence[str], *, timeout_s: float
+    ) -> HostCommandResult:
+        """Run ``tc`` or ``ip`` in the root namespace, where the switch
+        interfaces live (M6A.1, contract 3.2).
+
+        Any other program is refused with :class:`ValueError` before
+        anything runs.  The command goes through the injected
+        ``command_runner``; a timeout is reported as return code 124.
+        """
+        command = check_root_command(argv)
+        started = time.monotonic()
+        try:
+            rc, out, err = self._run(list(command), float(timeout_s))
+        except subprocess.TimeoutExpired:
+            rc, out, err = 124, "", f"[mapleleaf] timed out after {timeout_s}s\n"
+        return HostCommandResult(
+            host_id="root", command=command, returncode=int(rc),
+            stdout=_decode(out), stderr=_decode(err),
+            started_s=started, ended_s=time.monotonic(),
+        )
 
     def start_host_process(
         self,
