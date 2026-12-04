@@ -1,0 +1,49 @@
+{
+  "amendment_id": "mapleleaf-m4c-protocol-v1-amendment-1",
+  "amendment_status": "approved-2026-12-04",
+  "analysis_kind": "measured-operator-reported-summary",
+  "arms": {
+    "conventional": {
+      "recorded_congested_loss_pct": 31.7,
+      "recorded_route_changes": 0,
+      "runs": [
+        "m2b-run-001",
+        "m2b-run-002"
+      ],
+      "set": "calibration"
+    },
+    "reactive": {
+      "recorded_congested_loss_pct": 0.0,
+      "recorded_route_changes": 15,
+      "runs": [
+        "m3.2-run-006",
+        "m3.2-run-007"
+      ],
+      "set": "evaluation"
+    }
+  },
+  "confirmatory_eligibility": {
+    "eligible": false,
+    "reasons": [
+      "operator-reported summary values only: no raw per-trial recordings exist in this repository, so no M4C capture metric can be recomputed and no capture can be collected",
+      "these are separate single-policy recordings (conventional and reactive), not complete four-arm (seed, topology) M4C blocks",
+      "the recorded trials are historical (M4B) and are not protocol seeds 3001-3040",
+      "descriptive summary only (preliminary): no p-values, no significance claims"
+    ]
+  },
+  "interpretation_caveats": [
+    "loss is the congested-phase loss (the quantity the M4B discrepancy table reports); each value describes the policy's trials as a whole (a single trial or the mean of two is not stated)",
+    "these are operator-reported summary values, not raw traces: the raw recordings are on the operator's Ubuntu host and are not in this repository",
+    "run directories of the same names under /tmp/mdemo-study-artifacts are synthetic fixtures (execution_mode offline-dry-run, experiment_id m3.3-synthetic-fixture) and are NOT the source of these values"
+  ],
+  "label": "measured-operator-reported-summary",
+  "notes": [
+    "every value is quoted verbatim from adaptiveflow/validation.py RECORDED_M4B; the frozen module is the single source and it is never modified",
+    "the M4B fluid-model replay values in the same constant are simulated, are not repeated here, and never enter any measured summary"
+  ],
+  "protocol_id": "mapleleaf-m4c-protocol-v1",
+  "recorded_by": "operator, 2026-11-30 (as frozen in RECORDED_M4B)",
+  "recording_source": "adaptiveflow/validation.py",
+  "recording_source_sha256": "cc175df3a8d90813df26dbd7b0b98cf027469b684063af58264d210c74fc00d4",
+  "schema": "mapleleaf.m6a2-historical-recorded-summary-v1"
+}
