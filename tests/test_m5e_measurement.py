@@ -162,21 +162,32 @@ INTERFACES = (
 # ---------------------------------------------------------------------------
 
 
-def sequential_float_sum(values) -> float:
-    """Left-to-right IEEE-754 float sum, identical on every Python version.
+from mapleleaf.numeric import sequential_float_sum  # noqa: E402
 
-    The built-in ``sum`` is not: from Python 3.12 it adds floats with
-    compensated (Neumaier) summation, so it can return a different last bit
-    than the plain left-to-right sum of 3.11 and earlier.  The committed
-    fixture was defined with the plain sum (for example the congested
-    aggregate loss is 48.008323 / 4 = 12.00208075, whereas the compensated
-    sum gives 48.008323000000004 / 4 = 12.002080750000001), so the builder
-    spells that order out instead of depending on the interpreter.
+
+def neumaier_float_sum(values, start: float = 0.0) -> float:
+    """Reference Neumaier compensated float sum (CPython 3.12+ ``sum`` algorithm).
+
+    Starting in Python 3.12, built-in ``sum`` over floats accumulates using
+    Neumaier's improved Kahan-Babuska algorithm (one running sum plus one
+    compensation term), rather than plain left-to-right addition (Python <=
+    3.11) or Shewchuk's exact-rounded ``math.fsum``.  All three algorithms
+    can return different floats on the same input.
     """
-    total = 0.0
+    total = float(start)
+    compensation = 0.0
     for value in values:
-        total += float(value)
-    return total
+        item = float(value)
+        tentative = total + item
+        if math.isfinite(tentative):
+            if abs(total) >= abs(item):
+                compensation += (total - tentative) + item
+            else:
+                compensation += (item - tentative) + total
+        else:
+            compensation = 0.0
+        total = tentative
+    return total + compensation
 
 
 def _probe_rtt_ms(elapsed_s: float) -> float:
@@ -1012,11 +1023,19 @@ class ReadyCollectionTest(M5ETestCase):
     def test_committed_fixture_rebuild_does_not_depend_on_builtin_sum(self):
         """Regression: Python 3.12+ ``sum`` changed the fixture's last bit.
 
-        The rebuild is repeated with the built-in ``sum`` replaced by both
-        float-summation semantics -- plain left-to-right (Python <= 3.11)
-        and compensated (Python >= 3.12, modelled by ``math.fsum``) -- and
-        must stay byte-identical to the committed fixture under each, so
-        the result is the same whichever interpreter runs the suite.
+        The rebuild is repeated with built-in ``sum`` replaced by three
+        distinct float-summation semantics:
+
+        * ``plain`` -- left-to-right IEEE-754 binary64 addition (Python <= 3.11);
+        * ``neumaier`` -- Neumaier compensated summation with one compensation
+          term (the actual CPython 3.12+ built-in ``sum`` algorithm);
+        * ``fsum`` -- Shewchuk's exact-rounded ``math.fsum`` (a stricter
+          algorithm that is NOT the same as CPython 3.12+ ``sum`` and can
+          differ from both plain and Neumaier).
+
+        The rebuild must stay byte-identical to the committed fixture under all
+        three replacements, proving ``build_live_run`` does not depend on the
+        interpreter's built-in ``sum`` semantics.
         """
         import builtins
         from unittest import mock
@@ -1036,15 +1055,24 @@ class ReadyCollectionTest(M5ETestCase):
                 total = total + item
             return total
 
-        def compensated_sum(iterable, start=0):
+        def neumaier_sum(iterable, start=0):
+            items = list(iterable)
+            if not _floats_present(items, start):
+                return original_sum(items, start)
+            return neumaier_float_sum(items, start=float(start))
+
+        def fsum_sum(iterable, start=0):
             items = list(iterable)
             if not _floats_present(items, start):
                 return original_sum(items, start)
             return math.fsum([start, *items])
 
         expected = snapshot_tree(FIXTURE_RUN_DIR)
-        for name, replacement in (("plain", plain_sum),
-                                  ("compensated", compensated_sum)):
+        for name, replacement in (
+            ("plain", plain_sum),
+            ("neumaier", neumaier_sum),
+            ("fsum", fsum_sum),
+        ):
             with self.subTest(sum_semantics=name):
                 with mock.patch.object(builtins, "sum", replacement):
                     fresh = build_live_run(self.tmp / name)
@@ -1053,20 +1081,41 @@ class ReadyCollectionTest(M5ETestCase):
     def test_fixture_aggregate_loss_is_the_sequential_mean_of_flow_losses(self):
         """The committed congested aggregate is pinned to the plain sum.
 
-        The four congested flow losses are a case where the plain and the
-        compensated float sums differ in the last bit, so this pins which
-        one the fixture means and that the builder helper produces it.
+        The four congested flow losses are a case where plain left-to-right
+        addition differs in the last bit from both Neumaier (Python 3.12+
+        built-in ``sum``) and exact-rounded ``math.fsum``, so this pins which
+        value the fixture defines and that ``sequential_float_sum`` reproduces
+        it.
         """
         summary = json.loads(
             (FIXTURE_RUN_DIR / "summary.json").read_text(encoding="utf-8"))
         congested = summary["phases"]["congested"]
         losses = [flow["loss_pct"] for flow in congested["flows"]]
         self.assertEqual(losses, [12.003641, 12.000443, 12.002601, 12.001638])
-        self.assertNotEqual(math.fsum(losses), sequential_float_sum(losses))
-        self.assertEqual(sequential_float_sum(losses), 48.008323)
+        plain_total = sequential_float_sum(losses)
+        # Precondition (test-sensitivity guard, not an assertion about the
+        # fix): verify that these four fixture losses actually separate plain
+        # left-to-right summation from both Neumaier (Python 3.12+ built-in
+        # sum) and math.fsum.  If they ever coincided, the assertions below
+        # would no longer detect which summation algorithm the builder used.
+        self.assertNotEqual(
+            neumaier_float_sum(losses),
+            plain_total,
+            "Test-sensitivity precondition failed: congested fixture losses "
+            "no longer distinguish Neumaier (Python 3.12+ sum) from plain "
+            "left-to-right summation.",
+        )
+        self.assertNotEqual(
+            math.fsum(losses),
+            plain_total,
+            "Test-sensitivity precondition failed: congested fixture losses "
+            "no longer distinguish math.fsum from plain left-to-right "
+            "summation.",
+        )
+        self.assertEqual(plain_total, 48.008323)
         self.assertEqual(congested["aggregate"]["loss_pct"], 12.00208075)
         self.assertEqual(congested["aggregate"]["loss_pct"],
-                         sequential_float_sum(losses) / len(losses))
+                         plain_total / len(losses))
         for phase_id, phase in summary["phases"].items():
             with self.subTest(phase=phase_id):
                 flows = phase["flows"]
@@ -1079,7 +1128,33 @@ class ReadyCollectionTest(M5ETestCase):
 
     def test_sequential_float_sum_is_left_to_right(self):
         self.assertEqual(sequential_float_sum([]), 0.0)
-        self.assertEqual(sequential_float_sum([1e16, 1.0, -1e16]), 0.0)
+        # Precondition (test-sensitivity guard, not an assertion about the
+        # fix): in IEEE-754 binary64, ulp(1e16) == 2.0, so [1e16, 1.0, -1e16]
+        # yields 1.0 under both Neumaier and math.fsum but 0.0 under plain
+        # left-to-right addition.  Checking the witness against both
+        # compensated/exact algorithms confirms this input distinguishes
+        # sequential_float_sum from them.
+        cancellation_witness = [1e16, 1.0, -1e16]
+        self.assertEqual(
+            neumaier_float_sum(cancellation_witness),
+            1.0,
+            "Test-sensitivity precondition failed: Neumaier summation must "
+            "return 1.0 on [1e16, 1.0, -1e16] so the 0.0 assertion below "
+            "distinguishes plain left-to-right order from Python 3.12+ sum.",
+        )
+        self.assertEqual(
+            math.fsum(cancellation_witness),
+            1.0,
+            "Test-sensitivity precondition failed: math.fsum must return 1.0 "
+            "on [1e16, 1.0, -1e16] so the 0.0 assertion below distinguishes "
+            "plain left-to-right order from exact-rounded summation.",
+        )
+        self.assertEqual(
+            sequential_float_sum(cancellation_witness),
+            0.0,
+            "sequential_float_sum must accumulate strictly left-to-right "
+            "(absorbing 1.0 into 1e16 before subtracting 1e16).",
+        )
         self.assertEqual(sequential_float_sum([1e16, -1e16, 1.0]), 1.0)
         self.assertEqual(sequential_float_sum(iter([1, 2, 3])), 6.0)
         self.assertIsInstance(sequential_float_sum([1, 2]), float)

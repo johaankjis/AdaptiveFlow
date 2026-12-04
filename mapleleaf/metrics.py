@@ -34,6 +34,7 @@ from mapleleaf.emulation_contracts import (
     LinkCounterSample,
     SUMMARY_SCHEMA_NAME,
 )
+from mapleleaf.numeric import sequential_float_sum
 
 __all__ = [
     "MetricsParseError",
@@ -248,7 +249,7 @@ def _percentile(values: Sequence[float], percent: float) -> float | None:
 def _rtt_stats(samples: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     rtts = [float(s["rtt_ms"]) for s in samples]
     count = len(rtts)
-    average = sum(rtts) / count if count else None
+    average = sequential_float_sum(rtts) / count if count else None
     return {
         "sample_count": count,
         "rtt_min_ms": min(rtts) if rtts else None,
