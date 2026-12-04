@@ -62,8 +62,10 @@ def _brute_force_wilcoxon(
 
 class GovernanceAndMetadataTest(unittest.TestCase):
     def test_constants_preserve_frozen_m4c_and_label_draft_non_activated(self):
-        self.assertEqual(aa.ANALYSIS_KIND, "synthetic-offline-draft")
-        self.assertEqual(aa.AMENDMENT_STATUS, "draft-pending-approval-not-activated")
+        # M5E: Johaan approved Amendment 1 on 2026-12-04; the analysis
+        # helpers still operate on synthetic offline inputs only.
+        self.assertEqual(aa.ANALYSIS_KIND, "synthetic-offline")
+        self.assertEqual(aa.AMENDMENT_STATUS, "approved-2026-12-04")
         self.assertEqual(aa.PROTOCOL_ID, m4c.PROTOCOL["protocol_id"])
         self.assertEqual(aa.TOPOLOGIES, tuple(m4c.PROTOCOL["topologies"]))
         self.assertEqual(aa.PRIMARY_SEEDS, tuple(range(3001, 3021)))
@@ -90,9 +92,12 @@ class GovernanceAndMetadataTest(unittest.TestCase):
             },
         )
 
-    def test_amendment_doc_is_explicitly_pending_and_reserve_companion_not_created(self):
+    def test_amendment_doc_records_approval_and_frozen_reserve_companion(self):
+        # M5D asserted the pre-approval state; M5E records the approval and
+        # freezes the reserve-seed companion beside the unchanged original.
         text = AMENDMENT_DOC.read_text(encoding="utf-8")
-        self.assertIn("PENDING JOHAAN APPROVAL; NOT ACTIVATED", text)
+        self.assertIn("APPROVED (Johaan, 2026-12-04)", text)
+        self.assertNotIn("PENDING JOHAAN APPROVAL; NOT ACTIVATED", text)
         self.assertIn("mapleleaf-m4c-protocol-v1-amendment-1", text)
         self.assertIn("docs/m5c-protocol-decisions.md", text)
         self.assertIn("ddof=1", text)
@@ -100,9 +105,10 @@ class GovernanceAndMetadataTest(unittest.TestCase):
         self.assertIn("0.842", text)
         self.assertIn("3021", text)
         self.assertIn("3040", text)
-        # No reserve prediction companion created prior to approval.
         protocol_files = sorted(p.name for p in (REPO / "protocol" / "m4c").iterdir())
-        self.assertEqual(protocol_files, ["diamond-balanced-v1.json", "predictions.json"])
+        self.assertEqual(protocol_files, ["diamond-balanced-v1.json",
+                                          "predictions-reserve-3021-3040.json",
+                                          "predictions.json"])
 
     def test_workload_rate_prose_correction_matches_generator(self):
         pilot = [

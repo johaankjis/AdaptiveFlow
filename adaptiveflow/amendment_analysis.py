@@ -62,9 +62,9 @@ __all__ = [
     "score_s5_predictions",
 ]
 
-ANALYSIS_KIND = "synthetic-offline-draft"
+ANALYSIS_KIND = "synthetic-offline"
 AMENDMENT_ID = "mapleleaf-m4c-protocol-v1-amendment-1"
-AMENDMENT_STATUS = "draft-pending-approval-not-activated"
+AMENDMENT_STATUS = "approved-2026-12-04"
 PROTOCOL_ID: str = PROTOCOL["protocol_id"]
 
 TOPOLOGIES: tuple[str, ...] = tuple(PROTOCOL["topologies"])
@@ -439,10 +439,9 @@ def _exact_signed_rank_fractions(
     # If we compute DP up to min_target, we get the smaller tail directly; if
     # we need both tails (e.g. w_plus2 > total_r2 // 2), we only need DP up to
     # total_r2 - w_plus2 = w_minus2 for p_right, and P(W+ <= w_plus2) =
-    # 1 - P(W+ <= w_minus2 - 1)!
-    # Wait: verify that!
+    # 1 - P(W+ <= w_minus2 - 1), because
     # P(W+ <= w_plus2) = 1 - P(W+ >= w_plus2 + 1) = 1 - P(W- <= w_minus2 - 1)
-    #                  = 1 - P(W+ <= w_minus2 - 1) by symmetry!
+    #                  = 1 - P(W+ <= w_minus2 - 1) by symmetry.
     half_cap = min(w_plus2, w_minus2)
     dp = [0] * (half_cap + 1)
     dp[0] = 1
