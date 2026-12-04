@@ -44,7 +44,7 @@ with the frozen generator and must match byte for byte.
 | Directional counters with poll intervals and gap diagnostics | Partly done: the engine computes rates from actual snapshot intervals and rejects missing or regressing counters; the live poller is not written |
 | Shared clock anchor for receiver, probe and controller | Format defined (`capture/clock_anchor.json`) and validated; not yet written by the runner |
 | Receiver per-flow counts and reordering denominator | Parser and validation done; iperf3 must be confirmed to emit `out_of_order` on Ubuntu |
-| HTB/netem configuration and queue occupancy | Parser for real `tc -s qdisc` / `tc class` text done; sampling during a trial is not written |
+| HTB/netem configuration and queue occupancy | Text parser written; sampling during a trial is not written. M5F correction: the text parser did not handle rounded `Kb`/`Mb` backlog and could let class statistics overwrite it; M5F adds exact JSON snapshots, see [M5F](m5f-operator-validation.md) |
 | Rule application aligned with packet evidence | Transition reconstruction done from controller events, decisions and probes |
 | Amendment, cooldown and reserve seeds | **Done** |
 | Original Ubuntu manifests of runs 006 and 007 | Still to be audited on Ubuntu |
