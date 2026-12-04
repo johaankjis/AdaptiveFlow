@@ -798,6 +798,11 @@ def run_experiment(
     }
 
     # M3.1: distinguish configured policy from observed execution.
+    # M5D: the configured routing policy is the single identity written to the
+    # summary, the execution record and the manifest.  ``route_plan.json`` is
+    # the static initial-forwarding plan (always built by the shortest-path
+    # planner); it stays fingerprinted provenance, never the policy identity.
+    configured_policy_id = _configured_policy_id(routing_policy, plan)
     decision_summary = None
     if routing_policy == ROUTING_POLICY_REACTIVE:
         decision_summary = _summarize_decision_log(decision_log_file)
@@ -822,11 +827,7 @@ def run_experiment(
         topology_id=topology.topology_id,
         workload_id=workload["workload_id"],
         seed=seed,
-        policy_id=(
-            ROUTING_POLICY_REACTIVE
-            if routing_policy == ROUTING_POLICY_REACTIVE
-            else plan.policy_id
-        ),
+        policy_id=configured_policy_id,
         policy_version=plan.policy_version,
         expected_route=expected_route,
         bottleneck_link_id=bottleneck_link_id,
@@ -862,7 +863,7 @@ def run_experiment(
         topology_path=topology_path,
         workload=workload,
         workload_path=workload_path,
-        policy_id=plan.policy_id,
+        policy_id=configured_policy_id,
         policy_version=plan.policy_version,
         observed_route_changes=policy_execution["route_change_count"],
         execution_verified=policy_execution["execution_verified"],
@@ -870,8 +871,10 @@ def run_experiment(
         tools=probe_tool_versions(tools),
         config_paths=(route_plan_path,),
         artifact_paths=artifact_paths,
+        notes=_route_plan_note(plan),
     )
     validate_manifest(manifest)
+    _check_policy_identity(summary, policy_execution, manifest)
     (output_dir / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
@@ -899,6 +902,46 @@ def _summarize_decision_log(decision_log_file: Path):
 
     records = decision_log.read_decision_log(decision_log_file)
     return decision_log.summarize_decisions(records) if records else None
+
+
+def _configured_policy_id(routing_policy: str, plan: RoutePlan) -> str:
+    """The configured routing policy is the run's policy identity.
+
+    The static route plan is always built by the shortest-path planner, so its
+    ``policy_id`` names the initial forwarding plan.  A conventional trial's
+    plan must agree with the configured policy; a reactive trial starts from
+    that same static plan and is identified by its configured policy.
+    """
+    if routing_policy == ROUTING_POLICY_CONVENTIONAL and plan.policy_id != routing_policy:
+        raise ValueError(
+            f"route plan policy {plan.policy_id!r} does not match the configured "
+            f"conventional policy {routing_policy!r}"
+        )
+    return routing_policy
+
+
+def _route_plan_note(plan: RoutePlan) -> str:
+    return (
+        "route_plan.json is static initial-forwarding provenance built by "
+        f"{plan.policy_id!r} version {plan.policy_version}; policy.policy_id is "
+        "the configured routing policy"
+    )
+
+
+def _check_policy_identity(
+    summary: Mapping[str, Any], policy_execution: Mapping[str, Any],
+    manifest: Mapping[str, Any],
+) -> None:
+    """Summary, execution record and manifest must name one policy."""
+    identities = {
+        "summary.policy_id": summary["policy_id"],
+        "policy_execution.configured_policy": policy_execution["configured_policy"],
+        "manifest.policy.policy_id": manifest["policy"]["policy_id"],
+    }
+    if len(set(identities.values())) != 1:
+        raise RuntimeError(f"policy identity disagrees across run records: {identities}")
+    if manifest["policy"]["policy_version"] != summary["policy_version"]:
+        raise RuntimeError("policy_version disagrees between summary and manifest")
 
 
 def _policy_execution_verified(
