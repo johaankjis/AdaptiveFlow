@@ -1,0 +1,22 @@
+{
+  "layout_version": "m6a1",
+  "nominal_controller_poll_interval_s": 0.5,
+  "planned_interfaces": [
+    "s1-eth1",
+    "s4-eth1",
+    "s1-eth2",
+    "s2-eth1",
+    "s1-eth3",
+    "s3-eth1",
+    "s2-eth2",
+    "s4-eth2",
+    "s3-eth2",
+    "s4-eth3"
+  ],
+  "qdisc_sample_interval_s": 2.0,
+  "queue_ids": [
+    "s2-s4-egress",
+    "s3-s4-egress"
+  ],
+  "schema": "mapleleaf.capture-plan-v1"
+}

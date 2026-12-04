@@ -83,6 +83,18 @@ unavailable historically::
     |   |                                (dynamic policies only; the static
     |   |                                conventional planner makes no
     |   |                                decisions and writes no log)
+    |-- controller_polls.jsonl       M6A.1: one
+    |   |                                mapleleaf.controller-poll-v1 record
+    |   |                                per controller poll of a DYNAMIC arm
+    |   |                                (nominal 0.5 s; conventional arms
+    |   |                                write no poll log)
+    |-- iperf3_server_<phase>_<flow>.json
+    |   |                            M6A.1: the iperf3 SERVER (receiver)
+    |   |                                JSON -- the source of received
+    |   |                                packets and out_of_order; the file
+    |   |                                iperf3_<phase>_<flow>.json is then
+    |   |                                the CLIENT (sender) report, used
+    |   |                                only as a cross-check
     |   `-- link_counters.jsonl          LinkCounterSample JSONL (the
     |                                    shared format the framework's live
     |                                    engine also consumes; unchanged)
@@ -253,6 +265,7 @@ from .measurement_evidence import (
     CAPTURE_KIND,
     MEASURED_KIND,
     SCHEMA_NAME_V2 as CAPTURE_SCHEMA_NAME_V2,
+    SCHEMA_NAME_V3 as CAPTURE_SCHEMA_NAME_V3,
     SOURCE_EXECUTION_MODE_LIVE,
     validate_capture,
 )
@@ -272,10 +285,14 @@ __all__ = [
     "collect_capture",
     "parse_capture_plan",
     "parse_clock_anchor",
+    "parse_client_counts",
+    "parse_controller_poll_log",
+    "parse_environment_snapshot",
     "parse_fixture_marker",
     "parse_qdisc_json_snapshots",
     "parse_qdisc_snapshots",
     "parse_receiver_counts",
+    "parse_receiver_flow_metrics",
 ]
 
 # --- Raw file locations ------------------------------------------------------
@@ -303,6 +320,27 @@ _QDISC_TEMPLATE = "capture/qdisc_{queue_id}.log"
 #: captured from ``tc -s -j qdisc show dev <if>`` JSON instead.  The
 #: collector prefers this file per queue and falls back to the text file.
 _QDISC_JSON_TEMPLATE = "capture/qdisc_{queue_id}.json"
+#: M6A.1 additions: receiver-side iperf3 server JSON (the source of
+#: received packets and out_of_order), the controller poll log, the
+#: environment snapshots and the receiver flow-metric evidence.
+_SERVER_RECEIVER_TEMPLATE = "raw/iperf3_server_{phase_id}_{flow_id}.json"
+_POLL_LOG_REL = "raw/controller_polls.jsonl"
+_ENVIRONMENT_TEMPLATE = "capture/environment_{stage}.json"
+CONTROLLER_POLL_SCHEMA = "mapleleaf.controller-poll-v1"
+ENVIRONMENT_SNAPSHOT_SCHEMA = "mapleleaf.environment-snapshot-v1"
+#: The capture-plan layout version that turns the M6A.1 evidence classes
+#: on.  A legacy plan (no ``layout_version`` key) keeps the M5E/M5F
+#: behaviour byte-for-byte: the new evidence classes are checked only for
+#: a plan that declares this layout.
+M6A1_LAYOUT = "m6a1"
+#: A poll interval above this factor times the nominal interval blocks
+#: readiness (telemetry and controller polls alike).
+POLL_GAP_FACTOR = 1.5
+#: Documented receiver-vs-client disagreement rule: the loss percentage
+#: derived from the client's sent count and the receiver's received count
+#: must agree with the receiver's own ``lost_percent`` within this many
+#: percentage points.
+LOSS_CROSSCHECK_TOLERANCE_PCT = 0.5
 
 #: Schema of the readiness report returned by :func:`collect_capture`.
 COLLECTION_REPORT_SCHEMA = "mapleleaf.m5e-collection-readiness-v1"
@@ -317,6 +355,11 @@ MONOTONIC_SCALE_LIMIT_S = 1_000_000_000.0
 CLOCK_OFFSET_TOLERANCE_S = 0.1
 
 _EPS = 1e-9
+
+#: Tolerance for the summary-aggregate cross-checks (the runner computes
+#: the same sums from the same receiver numbers; 1e-9 is far above any
+#: legitimate float noise and far below any real disagreement).
+_ISCLOSE_TOLERANCES = {"rel_tol": 1e-9, "abs_tol": 1e-9}
 
 #: Errors reading or parsing one raw artifact (mirrors the audit's checks).
 _READ_ERRORS = (OSError, ValueError, TypeError, KeyError, IndexError, OverflowError)
@@ -387,17 +430,26 @@ def parse_clock_anchor(source: Any) -> dict[str, Any]:
 def parse_capture_plan(source: Any) -> dict[str, Any]:
     """Parse ``capture/capture_plan.json`` (path or mapping).
 
-    Exactly the keys ``schema``, ``queue_ids`` (non-empty list of unique
-    non-empty strings) and ``qdisc_sample_interval_s`` (finite, > 0), with
-    the schema const ``mapleleaf.capture-plan-v1``.
+    The legacy shape has exactly the keys ``schema``, ``queue_ids``
+    (non-empty list of unique non-empty strings) and
+    ``qdisc_sample_interval_s`` (finite, > 0), with the schema const
+    ``mapleleaf.capture-plan-v1``.  The M6A.1 layout adds exactly the
+    optional keys ``layout_version`` (const ``m6a1`` when present),
+    ``planned_interfaces`` (unique non-empty interface names, required
+    with the layout) and ``nominal_controller_poll_interval_s``
+    (finite > 0, required with the layout).  A legacy plan (none of the
+    additive keys) parses exactly as before and keeps the legacy
+    behaviour everywhere downstream.
     """
     document = _load_json_document(source, "capture plan")
-    expected = {"schema", "queue_ids", "qdisc_sample_interval_s"}
-    missing = sorted(expected - set(document))
+    core = {"schema", "queue_ids", "qdisc_sample_interval_s"}
+    additive = ("layout_version", "planned_interfaces", "nominal_controller_poll_interval_s")
+    expected = core | set(additive)
+    missing = sorted(core - set(document))
     unknown = sorted(set(document) - expected)
     if missing or unknown:
         raise ValueError(
-            f"capture plan must have exactly the keys {sorted(expected)}; "
+            f"capture plan must have the keys {sorted(expected)}; "
             f"missing: {missing}, unexpected: {unknown}"
         )
     if document["schema"] != CAPTURE_PLAN_SCHEMA:
@@ -422,7 +474,43 @@ def parse_capture_plan(source: Any) -> dict[str, Any]:
     )
     if interval <= 0.0:
         raise ValueError(f"capture plan qdisc_sample_interval_s must be > 0, got {interval}")
-    return {"queue_ids": list(queue_ids), "qdisc_sample_interval_s": interval}
+    plan = {"queue_ids": list(queue_ids), "qdisc_sample_interval_s": interval}
+    layout = document.get("layout_version")
+    if layout is None:
+        return plan
+    if layout != M6A1_LAYOUT:
+        raise ValueError(
+            f"capture plan layout_version must be {M6A1_LAYOUT!r} when "
+            f"present, got {layout!r}; unknown layouts are unsupported and "
+            f"never silently accepted"
+        )
+    interfaces = document.get("planned_interfaces")
+    if not isinstance(interfaces, list) or not interfaces:
+        raise ValueError(
+            "an m6a1 capture plan must declare a non-empty planned_interfaces list"
+        )
+    planned: set[str] = set()
+    for position, interface in enumerate(interfaces):
+        if not isinstance(interface, str) or not interface:
+            raise ValueError(
+                f"capture plan planned_interfaces[{position}] must be a non-empty string"
+            )
+        if interface in planned:
+            raise ValueError(f"capture plan planned_interfaces contains duplicate {interface!r}")
+        planned.add(interface)
+    nominal = _require_finite_number(
+        document["nominal_controller_poll_interval_s"],
+        "capture plan nominal_controller_poll_interval_s",
+        minimum=0.0,
+    )
+    if nominal <= 0.0:
+        raise ValueError(
+            f"capture plan nominal_controller_poll_interval_s must be > 0, got {nominal}"
+        )
+    plan["layout_version"] = M6A1_LAYOUT
+    plan["planned_interfaces"] = list(interfaces)
+    plan["nominal_controller_poll_interval_s"] = nominal
+    return plan
 
 
 def parse_fixture_marker(source: Any) -> dict[str, Any]:
@@ -502,6 +590,160 @@ def parse_receiver_counts(source: Any) -> dict[str, int]:
         "out-of-order count must be persisted)",
     )
     return {"received_packets": received, "out_of_order_packets": out_of_order}
+
+
+def parse_receiver_flow_metrics(source: Any) -> dict[str, Any]:
+    """Parse one iperf3 receiver (server) JSON into per-flow evidence.
+
+    Extends :func:`parse_receiver_counts` with the flow's receiver-side
+    goodput and loss evidence: ``bytes`` and ``seconds`` give the
+    receiver goodput in bit/s, and ``lost_percent`` is iperf3's own
+    receiver loss percentage.  Returned keys: ``received_packets``,
+    ``out_of_order_packets``, ``received_bytes``, ``duration_s``,
+    ``goodput_bps`` and ``loss_pct``.
+    """
+    document = _load_json_document(source, "iperf3 receiver report")
+    receiver = _receiver_block(document)
+    counts = parse_receiver_counts(document)
+    seconds = _require_finite_number(
+        receiver.get("seconds"), "receiver report end.sum_received.seconds"
+    )
+    if seconds <= 0.0:
+        raise ValueError("receiver report end.sum_received.seconds must be > 0")
+    received_bytes = _require_count(
+        receiver.get("bytes"), "receiver report end.sum_received.bytes"
+    )
+    loss_pct = receiver.get("lost_percent")
+    if isinstance(loss_pct, bool) or not isinstance(loss_pct, (int, float)):
+        raise ValueError(
+            "receiver report end.sum_received.lost_percent must be a number"
+        )
+    if not math.isfinite(float(loss_pct)) or not 0.0 <= float(loss_pct) <= 100.0:
+        raise ValueError(
+            f"receiver report end.sum_received.lost_percent must be within "
+            f"[0, 100], got {loss_pct!r}"
+        )
+    return {
+        **counts,
+        "received_bytes": received_bytes,
+        "duration_s": seconds,
+        "goodput_bps": (received_bytes * 8) / seconds,
+        "loss_pct": float(loss_pct),
+    }
+
+
+def parse_client_counts(source: Any) -> dict[str, int]:
+    """Parse one iperf3 client (sender-side) JSON report into its sent count.
+
+    The client report's ``end.sum_sent.packets`` is the number of datagrams
+    the client SENT; it cross-checks the receiver report (the receiver is
+    the source of received packets and ``out_of_order``, never the
+    client).  Returns ``{"sent_packets": int}``.
+    """
+    document = _load_json_document(source, "iperf3 client report")
+    end = document.get("end")
+    if not isinstance(end, dict):
+        raise ValueError("client report has no 'end' object")
+    sender = end.get("sum_sent")
+    if not isinstance(sender, dict):
+        raise ValueError(
+            "client report has no end.sum_sent object (the sender-side sum)"
+        )
+    sent = _require_count(
+        sender.get("packets"), "client report end.sum_sent.packets (datagrams sent)"
+    )
+    return {"sent_packets": sent}
+
+
+def parse_controller_poll_log(path: str | Path) -> list[dict[str, Any]]:
+    """Parse ``raw/controller_polls.jsonl`` (one poll record per line).
+
+    Each record is exactly ``{"schema": "mapleleaf.controller-poll-v1",
+    "policy_id", "poll_index", "monotonic_s", "timestamp_s", "interval_s",
+    "nominal_interval_s", "interfaces_read", "status"}`` with ``status``
+    one of ``warm-up``/``decided``/``error`` and ``interval_s`` null on
+    the first poll.
+    """
+    text = Path(path).read_text(encoding="utf-8")
+    records: list[dict[str, Any]] = []
+    for position, line in enumerate(text.splitlines()):
+        if not line.strip():
+            continue
+        record = json.loads(line)
+        if not isinstance(record, dict):
+            raise ValueError(f"poll log line {position} is not a JSON object")
+        expected = {
+            "schema",
+            "policy_id",
+            "poll_index",
+            "monotonic_s",
+            "timestamp_s",
+            "interval_s",
+            "nominal_interval_s",
+            "interfaces_read",
+            "status",
+        }
+        missing = sorted(expected - set(record))
+        unknown = sorted(set(record) - expected)
+        if missing or unknown:
+            raise ValueError(
+                f"poll log line {position} must have exactly the keys "
+                f"{sorted(expected)}; missing: {missing}, unexpected: {unknown}"
+            )
+        if record["schema"] != CONTROLLER_POLL_SCHEMA:
+            raise ValueError(
+                f"poll log line {position}: schema must be {CONTROLLER_POLL_SCHEMA!r}"
+            )
+        if not isinstance(record["policy_id"], str) or not record["policy_id"]:
+            raise ValueError(f"poll log line {position}: policy_id must be a non-empty string")
+        for key in ("poll_index", "interfaces_read"):
+            value = record[key]
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"poll log line {position}: {key} must be an integer >= 0")
+        for key in ("monotonic_s", "timestamp_s", "nominal_interval_s"):
+            _require_finite_number(record[key], f"poll log line {position}: {key}")
+        if record["monotonic_s"] < 0:
+            raise ValueError(f"poll log line {position}: monotonic_s must be >= 0")
+        if record["nominal_interval_s"] <= 0:
+            raise ValueError(f"poll log line {position}: nominal_interval_s must be > 0")
+        interval = record["interval_s"]
+        if interval is not None:
+            _require_finite_number(interval, f"poll log line {position}: interval_s")
+            if interval <= 0:
+                raise ValueError(f"poll log line {position}: interval_s must be > 0")
+        if record["status"] not in ("warm-up", "decided", "error"):
+            raise ValueError(
+                f"poll log line {position}: status must be one of "
+                f"('warm-up', 'decided', 'error'), got {record['status']!r}"
+            )
+        records.append(record)
+    if not records:
+        raise ValueError("no poll records")
+    return records
+
+
+def parse_environment_snapshot(source: Any, *, stage: str) -> dict[str, Any]:
+    """Parse one ``capture/environment_<stage>.json`` snapshot.
+
+    Exactly the constraints the collector relies on: a JSON object with
+    the schema const ``mapleleaf.environment-snapshot-v1`` and a
+    ``stage`` matching the file it was read from.  All other fields are
+    environment evidence and are preserved as read.
+    """
+    document = _load_json_document(source, "environment snapshot")
+    for key in ("schema", "stage"):
+        if key not in document:
+            raise ValueError(f"environment snapshot is missing the {key!r} key")
+    if document["schema"] != ENVIRONMENT_SNAPSHOT_SCHEMA:
+        raise ValueError(
+            f"environment snapshot schema must be {ENVIRONMENT_SNAPSHOT_SCHEMA!r}, "
+            f"got {document['schema']!r}"
+        )
+    if document["stage"] != stage:
+        raise ValueError(
+            f"environment snapshot stage must be {stage!r}, got {document['stage']!r}"
+        )
+    return document
 
 
 _MONO_STAMP = re.compile(r"^#\s*mono\s+(\d+(?:\.\d+)?)\s*$")
@@ -1012,6 +1254,306 @@ def _check_clock_offsets(
             break
 
 
+# ---------------------------------------------------------------------------
+# M6A.1 evidence classes (layout "m6a1")
+# ---------------------------------------------------------------------------
+
+
+def _check_link_counter_telemetry(
+    samples: list[Any],
+    planned_interfaces: list[str],
+    nominal_interval_s: float,
+    trial_duration_s: float,
+    reasons: list[str],
+) -> None:
+    """Directional access-port telemetry checks (contract 3.3).
+
+    Requires ``rx_bytes``/``tx_bytes`` for every planned interface on
+    every poll, reports the actual poll intervals (a gap above 1.5x the
+    nominal interval blocks) and blocks on any counter reset or
+    regression.
+    """
+    by_interface: dict[str, list[Any]] = {name: [] for name in planned_interfaces}
+    poll_times: dict[float, set[str]] = {}
+    for sample in samples:
+        if sample.interface_name in by_interface:
+            by_interface[sample.interface_name].append(sample)
+        poll_times.setdefault(sample.elapsed_s, set()).add(sample.interface_name)
+    for interface in planned_interfaces:
+        if not by_interface[interface]:
+            reasons.append(
+                f"missing: raw/link_counters.jsonl - no directional telemetry "
+                f"for planned interface {interface!r} (rx_bytes and tx_bytes "
+                f"are required on every poll)"
+            )
+    ordered_times = sorted(poll_times)
+    if len(ordered_times) >= 2:
+        for earlier, later in zip(ordered_times, ordered_times[1:]):
+            gap = later - earlier
+            if gap > POLL_GAP_FACTOR * nominal_interval_s:
+                reasons.append(
+                    f"invalid: raw/link_counters.jsonl - poll gap {gap}s "
+                    f"exceeds {POLL_GAP_FACTOR}x the nominal interval "
+                    f"{nominal_interval_s}s"
+                )
+                break
+    if ordered_times:
+        first, last = ordered_times[0], ordered_times[-1]
+        if first > nominal_interval_s + _EPS:
+            reasons.append(
+                f"incomplete: raw/link_counters.jsonl - first counter poll is "
+                f"at {first}s, later than one nominal interval {nominal_interval_s}s "
+                f"from the anchor"
+            )
+        if last < trial_duration_s - POLL_GAP_FACTOR * nominal_interval_s - _EPS:
+            reasons.append(
+                f"incomplete: raw/link_counters.jsonl - last counter poll is "
+                f"at {last}s, the trial ran {trial_duration_s}s; coverage of "
+                f"the trial is incomplete"
+            )
+    for poll_time, present in sorted(poll_times.items()):
+        missing = [name for name in planned_interfaces if name not in present]
+        if missing:
+            reasons.append(
+                f"incomplete: raw/link_counters.jsonl - poll at {poll_time}s is "
+                f"missing directional counters for planned interface(s) {missing}"
+            )
+    for interface, interface_samples in sorted(by_interface.items()):
+        if not interface_samples:
+            continue
+        interface_samples.sort(key=lambda s: s.elapsed_s)
+        for key in ("tx_bytes", "rx_bytes", "tx_packets", "rx_packets"):
+            previous = None
+            for sample in interface_samples:
+                value = getattr(sample, key)
+                if previous is not None and value < previous:
+                    reasons.append(
+                        f"inconsistent: raw/link_counters.jsonl - interface "
+                        f"{interface!r} {key} regressed from {previous} to "
+                        f"{value} at {sample.elapsed_s}s; a counter reset or "
+                        f"regression blocks readiness"
+                    )
+                    break
+                previous = value
+
+
+def _check_controller_poll_log(
+    records: list[dict[str, Any]],
+    *,
+    expected_policy_id: str | None,
+    planned_interface_count: int,
+    trial_duration_s: float,
+    anchor: dict[str, Any],
+    nominal_fallback_s: float,
+    reasons: list[str],
+) -> dict[str, Any]:
+    """Validate ``raw/controller_polls.jsonl`` and summarise the poll loop."""
+    summary = {
+        "poll_count": len(records),
+        "nominal_interval_s": records[0]["nominal_interval_s"],
+        "error_polls": sum(1 for r in records if r["status"] == "error"),
+        "max_interval_s": None,
+        "mean_interval_s": None,
+        "span": [
+            records[0]["monotonic_s"] - anchor["monotonic_s"],
+            records[-1]["monotonic_s"] - anchor["monotonic_s"],
+        ],
+    }
+    for position, record in enumerate(records):
+        if record["status"] == "error":
+            reasons.append(
+                f"invalid: {_POLL_LOG_REL} - poll {record['poll_index']} has "
+                f"status 'error'; an error poll blocks readiness"
+            )
+            break
+    for record in records:
+        if expected_policy_id is not None and record["policy_id"] != expected_policy_id:
+            reasons.append(
+                f"inconsistent: {_POLL_LOG_REL} - poll {record['poll_index']} "
+                f"names policy {record['policy_id']!r}, expected "
+                f"{expected_policy_id!r}"
+            )
+            break
+    monotonics = [r["monotonic_s"] for r in records]
+    if any(later <= earlier for earlier, later in zip(monotonics, monotonics[1:])):
+        reasons.append(
+            f"invalid: {_POLL_LOG_REL} - monotonic timestamps are not strictly "
+            f"increasing"
+        )
+    indices = [r["poll_index"] for r in records]
+    if any(later <= earlier for earlier, later in zip(indices, indices[1:])):
+        reasons.append(
+            f"invalid: {_POLL_LOG_REL} - poll_index values are not strictly "
+            f"increasing"
+        )
+    if records[0]["interval_s"] is not None:
+        reasons.append(
+            f"invalid: {_POLL_LOG_REL} - the first poll's interval_s must be "
+            f"null, got {records[0]['interval_s']!r}"
+        )
+    intervals = [r["interval_s"] for r in records[1:]]
+    derived = [
+        later - earlier for earlier, later in zip(monotonics, monotonics[1:])
+    ]
+    for recorded, actual in zip(intervals, derived):
+        if recorded is None or abs(recorded - actual) > _EPS:
+            reasons.append(
+                f"inconsistent: {_POLL_LOG_REL} - recorded interval_s "
+                f"{recorded!r} disagrees with the monotonic clock difference "
+                f"{actual!r}"
+            )
+            break
+    summary["max_interval_s"] = max(intervals) if intervals else None
+    summary["mean_interval_s"] = (
+        sequential_float_sum(intervals) / len(intervals) if intervals else None
+    )
+    nominal = summary["nominal_interval_s"]
+    for interval in intervals:
+        if interval > POLL_GAP_FACTOR * nominal:
+            reasons.append(
+                f"invalid: {_POLL_LOG_REL} - poll gap {interval}s exceeds "
+                f"{POLL_GAP_FACTOR}x the nominal interval {nominal}s"
+            )
+            break
+    for record in records:
+        if record["interfaces_read"] != planned_interface_count:
+            reasons.append(
+                f"inconsistent: {_POLL_LOG_REL} - poll {record['poll_index']} "
+                f"read {record['interfaces_read']} interfaces, expected the "
+                f"{planned_interface_count} planned interfaces"
+            )
+            break
+    first_relative = records[0]["monotonic_s"] - anchor["monotonic_s"]
+    last_relative = records[-1]["monotonic_s"] - anchor["monotonic_s"]
+    if last_relative < trial_duration_s - POLL_GAP_FACTOR * nominal:
+        reasons.append(
+            f"incomplete: {_POLL_LOG_REL} - the last poll is at "
+            f"{last_relative}s elapsed, before the trial end "
+            f"{trial_duration_s}s; poll coverage is incomplete"
+        )
+    if first_relative > 2.0 * nominal:
+        reasons.append(
+            f"incomplete: {_POLL_LOG_REL} - the first poll is at "
+            f"{first_relative}s elapsed, later than two nominal intervals"
+        )
+    _check_clock_offsets(
+        [(r["timestamp_s"], r["monotonic_s"]) for r in records], anchor, _POLL_LOG_REL, reasons
+    )
+    return summary
+
+def _first_switch_phase(
+    switch_decisions: list[dict[str, Any]],
+    anchor: dict[str, Any],
+    phases: list[dict[str, Any]],
+) -> str:
+    """Amendment 6.5: the phase of the first route switch, or 'none'."""
+    if not switch_decisions:
+        return "none"
+    relative_s = switch_decisions[0]["monotonic_s"] - anchor["monotonic_s"]
+    for phase in phases:
+        if phase["start_s"] <= relative_s < phase["end_s"]:
+            return phase["phase_id"]
+    return "inter-phase"
+
+
+def _probe_duplicate_counts(
+    ping_text: str, anchor: dict[str, Any], phases: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Count ping duplicate (DUP!) replies in total and per phase.
+
+    Duplicate replies carry ping's trailing ``(DUP!)`` marker; they never
+    add a received packet or an RTT sample (M5F behaviour, unchanged).
+    A duplicate's wall timestamp places it in a phase half-open window
+    exactly like a regular reply.  The statistics block's ``+N
+    duplicates`` clause is parsed and cross-checked against the counted
+    DUP lines: a disagreement is an explicit inconsistency.
+    """
+    dup_lines = [
+        line for line in ping_text.splitlines() if "(DUP!)" in line and _DUP_STAMP.search(line)
+    ]
+    by_phase = {phase["phase_id"]: 0 for phase in phases}
+    for line in dup_lines:
+        wall = float(_DUP_STAMP.search(line).group(1))
+        relative_s = wall - anchor["wall_time_s"]
+        for phase in phases:
+            if phase["start_s"] <= relative_s < phase["end_s"]:
+                by_phase[phase["phase_id"]] += 1
+                break
+    stats_duplicates = None
+    stats_match = re.search(r"\+\s*(\d+)\s+duplicates?", ping_text)
+    if stats_match:
+        stats_duplicates = int(stats_match.group(1))
+    return {
+        "total": len(dup_lines),
+        "by_phase": by_phase,
+        "stats_duplicates": stats_duplicates,
+    }
+
+
+#: A ``ping -D`` duplicate-reply line's epoch timestamp.
+_DUP_STAMP = re.compile(r"^\[(\d+(?:\.\d+)?)\]")
+
+
+def _check_environment_snapshots(root: Path, reasons: list[str]) -> None:
+    """Both environment stages are required for an M6A.1 capture."""
+    for stage in ("before", "after"):
+        relative = _ENVIRONMENT_TEMPLATE.format(stage=stage)
+        try:
+            parse_environment_snapshot(root / relative, stage=stage)
+        except FileNotFoundError:
+            reasons.append(
+                f"missing: {relative} - no {stage}-traffic environment "
+                f"snapshot (kernel/tool versions, CPU governors, load)"
+            )
+        except _READ_ERRORS as error:
+            reasons.append(f"invalid: {relative} - {error}")
+
+
+def _validate_poll_log_for_layout(
+    root: Path,
+    reasons: list[str],
+    *,
+    summary: dict[str, Any] | None,
+    plan: dict[str, Any] | None,
+    anchor: dict[str, Any] | None,
+    workload: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Read and validate ``raw/controller_polls.jsonl`` for an M6A.1 run.
+
+    The poll log is REQUIRED for every dynamic arm and optional for the
+    conventional arm (which has no policy loop); when present it is
+    validated either way.  Returns the poll summary for the capture
+    document's diagnostics, or ``None`` when the log is legitimately
+    absent (conventional arm) or unreadable.
+    """
+    policy_id = summary["policy_id"] if summary is not None else None
+    dynamic = policy_id is not None and policy_id != ROUTING_POLICY_CONVENTIONAL
+    try:
+        records = parse_controller_poll_log(root / _POLL_LOG_REL)
+    except FileNotFoundError:
+        if dynamic:
+            reasons.append(
+                f"missing: {_POLL_LOG_REL} - a dynamic policy "
+                f"({policy_id!r}) must persist its controller poll log"
+            )
+        return None
+    except _READ_ERRORS as error:
+        reasons.append(f"invalid: {_POLL_LOG_REL} - {error}")
+        return None
+    if anchor is None:
+        return None  # the missing anchor is already a blocking reason
+    trial_duration_s = workload["trial_duration_s"] if workload is not None else 0.0
+    return _check_controller_poll_log(
+        records,
+        expected_policy_id=policy_id,
+        planned_interface_count=len(plan["planned_interfaces"]),
+        trial_duration_s=trial_duration_s,
+        anchor=anchor,
+        nominal_fallback_s=plan["nominal_controller_poll_interval_s"],
+        reasons=reasons,
+    )
+
+
 def collect_capture(run_dir: str | Path, *, source_execution_mode: str) -> dict[str, Any]:
     """Collect one run directory's raw capture files into a capture document.
 
@@ -1151,12 +1693,14 @@ def collect_capture(run_dir: str | Path, *, source_execution_mode: str) -> dict[
         )
     except _READ_ERRORS as error:
         reasons.append(f"invalid: {CAPTURE_PLAN_REL} - {error}")
+    m6a1 = plan is not None and plan.get("layout_version") == M6A1_LAYOUT
 
     observations: list[dict[str, Any]] = []
+    ping_text: str | None = None
+    parsed_ping: dict[str, Any] | None = None
     try:
-        parsed_ping = metrics.parse_ping_output(
-            (root / _PING_LOG_REL).read_text(encoding="utf-8")
-        )
+        ping_text = (root / _PING_LOG_REL).read_text(encoding="utf-8")
+        parsed_ping = metrics.parse_ping_output(ping_text)
         samples = parsed_ping["samples"]
         if not samples:
             reasons.append(f"invalid: {_PING_LOG_REL} - no probe replies parsed")
@@ -1177,22 +1721,63 @@ def collect_capture(run_dir: str | Path, *, source_execution_mode: str) -> dict[
         reasons.append(f"invalid: {_PING_LOG_REL} - {error}")
 
     receiver_counts: dict[tuple[str, str], dict[str, int]] = {}
+    receiver_metrics: dict[tuple[str, str], dict[str, Any]] = {}
+    client_counts: dict[tuple[str, str], dict[str, int]] = {}
     if workload is not None:
         for phase in workload["phases"]:
             for flow in phase["flows"]:
                 phase_id, flow_id = phase["phase_id"], flow["flow_id"]
-                relative = _RECEIVER_TEMPLATE.format(phase_id=phase_id, flow_id=flow_id)
-                try:
-                    receiver_counts[(phase_id, flow_id)] = parse_receiver_counts(
-                        root / relative
+                if m6a1:
+                    # The M6A.1 layout: the iperf3 SERVER JSON is the
+                    # receiver-side source of received packets and
+                    # out_of_order; the client JSON is a cross-check.
+                    server_rel = _SERVER_RECEIVER_TEMPLATE.format(
+                        phase_id=phase_id, flow_id=flow_id
                     )
-                except FileNotFoundError:
-                    reasons.append(
-                        f"missing: {relative} - no iperf3 receiver (server) "
-                        f"report for the planned (phase, flow) pair"
+                    try:
+                        metrics_parsed = parse_receiver_flow_metrics(root / server_rel)
+                        receiver_metrics[(phase_id, flow_id)] = metrics_parsed
+                        receiver_counts[(phase_id, flow_id)] = {
+                            "received_packets": metrics_parsed["received_packets"],
+                            "out_of_order_packets": metrics_parsed["out_of_order_packets"],
+                        }
+                    except FileNotFoundError:
+                        reasons.append(
+                            f"missing: {server_rel} - no iperf3 receiver "
+                            f"(server) report for the planned (phase, flow) pair"
+                        )
+                        continue
+                    except _READ_ERRORS as error:
+                        reasons.append(f"invalid: {server_rel} - {error}")
+                        continue
+                    client_rel = _RECEIVER_TEMPLATE.format(
+                        phase_id=phase_id, flow_id=flow_id
                     )
-                except _READ_ERRORS as error:
-                    reasons.append(f"invalid: {relative} - {error}")
+                    try:
+                        client_counts[(phase_id, flow_id)] = parse_client_counts(
+                            root / client_rel
+                        )
+                    except FileNotFoundError:
+                        reasons.append(
+                            f"missing: {client_rel} - no iperf3 client "
+                            f"(sender-side) report to cross-check the receiver "
+                            f"report"
+                        )
+                    except _READ_ERRORS as error:
+                        reasons.append(f"invalid: {client_rel} - {error}")
+                else:
+                    relative = _RECEIVER_TEMPLATE.format(phase_id=phase_id, flow_id=flow_id)
+                    try:
+                        receiver_counts[(phase_id, flow_id)] = parse_receiver_counts(
+                            root / relative
+                        )
+                    except FileNotFoundError:
+                        reasons.append(
+                            f"missing: {relative} - no iperf3 receiver (server) "
+                            f"report for the planned (phase, flow) pair"
+                        )
+                    except _READ_ERRORS as error:
+                        reasons.append(f"invalid: {relative} - {error}")
 
     queue_snapshots: dict[str, list[dict[str, Any]]] = {}
     if plan is not None:
@@ -1350,6 +1935,56 @@ def collect_capture(run_dir: str | Path, *, source_execution_mode: str) -> dict[
         )
     except _READ_ERRORS as error:
         reasons.append(f"invalid: {_COUNTERS_REL} - {error}")
+    else:
+        if m6a1 and summary is not None:
+            nominal = summary["measurement_intervals"]["link_poll_interval_s"]
+            _check_link_counter_telemetry(
+                counter_samples,
+                plan["planned_interfaces"],
+                nominal,
+                workload["trial_duration_s"] if workload is not None else 0.0,
+                reasons,
+            )
+    if m6a1:
+        for (phase_id, flow_id), metrics_parsed in sorted(receiver_metrics.items()):
+            client = client_counts.get((phase_id, flow_id))
+            if client is None:
+                continue  # already reported as missing/invalid above
+            received = metrics_parsed["received_packets"]
+            sent = client["sent_packets"]
+            if received > sent:
+                reasons.append(
+                    f"inconsistent: {_SERVER_RECEIVER_TEMPLATE.format(phase_id=phase_id, flow_id=flow_id)} "
+                    f"- receiver reports {received} received packets but "
+                    f"the client sent only {sent}; the receiver cannot "
+                    f"receive more than was sent"
+                )
+                continue
+            if sent > 0:
+                derived_loss_pct = (sent - received) / sent * 100.0
+                if abs(derived_loss_pct - metrics_parsed["loss_pct"]) > LOSS_CROSSCHECK_TOLERANCE_PCT:
+                    reasons.append(
+                        f"inconsistent: receiver report for phase "
+                        f"{phase_id!r} flow {flow_id!r} disagrees with the "
+                        f"client cross-check: the client sent {sent} "
+                        f"datagrams and the receiver received {received} "
+                        f"(derived loss {derived_loss_pct:.6f}%) but the "
+                        f"receiver's own lost_percent is "
+                        f"{metrics_parsed['loss_pct']}%, beyond the "
+                        f"documented {LOSS_CROSSCHECK_TOLERANCE_PCT} "
+                        f"percentage-point cross-check tolerance"
+                    )
+        _check_environment_snapshots(root, reasons)
+        poll_summary = _validate_poll_log_for_layout(
+            root,
+            reasons,
+            summary=summary,
+            plan=plan,
+            anchor=anchor,
+            workload=workload,
+        )
+    else:
+        poll_summary = None
 
     if reasons:
         return _report(
@@ -1428,11 +2063,109 @@ def collect_capture(run_dir: str | Path, *, source_execution_mode: str) -> dict[
             "out_of_order_pct": (out_total / received_total) * 100.0,
         }
 
+    m6a1_diagnostics: dict[str, Any] | None = None
+    if m6a1:
+        # Amendment 6.5: the first-switch phase, per-phase probe coverage,
+        # duplicate accounting and receiver flow metrics.
+        probe_interval_s = summary["measurement_intervals"]["probe_interval_s"]
+        probe_coverage: dict[str, dict[str, Any]] = {}
+        for phase in phases:
+            expected = (
+                int((phase["end_s"] - phase["start_s"]) / probe_interval_s)
+                if probe_interval_s and probe_interval_s > 0
+                else None
+            )
+            received_replies = len(per_phase_rtts[phase["phase_id"]])
+            probe_coverage[phase["phase_id"]] = {
+                "expected_replies": expected,
+                "received_replies": received_replies,
+                "lost_replies": None if expected is None else expected - received_replies,
+            }
+        receiver_flow_metrics: dict[str, Any] = {}
+        for phase in phases:
+            phase_id = phase["phase_id"]
+            flows_metrics = {
+                flow["flow_id"]: {
+                    "goodput_bps": receiver_metrics[(phase_id, flow["flow_id"])]["goodput_bps"],
+                    "loss_pct": receiver_metrics[(phase_id, flow["flow_id"])]["loss_pct"],
+                }
+                for flow in phase["flows"]
+            }
+            losses = [flows_metrics[flow["flow_id"]]["loss_pct"] for flow in phase["flows"]]
+            receiver_flow_metrics[phase_id] = {
+                "flows": flows_metrics,
+                "aggregate": {
+                    "goodput_bps": sequential_float_sum(
+                        flows_metrics[flow["flow_id"]]["goodput_bps"]
+                        for flow in phase["flows"]
+                    ),
+                    "loss_pct": sequential_float_sum(losses) / len(losses),
+                },
+            }
+        duplicates = (
+            _probe_duplicate_counts(ping_text, anchor, phases)
+            if ping_text is not None and parsed_ping is not None
+            else None
+        )
+        if duplicates is None:
+            reasons.append(
+                f"missing: {_PING_LOG_REL} - probe duplicate accounting is "
+                f"impossible without the probe log"
+            )
+        else:
+            if duplicates["stats_duplicates"] is not None and (
+                duplicates["stats_duplicates"] != duplicates["total"]
+            ):
+                reasons.append(
+                    f"inconsistent: {_PING_LOG_REL} - the statistics block "
+                    f"reports {duplicates['stats_duplicates']} duplicate "
+                    f"replies but {duplicates['total']} '(DUP!)' reply lines "
+                    f"were counted; nothing is imputed and the duplicate "
+                    f"accounting must be self-consistent"
+                )
+        m6a1_diagnostics = {
+            "first_switch_phase": _first_switch_phase(switch_decisions, anchor, phases),
+            "controller_poll": poll_summary,
+            "probe_coverage": probe_coverage,
+            "duplicate_replies": (
+                None if duplicates is None else duplicates["total"]
+            ),
+            "receiver_flow_metrics": receiver_flow_metrics,
+        }
+        # Cross-check the summary's registered aggregate against the
+        # receiver reports (the registered aggregate is the arithmetic
+        # mean of per-flow receiver loss percentages, amendment 5.1).
+        for phase in phases:
+            phase_id = phase["phase_id"]
+            summary_aggregate = summary["phases"][phase_id]["aggregate"]
+            recomputed = receiver_flow_metrics[phase_id]["aggregate"]
+            if not math.isclose(
+                summary_aggregate["loss_pct"], recomputed["loss_pct"], **_ISCLOSE_TOLERANCES
+            ):
+                reasons.append(
+                    f"inconsistent: summary.json aggregate loss_pct for phase "
+                    f"{phase_id!r} ({summary_aggregate['loss_pct']}) disagrees "
+                    f"with the registered aggregate recomputed from the "
+                    f"receiver reports ({recomputed['loss_pct']})"
+                )
+
+    if reasons:
+        return _report(
+            root,
+            source_execution_mode,
+            ready=False,
+            reasons=reasons,
+            capture_kind=capture_kind,
+            fixture_marker=fixture_marker,
+        )
+
     document: dict[str, Any] = {
         # New collected captures use the additive v2 schema: it documents
         # both provenance kinds and the fixture marker, agreeing with the
-        # Python validator's kind/provenance dispatch.
-        "schema": CAPTURE_SCHEMA_NAME_V2,
+        # Python validator's kind/provenance dispatch.  An M6A.1-layout
+        # run uses the additive v3 schema, which carries the M6A.1
+        # diagnostics block on top of v2.
+        "schema": CAPTURE_SCHEMA_NAME_V3 if m6a1 else CAPTURE_SCHEMA_NAME_V2,
         "capture_kind": capture_kind,
         "workload_id": workload["workload_id"],
         "seed": workload["seed"],
@@ -1470,6 +2203,9 @@ def collect_capture(run_dir: str | Path, *, source_execution_mode: str) -> dict[
         # itself: a synthetic live-format capture names the run-relative
         # marker file that flags its source directory as a fixture.
         document["fixture_marker"] = fixture_marker
+    if m6a1:
+        assert m6a1_diagnostics is not None
+        document["m6a1_diagnostics"] = m6a1_diagnostics
 
     try:
         validation = validate_capture(
