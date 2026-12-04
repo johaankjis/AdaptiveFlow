@@ -2,12 +2,19 @@
 """Collect one live run's raw capture files into an instrumentation capture document.
 
 Reads the run directory READ-ONLY (never writes into it), assembles a
-``mapleleaf.instrumentation-capture-v1`` capture document from the raw
+``mapleleaf.instrumentation-capture-v2`` capture document from the raw
 capture files, validates it, and writes a fresh output directory with the
 capture document (``capture.json``) and a readiness report
 (``readiness.json``).  Exit status 0 means ready, 2 means blocked or
 invalid input.  Nothing is imputed or inferred from the evidence; a
 blocked result lists explicit reasons.
+
+Provenance is decided by the synthetic fixture marker, not by the label
+argument: a run directory carrying ``capture/FIXTURE`` is a synthetic
+live-format fixture, so its capture is labelled ``synthetic`` and the
+marker is exposed in the readiness report (``fixture_marker``) and in
+the capture document itself; ``measured`` is reserved for unmarked
+captures of a live-mininet source run.
 """
 
 from __future__ import annotations
@@ -47,7 +54,8 @@ def main(argv: list[str] | None = None) -> int:
         choices=metrics.EXECUTION_MODES,
         required=True,
         help="execution mode of the source run; only 'live-mininet' may carry "
-             "the measured capture kind",
+             "the measured capture kind of an UNMARKED run (a run directory "
+             "marked with capture/FIXTURE collects as synthetic regardless)",
     )
     args = parser.parse_args(argv)
 
