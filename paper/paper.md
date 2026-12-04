@@ -1,7 +1,9 @@
 # AdaptiveFlow: Stability-Aware Routing, Queue-Model Reversal, and a Pre-Registered Evaluation Protocol for Software-Defined Networks
 
-**Project:** MapleLeaf / AdaptiveFlow SDN Routing Research Project  
-**Status:** Submission Draft (Track C, 2026-12-04; prospective live Mininet trials pending)  
+**Project:** MapleLeaf / AdaptiveFlow SDN Routing Research Project
+
+**Status:** Submission Draft (Track C, 2026-12-04; prospective live Mininet trials pending)
+
 **Evidence Policy:** Every number carries an explicit provenance label—*measured (operator-reported recorded summary)*, *simulated*, *pre-registered prediction (simulated)*, or *protocol/design constant*—mapped to an exact repository source in `paper/claims-ledger.md`.
 
 ---
