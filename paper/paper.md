@@ -61,7 +61,7 @@ MapleLeaf's reactive baseline (`mapleleaf/reactive.py`) polls link utilization e
 
 ### 4.1 SDN Architectures and Emulation Fidelity
 
-OpenFlow separated programmable match-action forwarding from centralized software controllers [1], enabling the SDN architectures surveyed by Kreutz et al. [2]. Mininet [3] enabled low-cost prototyping with real Linux stacks and virtual Ethernet pairs, and Handigol et al. [4] showed container-based emulation faithfully reproduces network studies when link shaping and workloads match. Open vSwitch (OVS) [5] supplies OpenFlow 1.3 forwarding via kernel datapath flow caching. Building on Mininet + OVS + OS-Ken, we show a concrete emulation lesson: Mininet's default `TCLink` HTB+netem queue (`1,000` packets) reverses comparative routing-policy loss rankings.
+OpenFlow separated programmable match-action forwarding from centralized software controllers [1], enabling the SDN architectures surveyed by Kreutz et al. [2]. Mininet [3] enabled low-cost prototyping with real Linux stacks and virtual Ethernet pairs, and Handigol et al. [4] showed container-based emulation faithfully reproduces network studies when link shaping and workloads match. Open vSwitch (OVS) [5] supplies OpenFlow 1.3 forwarding via kernel datapath flow caching. Building on Mininet + OVS + OS-Ken, our queue-aware simulations indicate a concrete emulation lesson: Mininet's default `TCLink` HTB+netem queue (`1,000` packets) can reverse comparative routing-policy loss rankings; this awaits live confirmation.
 
 ### 4.2 Dynamic Traffic Engineering and Consistent Updates
 
@@ -69,7 +69,7 @@ Centralized SDN traffic engineering spans datacenter flow scheduling such as Hed
 
 ### 4.3 Oscillation, Multipath Splitting, and Reordering
 
-Load-sensitive single-path routing has faced oscillation since the ARPANET, where Khanna and Zinky [11] introduced damped utilization-aware metrics to suppress swings. Static hash-based ECMP (Hopps, RFC 2992 [12]) preserves per-flow order at the cost of coarse load balance and remapping churn. Bennett et al. [13] showed packet reordering occurs widely across parallel paths and degrades TCP via spurious fast retransmits. Later systems reconciled balancing with ordering via flowlet switching in FLARE [14], distributed congestion feedback in CONGA [15], and transport-layer Multipath TCP [16]. Our queue-aware results connect these threads: under $1{,}000$-packet buffers and open-loop UDP, reactive oscillation acts as unintended time-division multipath—eliminating drops while exposing $9.60\%$–$21.90\%$ of traffic to reordering.
+Load-sensitive single-path routing has faced oscillation since the ARPANET, where Khanna and Zinky [11] introduced damped utilization-aware metrics to suppress swings. Static hash-based ECMP (Hopps, RFC 2992 [12]) preserves per-flow order at the cost of coarse load balance and remapping churn. Bennett et al. [13] showed packet reordering occurs widely across parallel paths and degrades TCP via spurious fast retransmits. Later systems reconciled balancing with ordering via flowlet switching in FLARE [14], distributed congestion feedback in CONGA [15], and transport-layer Multipath TCP [16]. Our queue-aware results connect these threads: under $1{,}000$-packet buffers and open-loop UDP, reactive oscillation acts as unintended time-division multipath—eliminating drops while exposing traffic to reordering (a simulated reorder exposure of $9.60\%$ as the suite mean, and a pre-registered prediction of $21.90\%$ on `diamond-balanced-v1`).
 
 ### 4.4 Forecasting, Nonparametric Inference, and Reproducibility
 
@@ -191,7 +191,7 @@ $$
 
 Only conventional (`m2b-run-001/002`) and reactive (`m3.2-run-006/007`) policies have live Mininet trials on the operator's Ubuntu host. Because raw per-run live files remain on that host, the sole measured Mininet values in the repository are the **operator-reported recorded summaries** in `adaptiveflow/validation.py:RECORDED_M4B` and `docs/m4c-model-refinement.md` §1 (Table 2).
 
-> **Provenance audit (excluded synthetic fixtures):** Local directory `/tmp/mdemo-study-artifacts/{m2b-run-001,m2b-run-002,m3.2-run-006,m3.2-run-007}` contains only `execution_mode: "offline-dry-run"` / `experiment_id: "m3.3-synthetic-fixture"` plumbing fixtures (and `m4b-study-001` is a synthetic extract). Per `docs/m6a2-submission-contract.md`, they are completely excluded from all empirical results.
+> **Provenance audit (excluded synthetic fixtures):** Development-host fixture directories named `m2b-run-001`, `m2b-run-002`, `m3.2-run-006` and `m3.2-run-007` contain only `execution_mode: "offline-dry-run"` / `experiment_id: "m3.3-synthetic-fixture"` plumbing fixtures, and the accompanying `m4b-study-001` extract is simulated with unverified provenance. Per `docs/m6a2-submission-contract.md`, they are completely excluded from all empirical results.
 
 **Table 2.** Historical Mininet baselines on `diamond-v1` (seed `42`, $60\text{ s}$, $14.7\text{ Mbit/s}$ congested payload). *Evidence label: **measured (operator-reported recorded summary)** (`RECORDED_M4B`) vs. M4B fluid trace replay (**simulated**, `docs/m4c-model-refinement.md` §1).*
 
@@ -256,9 +256,9 @@ Tables 4 and 5 compare all four arms across the 24 synthetic cases on M4B held-o
 |`three-balanced` (10, 10, 10)|$11.10 / 0$|$14.07 / 57.3$|$9.55 / 1.7$|$9.93 / 9.28$|**$0.00\%$**|$7.90\% / 428\text{ ms}$|
 
 Four conclusions follow:
-1. **M4B's loss advantage was a model artifact:** At $\tau_{\text{sw}} = 0.1\text{ s}$, AdaptiveFlow beat reactive by $-7.35\text{ pp}$ $[-7.45, -7.25]$ and conventional by $-3.73\text{ pp}$ $[-4.04, -3.47]$ solely because reactive's $58.48$ changes incurred $58.5 \times 0.1\text{ s}$ of assumed outages. Even in M4B's 10-seed outage sweep (`docs/m4b-model-validation.md` §6.2), reactive beat conventional at $0\text{ s}$ ($10.19\%$ vs. $11.42\%$) before climbing to $13.68\%$ ($0.05\text{ s}$), $15.09\%$ ($0.1\text{ s}$), $21.92\%$ ($0.25\text{ s}$), and $33.24\%$ ($0.5\text{ s}$).
+1. **M4B's loss advantage over reactive routing was model-dependent:** At $\tau_{\text{sw}} = 0.1\text{ s}$, AdaptiveFlow beat reactive by $-7.35\text{ pp}$ $[-7.45, -7.25]$, largely because each of reactive's $58.48$ changes incurred the assumed $0.1\text{ s}$ outage. In M4B's 10-seed outage sweep (`docs/m4b-model-validation.md` §6.2) the gap narrows to $\approx 2.5\text{ pp}$ at $0\text{ s}$ ($7.67\%$ vs. $10.19\%$), where reactive also beats conventional ($10.19\%$ vs. $11.42\%$), and reactive loss climbs to $13.68\%$ ($0.05\text{ s}$), $15.09\%$ ($0.1\text{ s}$), $21.92\%$ ($0.25\text{ s}$), and $33.24\%$ ($0.5\text{ s}$). In the zero-outage queue model the ranking against reactive reverses (item 2). AdaptiveFlow's advantage over conventional ($-3.73\text{ pp}$ $[-4.04, -3.47]$ in M4B) persists in the queue model ($6.23\%$ vs. $9.00\%$) but is concentrated on `dominant-alternate`.
 2. **Unintended time-division multipath makes reactive lossless at $\tau_{\text{sw}} = 0\text{ s}$:** In the zero-outage queue model, reactive visits the congested link briefly, partially fills its $1{,}000$-packet FIFO, and switches away while that queue drains—achieving **$0.00\%$ loss on all four topologies** and $159\text{ ms}$ suite-mean p95 delay. AdaptiveFlow refuses to split and therefore drops excess load on non-dominant topologies ($7.91\%$–$9.11\%$). At $0.1\text{ s}$ outage in the queue model, reactive loss jumps back to $8.95\%$.
-3. **Robust AdaptiveFlow advantages:** Across both models, `adaptiveflow-r1` cuts route changes $\approx 70\times$ in M4C queue ($1.34$ vs. $96.93$; $\approx 31\times$ in M4B fluid), cuts reordering exposure $\approx 20\times$ ($0.43\%$ vs. $9.60\%$), cuts flow-mods ($22$ vs. $702$ in M4B), and achieves $0.00\%$ loss and $0\text{ ms}$ delay on `dominant-alternate`. It is nearly invariant across $\tau_{\text{sw}} \in [0, 0.25]\text{ s}$ ($7.67\%$–$7.99\%$ loss, $1.9$ changes in M4B), though telemetry noise raises churn from $1.9$ ($0\%$ s.d.) to $6.6$ ($10\%$) and $12.6$ ($20\%$).
+3. **Robust AdaptiveFlow advantages:** In the M4C queue model, `adaptiveflow-r1` cuts route changes $\approx 70\times$ ($1.34$ vs. $96.93$) and reordering exposure $\approx 20\times$ ($0.43\%$ vs. $9.60\%$), and achieves $0.00\%$ loss and $0\text{ ms}$ delay on `dominant-alternate`. In the M4B fluid model, original AdaptiveFlow cut route changes $\approx 31\times$ and flow-mods ($22$ vs. $702$). Original AdaptiveFlow is nearly invariant across $\tau_{\text{sw}} \in [0, 0.25]\text{ s}$ ($7.67\%$–$7.99\%$ loss, $1.9$ changes in M4B), though telemetry noise raises churn from $1.9$ ($0\%$ s.d.) to $6.6$ ($10\%$) and $12.6$ ($20\%$).
 4. **Tight single-path headroom:** M4B's clairvoyant bound ($7.25\%$) is only $0.86\text{ pp}$ below hindsight static ($8.11\%$), and AdaptiveFlow stays within $0.3\text{ pp}$ of conventional in $16$ of $24$ cases.
 
 ### 7.4 Ablation, Post-Hoc Revision `r1`, Forecasting Defect, and Negative Cases
@@ -309,7 +309,7 @@ Table 7 sets two falsifiable live tests: on `diamond-v1`, `adaptiveflow-r1` pred
 - **No confirmatory hypothesis (`H1a`–`H3b`) has been tested on measured data**, and no live statistical significance is claimed.
 - **Implementation status:** All four arms, live capture, cooldown/purpose gating, and exact nonparametric analysis code are complete and verified offline at M6A.1 (`244f4d1`: $1{,}346$ tests on Ubuntu, $1{,}308$ passed, $38$ optional skipped; `docs/m6a2-submission-contract.md`).
 
-[PLACEHOLDER: additional verified results obtained 2026-12-04, if any]
+No additional measured results were obtained before submission.
 
 ---
 
@@ -324,7 +324,7 @@ Table 7 sets two falsifiable live tests: on `diamond-v1`, `adaptiveflow-r1` pred
 ### 8.2 Algorithmic and Protocol Limitations
 
 4. **Single-path whole-aggregate scope:** Without traffic splitting, AdaptiveFlow cannot match multipath throughput when demand exceeds every single path.
-5. **Open-loop UDP only:** Open-loop UDP hides closed-loop TCP's throughput collapse under $9.60\%$–$21.90\%$ packet reordering [13].
+5. **Open-loop UDP only:** Open-loop UDP does not capture how closed-loop TCP would respond to the reorder exposure reactive routing creates (a simulated suite mean of $9.60\%$, and a prediction of $21.90\%$ on `diamond-balanced-v1`) [13].
 6. **Model approximations and proxy mismatch:** `QueueingNetwork` omits $5\text{ ms}$ propagation delay, $15\text{ kB}$ HTB burst, and per-packet scheduling; queue-filling transients can depress $q_{\text{raw}}(k)$ before drops occur; and whole-trial `reorder_exposed_pct` is not directly comparable to congested-phase `iperf3` `out_of_order` (hence excluded from `S5`).
 7. **Protocol caveats (Amendment 1 §2, §6):** Normal-approximation sizing from a 3-block pilot ($\text{df}=2$) is a bounded rule rather than an exact $80\%$ Wilcoxon power guarantee; `arm_order(seed)` has finite-sample position imbalance; M6A.1 reverse-path checks compare access-link volumes rather than per-candidate return routes; and `adaptiveflow/amendment_analysis.py` tags outputs `synthetic-offline` pending measured-analysis integration.
 

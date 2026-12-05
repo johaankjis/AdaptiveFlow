@@ -63,17 +63,26 @@ final commit below.
 | Offline trial, block, purpose gate, collector | [reproducibility §5](docs/reproducibility.md#5-offline-trials-blocks-and-sessions) | exit 0, 0, 2 (refused) and 0 (`synthetic`) |
 | Whitespace | `git diff --check 368e2d2 HEAD` | clean |
 
-The manager repeats the suite and the fingerprint checks on the final
-commit:
+### Verification at the submission candidate (manager, 2026-12-04, 19:07 ET)
 
-- [ ] full suite passes on Python 3.11 (and on the Ubuntu `.venv`);
-- [ ] both prediction fingerprints match the values above;
-- [ ] `git diff --stat 244f4d1 <final>` touches no frozen path
+| Check | Result |
+|---|---|
+| Full suite, Python 3.11.2 | 1412 tests, OK, 39 skipped (38 Matplotlib, 1 jsonschema) |
+| Full suite, Python 3.12.16 | 1412 tests, OK, 39 skipped |
+| Full suite, Python 3.14.10 with Matplotlib and jsonschema | 1412 tests, OK, 0 skipped |
+| pyflakes on changed Python files; `git diff --check 244f4d1 HEAD` | clean |
+| Frozen paths since `244f4d1` | unchanged |
+| Prediction fingerprints and reserve companion | match; `verified` |
+
+- [x] the full suite passes on Python 3.11, 3.12 and 3.14 (Ubuntu `.venv`
+      pending your re-run);
+- [x] both prediction fingerprints match the values above;
+- [x] `git diff --stat 244f4d1 <final>` touches no frozen path
       (`protocol/`, `scenarios/`, existing `schemas/`, the frozen
       `adaptiveflow` modules, `docs/m4c-*.md`, `mapleleaf/`,
       `tests/fixtures/`);
-- [ ] every figure and number in `paper/` traces to the
-      [evidence index](docs/evidence-index.md) with its label;
+- [x] every number in `paper/` traces to its source with its label
+      (`paper/claims-ledger.md`; independent review checked about 120);
 - [ ] Johaan approves the submission.
 
 ## Known limitations

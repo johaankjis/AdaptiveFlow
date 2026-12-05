@@ -635,6 +635,19 @@ class AnalyzeMeasuredTestCase(unittest.TestCase):
         self.assertNotEqual(document["analysis_kind"], ma.KIND_MEASURED_CONFIRMATORY)
         self.assertIn("synthetic/offline fixture", json.dumps(document))
 
+    def test_inputs_without_any_measured_trial_are_never_labelled_measured(self):
+        # Final review: synthetic + unclassified (e.g. an unreadable fixture
+        # summary), or only unclassified inputs, must stay synthetic-offline.
+        unclassified = dict(synthetic_record(3002, "diamond-v1", "conventional"))
+        unclassified["evidence_kind"] = "unclassified"
+        for records in ([synthetic_record(3001, "diamond-v1", "conventional"), unclassified],
+                        [unclassified]):
+            with self.subTest(kinds=[r["evidence_kind"] for r in records]):
+                document = ma.analyze_measured(records)
+                self.assertEqual(document["analysis_kind"], ma.KIND_SYNTHETIC_OFFLINE)
+                self.assertNotEqual(document.get("source_execution_mode"), "live-mininet")
+                self.assertFalse(document["confirmatory"])
+
     def test_refuses_empty_input(self):
         with self.assertRaises(ma.AnalysisRefusal):
             ma.analyze_measured([])

@@ -624,7 +624,10 @@ def analyze_measured(
             "analysis; evidence labels are never mixed (separate analyses "
             "per evidence kind)"
         )
-    all_synthetic = evidence_kinds == ["synthetic"]
+    # Without any measured input the analysis can never be measured: a mix
+    # of synthetic and unclassified (unreadable) inputs, or only
+    # unclassified inputs, is labelled synthetic-offline (final review fix).
+    all_synthetic = "measured" not in evidence_kinds
 
     inputs = {
         "trial_count": len(records),

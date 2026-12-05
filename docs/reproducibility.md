@@ -217,6 +217,21 @@ differ between Matplotlib versions and builds; no test compares image
 bytes. Compare `comparison_data.json`, `study.json` and the JSON reports
 instead.
 
+## 6a. Measured-results analysis (M6A.2)
+
+`adaptiveflow/measured_analysis.py` analyses live trial run directories, or
+block and session logs, with the frozen statistical procedures. Inputs that
+are not unmarked `live-mininet` captures are never labelled measured. Until
+live trials exist, the only committed output is the operator-reported
+recorded summary, which this command regenerates byte for byte:
+
+```sh
+python3 -B scripts/run_m6a2_analysis.py --recorded-summary --output-dir "$(mktemp -d)/summary"
+```
+
+Run `python3 -B scripts/run_m6a2_analysis.py --help` for the run-directory
+and log forms.
+
 ## 7. Live emulation (not run here)
 
 Live commands need root on the Ubuntu host and Johaan's authorisation. The
