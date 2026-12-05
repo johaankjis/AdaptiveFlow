@@ -1,6 +1,6 @@
 # AdaptiveFlow: Stability-Aware Routing, Queue-Model Reversal, and a Pre-Registered Evaluation Protocol for Software-Defined Networks
 
-**Status:** Submission version, 2026-12-04. The prospective live Mininet trials have not been run.
+**Status:** Submission version, 2026-12-04. The prospective live Mininet trials have not been run. Every quantity carries a provenance label (measured, simulated, pre-registered prediction, or design constant); see the Evidence Policy in Section 4.
 
 ---
 
@@ -25,10 +25,10 @@ SDN decouples programmable forwarding tables from a logically centralized contro
 We study the trade-off among packet loss, queueing delay, route stability, packet reordering, and control-plane overhead across three routing policies in MapleLeaf:
 
 1. **Conventional static routing** (`conventional-shortest-path`): minimum-hop selection with lexical tie-breaking and zero mid-trial rule changes.
-2. **Reactive routing** (`reactive-congestion-v1`): evacuates a congested path when utilization exceeds a high threshold and returns to default route $r_0$ once active-path utilization falls below a low threshold for a minimum dwell interval.
+2. **Reactive routing** (`reactive-congestion-v1`): evacuates a congested path when utilization exceeds a high threshold and returns to default route $r_0$ once active-path utilization falls below a low threshold and a minimum dwell time has elapsed since the last route change.
 3. **AdaptiveFlow** (`adaptiveflow-r1` and persistence ablation `adaptiveflow-r1-no-forecast`): $O(|R|\cdot L)$ counterfactual route evaluation with optional damped-trend forecasting, delivery-ratio loss evidence, asymmetric hold timers, gain margin, minimum dwell, and a rolling switch budget.
 
-MapleLeaf's baseline topology `diamond-v1` (`scenarios/diamond-v1.json`) illustrates the core congestion problem. It connects hosts `h1` and `h2` across four OpenFlow 1.3 switches (`s1`–`s4`) via two equal-hop paths. Access links (`h1`–`s1`, `s4`–`h2`, $1\text{ ms}$ delay) and links `s1`–`s2`, `s1`–`s3`, `s3`–`s4` ($5\text{ ms}$ delay) have $100\text{ Mbit/s}$ capacity, while `s2`–`s4` is constrained to $10\text{ Mbit/s}$. Lexical tie-breaking assigns `conventional-shortest-path` to `("h1", "s1", "s2", "s4", "h2")`. When four UDP flows offer $14.7\text{ Mbit/s}$ in the congested phase (seed `42`), static routing saturates `s2`–`s4` (operator-reported $31.70\%$ congested-phase loss in M2B).
+MapleLeaf's baseline topology `diamond-v1` (`scenarios/diamond-v1.json`) illustrates the core congestion problem. It connects hosts `h1` and `h2` across four OpenFlow 1.3 switches (`s1`–`s4`) via two equal-hop paths. Access links (`h1`–`s1`, `s4`–`h2`, $1\text{ ms}$ delay) and links `s1`–`s2`, `s1`–`s3`, `s3`–`s4` ($5\text{ ms}$ delay) have $100\text{ Mbit/s}$ capacity, while `s2`–`s4` is constrained to $10\text{ Mbit/s}$. Lexical tie-breaking assigns `conventional-shortest-path` to `("h1", "s1", "s2", "s4", "h2")`. When four UDP flows offer $14.7\text{ Mbit/s}$ in the congested phase (seed `42`), static routing saturates `s2`–`s4` (operator-reported $31.70\%$ congested-phase loss in the M2B project milestone).
 
 ### 1.2 Reactive Oscillation and Core Challenges
 
@@ -55,11 +55,11 @@ Load-sensitive single-path routing has faced oscillation since the ARPANET, wher
 
 ### 1.6 Forecasting, Nonparametric Inference, and Reproducibility
 
-AdaptiveFlow's optional predictor applies Holt's double exponential smoothing [17] with Gardner and McKenzie's trend damping [18] for $O(1)$ state and zero training. For small-sample prospective testing without distributional assumptions, our protocol uses exact Wilcoxon signed-rank tests [20], Holm step-down FWER control [22], and Hodges–Lehmann Walsh medians [21] with exact rank-inversion CIs [23]. Cross-version Python reproducibility directly mitigates CPython 3.12+'s Neumaier summation [19].
+AdaptiveFlow's optional predictor applies Holt's double exponential smoothing [17] with Gardner and McKenzie's trend damping [18] for $O(1)$ state and zero training. For small-sample prospective testing without distributional assumptions, our protocol uses exact Wilcoxon signed-rank tests [20], Holm step-down FWER control [22], and Hodges–Lehmann Walsh medians [21] with exact rank-inversion CIs [23]. Our prediction pipeline pins accumulation order to remove cross-version drift caused by CPython 3.12+'s Neumaier summation [19].
 
 ### 1.7 Research Gap and Contributions
 
-Prior SDN traffic engineering systems rely on multi-commodity traffic splitting [7, 8] or flowlet/transport mechanisms [14, 15, 16], while simpler single-path reactive controllers suffer from return-condition oscillation [11]. Moreover, offline SDN studies rarely validate queue-less link abstractions against Linux HTB+netem buffering in Mininet [3, 4], seldom ablate forecasting separately from hysteresis controls, and rarely pre-register prospective emulator evaluations with exact nonparametric inference. This paper addresses these gaps through four contributions:
+Wide-area SDN traffic engineering systems rely on multi-commodity traffic splitting [7, 8] or flowlet/transport mechanisms [14, 15, 16], while simpler load-sensitive single-path routing is prone to oscillation [11]. Moreover, to our knowledge, offline SDN studies rarely validate queue-less link abstractions against Linux HTB+netem buffering in Mininet [3, 4], seldom ablate forecasting separately from hysteresis controls, and rarely pre-register prospective emulator evaluations with exact nonparametric inference. This paper addresses these gaps through four contributions:
 
 1. **Stability-aware algorithm and guarantees (Sections 2 and 3.2):** We specify AdaptiveFlow (`adaptiveflow-r1`) with provable switching-rate bounds (G1), stationary-overload non-return (G2), and conservative uncertainty handling (G3), alongside an offline-verified OpenFlow 1.3 controller and capture architecture (M5A–M6A.1).
 2. **Zero-fitted-parameter queue validation and ranking reversal (Sections 3.1 and 4.2–4.3):** We show that modeling Mininet's default $1{,}000$-packet netem FIFO and $1{,}066$-byte Ethernet framing—with zero fitted parameters—reconciles historical conventional and reactive summaries and reverses the simulated loss ranking on non-dominant topologies.
@@ -140,6 +140,8 @@ The asymmetry $T_{\text{leave}} = 0.5\text{ s} \ll T_{\text{ret}} = 15.0\text{ s
 
 ## 3. Implementation
 
+AdaptiveFlow, both offline link models and the analysis code are implemented in Python (`adaptiveflow/`); the live path uses MapleLeaf's OS-Ken OpenFlow 1.3 controller (`mapleleaf/`) on Mininet with Open vSwitch, Linux `tc` HTB/netem link shaping, and `iperf3`/`ping` traffic and measurement (host and tool versions in Section 3.4).
+
 ### 3.1 Fluid versus Queue-Aware Link Models
 
 Two offline models share the simulator (`adaptiveflow/simulator.py`):
@@ -149,7 +151,7 @@ Two offline models share the simulator (`adaptiveflow/simulator.py`):
 
 ### 3.2 Live Controller Integration and Instrumentation (Offline-Verified)
 
-The live integration and capture stack (M5A–M6A.1) incorporates all four arms into MapleLeaf's OpenFlow 1.3 controller and runners (`mapleleaf/{controller,policy_loop,runner}.py`, `adaptiveflow/{live_binding,block_runner,session_runner}.py`). `mapleleaf/` never imports `adaptiveflow`, loading engines strictly via `MAPLELEAF_POLICY_ENGINE` (`adaptiveflow.live_binding:build_engine`) with fail-closed identity validation.
+Project milestones M5A–M6A.1 integrated all four arms into MapleLeaf's OpenFlow 1.3 controller and runners (`mapleleaf/{controller,policy_loop,runner}.py`, `adaptiveflow/{live_binding,block_runner,session_runner}.py`). `mapleleaf/` never imports `adaptiveflow`, loading engines strictly via `MAPLELEAF_POLICY_ENGINE` (`adaptiveflow.live_binding:build_engine`) with fail-closed identity validation.
 
 M6A.1 adds a shared capture layer (`mapleleaf/{capture_writer,measurement_collection}.py`) collecting: (i) persisted shared wall/monotonic `clock_anchor.json`; (ii) directional `rx_bytes`/`tx_bytes` on all $10$ switch ports with gap ($> 1.5\times$ nominal) and counter-reset blocking; (iii) per-poll drift (`raw/controller_polls.jsonl`, nominal $0.5\text{ s}$); (iv) `tc -s -j qdisc`/`class` JSON snapshots checking `iproute2 > 6.1.0`, HTB `rate`, and netem `limit == 1000`; (v) receiver `iperf3 -s -1 -J` JSON for loss and per-stream `out_of_order` (cross-checked against client JSON within $0.5\text{ pp}$); (vi) `ping -D` RTT filtering `(DUP!)`; and (vii) host environment and `/proc/<pid>/stat` CPU records. **All M6A.1 components are verified exclusively offline** ($1{,}346$ tests on Ubuntu at `244f4d1`: $1{,}308$ passed, $38$ optional Matplotlib tests skipped); live execution awaits M6A.2 validation.
 
@@ -222,7 +224,7 @@ Three findings emerge from this calibration/evaluation check:
 
 **Un-fitted buffering resolves calibration error.** Adding netem's $1{,}000$-packet FIFO shrinks conventional planned-demand error from $+2.95\text{ pp}$ to $+0.17\text{ pp}$ ($31.87\%$ vs. $31.70\%$): the queue buffers $1{,}000$ packets ($\approx 8.2\text{ Mbit}$ payload) during congestion and drains them afterward ($\approx 2.8\text{ pp}$ of the $2.95\text{ pp}$ gap).
 
-**Reactive agreement requires near-zero outage and backlog drainage.** At $\tau_{\text{sw}} = 0\text{ s}$, the fluid model still loses $6.93\%$, and the queue model at $\tau_{\text{sw}} = 0.1\text{ s}$ loses $7.50\%$. Reaching $0.00\%$ requires $\tau_{\text{sw}} \approx 0\text{ s}$ *and* draining old-route backlog (Figure 3); discarding stranded backlog (`drop_stranded=True`) lifts loss to $6.93\%$ ($0\text{ s}$) and $10.93\%$ ($0.1\text{ s}$). Route changes agree within $\pm 30\%$ ($16$ vs. $15$).
+**Reactive agreement requires near-zero outage and backlog drainage.** At $\tau_{\text{sw}} = 0\text{ s}$, the fluid model still loses $6.93\%$, and the queue model at $\tau_{\text{sw}} = 0.1\text{ s}$ loses $7.50\%$. Reaching $0.00\%$ requires $\tau_{\text{sw}} \approx 0\text{ s}$ *and* draining old-route backlog (the draining mechanism is shown in Figure 3); discarding stranded backlog (`drop_stranded=True`) lifts loss to $6.93\%$ ($0\text{ s}$) and $10.93\%$ ($0.1\text{ s}$). Route changes agree within $\pm 30\%$ ($16$ vs. $15$).
 
 ![**Figure 3.** Queue-model time series for the planned workload on diamond-v1 (simulated, no swap outage). Top: offered and delivered rate. Bottom: backlog of the bottleneck buffer in packets; shaded intervals are on the default route. Conventional routing fills the 1000-packet buffer and then drops; reactive routing returns to the default route for single intervals, fills part of the buffer, and lets it drain while traffic is on the alternate route, so nothing is dropped.](../analysis/simulated/figures/m4c-queue-mechanism.png)
 
