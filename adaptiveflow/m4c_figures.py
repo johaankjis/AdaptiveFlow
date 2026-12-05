@@ -299,7 +299,7 @@ def figure_forecast_overshoot(trace: Sequence[Mapping[str, float]], change_time_
     ax = fig.subplots()
     t = [p["time_s"] for p in trace]
     ax.step(t, [p["demand_bps"] / 1e6 for p in trace], where="post", color=GREY, linewidth=1.3,
-            label="Offered load (measured)")
+            label="Offered load (simulated input)")
     ax.plot(t, [p["demand_point_bps"] / 1e6 for p in trace], color="#009E73", marker="^",
             markersize=4, markerfacecolor="white", linewidth=1.3, label="Point forecast")
     ax.axhline(8.0, color="black", linewidth=0.9, linestyle=":",

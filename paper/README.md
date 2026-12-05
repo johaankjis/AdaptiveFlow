@@ -7,7 +7,7 @@ This directory contains the Track C submission manuscript for the **MapleLeaf / 
 | File | Purpose |
 | :--- | :--- |
 | `paper/paper.md` | Complete 10-section academic manuscript (~6,300 words) with LaTeX math, 7 tables, strict evidence labels, and Section 7.6 stating that no additional measured results were obtained before submission. |
-| `paper/references.md` | Companion standalone list of all 23 web-verified references (`0` unverified). |
+| `paper/references.md` | Companion standalone list of all 23 references, checked against Crossref, USENIX and JSTOR records (`0` unverified). |
 | `paper/claims-ledger.md` | Exhaustive audit table mapping **every numerical claim** in `paper/paper.md` to its exact repository file (path + key/line) and evidence label. |
 | `paper/README.md` | This provenance, section-mapping, and offline-reproduction guide. |
 

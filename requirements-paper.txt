@@ -1,0 +1,4 @@
+# Paper export (scripts/build_paper.py). Not needed for the emulator or the tests.
+pypandoc_binary==1.17
+typst==0.15.2
+python-docx==1.2.0
