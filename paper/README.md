@@ -38,7 +38,7 @@ During provenance auditing, `/tmp/mdemo-study-artifacts/{m2b-run-001,m2b-run-002
 | Section 7.3 & Tables 4–5 (Four-arm comparison & ranking reversal) | `docs/m4b-model-validation.md` §4 & §6.2, `docs/m4c-model-refinement.md` §4 |
 | Section 7.4 & Table 6 (Ablation, `r1` adoption, overshoot, negative cases) | `docs/m4b-model-validation.md` §5 & §7, `docs/m4c-model-refinement.md` §5–6, `docs/m4a-adaptiveflow-design.md` |
 | Section 7.5 & Table 7 (Pre-registered predictions) | `protocol/m4c/predictions.json`, `protocol/m4c/predictions-reserve-3021-3040.json`, `docs/m4c-experimental-protocol.md` §9 |
-| Section 7.6 (Pending prospective study & placeholder) | `docs/m6a2-submission-contract.md`, `docs/m6a1-operator-runbook.md` |
+| Section 7.6 (Pending prospective study) | `docs/m6a2-submission-contract.md`, `docs/m6a1-operator-runbook.md` |
 
 ## Reproducing Offline Numbers Locally
 
