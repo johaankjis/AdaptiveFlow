@@ -80,6 +80,11 @@ def _fix_typst(source: str) -> str:
     # Typst size columns to their content.
     source = re.sub(r"columns: \(([^)]*)\),",
                     lambda m: f"columns: {m.group(1).count(',') + 1},", source)
+    # Set the reference list slightly smaller, as is usual for bibliographies.
+    source = source.replace("\n= References\n", "\n= References\n#set text(size: 9.5pt)\n", 1)
+    # Keep each "Table N." caption paragraph on the same page as its table.
+    source = re.sub(r"(?ms)^(#strong\[Table \d+\.\].*?)\n\n(#figure\(\n  align\(center\)\[#table\(.*?\n  , kind: table\n  \))",
+                    r"#block(breakable: false)[\n\1\n\n\2\n]", source)
     return source
 
 
