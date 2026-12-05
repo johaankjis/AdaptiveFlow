@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "topology_id": "diamond-v1",
+  "nodes": [
+    {"id": "h1", "kind": "host"},
+    {"id": "h2", "kind": "host"},
+    {"id": "s1", "kind": "switch"},
+    {"id": "s2", "kind": "switch"},
+    {"id": "s3", "kind": "switch"},
+    {"id": "s4", "kind": "switch"}
+  ],
+  "links": [
+    {"endpoints": ["h1", "s1"], "capacity_bps": 100000000, "delay_ms": 1},
+    {"endpoints": ["s4", "h2"], "capacity_bps": 100000000, "delay_ms": 1},
+    {"endpoints": ["s1", "s2"], "capacity_bps": 100000000, "delay_ms": 5},
+    {"endpoints": ["s2", "s4"], "capacity_bps": 10000000, "delay_ms": 5},
+    {"endpoints": ["s1", "s3"], "capacity_bps": 100000000, "delay_ms": 5},
+    {"endpoints": ["s3", "s4"], "capacity_bps": 100000000, "delay_ms": 5}
+  ]
+}

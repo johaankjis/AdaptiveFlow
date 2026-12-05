@@ -1,0 +1,312 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "schemas/summary-v1.schema.json",
+  "title": "MapleLeaf trial summary (v1)",
+  "description": "Summary of one MapleLeaf emulation trial: identity, execution mode (offline dry-run vs live Mininet emulation), route and bottleneck identity, per-phase flow/probe/link measurements, controller behaviour, teardown hygiene, and baseline checks. Built by mapleleaf.runner; validated offline by mapleleaf.metrics.validate_summary.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "execution_mode",
+    "experiment_id",
+    "run_id",
+    "trial_index",
+    "topology_id",
+    "workload_id",
+    "seed",
+    "policy_id",
+    "policy_version",
+    "expected_route",
+    "bottleneck_link_id",
+    "bottleneck_capacity_bps",
+    "measurement_intervals",
+    "phases",
+    "controller",
+    "teardown",
+    "baseline_checks"
+  ],
+  "properties": {
+    "policy_execution": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "configured_policy",
+        "execution_verified",
+        "route_change_count",
+        "decision_record_count"
+      ],
+      "properties": {
+        "configured_policy": { "type": "string", "minLength": 1 },
+        "execution_verified": { "type": "boolean" },
+        "route_change_count": { "type": "integer", "minimum": 0 },
+        "decision_record_count": { "type": "integer", "minimum": 0 }
+      },
+      "description": "Distinguishes the configured routing policy from observed execution: execution_verified is true only when observed rule changes and decision records corroborate the configured policy."
+    },
+    "schema": {
+      "const": "mapleleaf.summary-v1",
+      "description": "Summary schema family."
+    },
+    "execution_mode": {
+      "enum": ["offline-dry-run", "live-mininet"],
+      "description": "Clearly distinguishes offline dry-run tests from real Mininet emulation."
+    },
+    "experiment_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Stable experiment identity."
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Identity of this run."
+    },
+    "trial_index": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "1-based repeat number of this trial within the experiment."
+    },
+    "topology_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Topology identity, e.g. diamond-v1."
+    },
+    "workload_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Workload identity, e.g. diamond-baseline-udp-v1."
+    },
+    "seed": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Explicit workload seed used for the trial."
+    },
+    "policy_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Routing policy identity, e.g. conventional-shortest-path."
+    },
+    "policy_version": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Integer routing policy version."
+    },
+    "expected_route": {
+      "type": "array",
+      "minItems": 2,
+      "items": { "type": "string", "minLength": 1 },
+      "description": "Expected node-by-node route from the traffic source to the destination."
+    },
+    "bottleneck_link_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Identifier (endpoint-pair) of the bottleneck link along the expected route."
+    },
+    "bottleneck_capacity_bps": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Capacity of the bottleneck link in bit/s."
+    },
+    "measurement_intervals": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["link_poll_interval_s", "probe_interval_s"],
+      "properties": {
+        "link_poll_interval_s": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Interval between link-counter polls in seconds."
+        },
+        "probe_interval_s": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Interval between RTT probe packets in seconds."
+        }
+      }
+    },
+    "phases": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["uncongested", "congested"],
+      "properties": {
+        "uncongested": { "$ref": "#/$defs/phase" },
+        "congested": { "$ref": "#/$defs/phase" }
+      }
+    },
+    "controller": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "connected_switches",
+        "initial_rules_installed",
+        "mid_trial_rule_changes",
+        "total_rule_changes",
+        "static_route_retained"
+      ],
+      "properties": {
+        "connected_switches": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Number of switches that connected to the controller."
+        },
+        "initial_rules_installed": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Flow-mod events at or before trial start (initial setup)."
+        },
+        "mid_trial_rule_changes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Flow-mod events after the trial started."
+        },
+        "total_rule_changes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Total flow-mod events during the run."
+        },
+        "static_route_retained": {
+          "type": "boolean",
+          "description": "True when rules were installed and never changed mid-trial."
+        }
+      }
+    },
+    "teardown": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["clean", "leftover_bridges", "leftover_interfaces"],
+      "properties": {
+        "clean": { "type": "boolean" },
+        "leftover_bridges": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "OVS bridges still present after teardown."
+        },
+        "leftover_interfaces": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Interfaces still present after teardown."
+        }
+      }
+    },
+    "baseline_checks": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "uncongested_delivered",
+        "congested_bottleneck_confirmed",
+        "static_route_retained",
+        "teardown_clean"
+      ],
+      "properties": {
+        "uncongested_delivered": {
+          "type": "boolean",
+          "description": "Uncongested phase delivered its offered load (low loss, goodput close to offered)."
+        },
+        "congested_bottleneck_confirmed": {
+          "type": "boolean",
+          "description": "Congested phase showed loss/throughput consistent with the bottleneck capacity."
+        },
+        "static_route_retained": {
+          "type": "boolean",
+          "description": "Controller retained the static route for the whole trial."
+        },
+        "teardown_clean": {
+          "type": "boolean",
+          "description": "Teardown left no leftover bridges or interfaces."
+        }
+      }
+    }
+  },
+  "$defs": {
+    "phase": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["flows", "aggregate", "probe_rtt", "links"],
+      "properties": {
+        "flows": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["flow_id", "offered_rate_bps", "measured_goodput_bps", "loss_pct", "jitter_ms"],
+            "properties": {
+              "flow_id": { "type": "string", "minLength": 1 },
+              "offered_rate_bps": { "type": "integer", "minimum": 1 },
+              "measured_goodput_bps": { "type": ["number", "null"], "minimum": 0 },
+              "loss_pct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
+              "jitter_ms": { "type": ["number", "null"], "minimum": 0 }
+            }
+          }
+        },
+        "aggregate": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["offered_rate_bps", "goodput_bps", "loss_pct"],
+          "properties": {
+            "offered_rate_bps": { "type": "integer", "minimum": 1 },
+            "goodput_bps": { "type": ["number", "null"], "minimum": 0 },
+            "loss_pct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 }
+          }
+        },
+        "probe_rtt": {
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "transmitted",
+                "received",
+                "loss_pct",
+                "rtt_min_ms",
+                "rtt_avg_ms",
+                "rtt_max_ms",
+                "rtt_p95_ms"
+              ],
+              "properties": {
+                "transmitted": { "type": ["integer", "null"], "minimum": 0 },
+                "received": { "type": ["integer", "null"], "minimum": 0 },
+                "loss_pct": { "type": ["number", "null"], "minimum": 0 },
+                "rtt_min_ms": { "type": ["number", "null"], "minimum": 0 },
+                "rtt_avg_ms": { "type": ["number", "null"], "minimum": 0 },
+                "rtt_max_ms": { "type": ["number", "null"], "minimum": 0 },
+                "rtt_p95_ms": { "type": ["number", "null"], "minimum": 0 }
+              }
+            }
+          ]
+        },
+        "links": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/link_stats"
+          }
+        }
+      }
+    },
+    "link_stats": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "capacity_bps",
+        "throughput_bps",
+        "utilization_ratio",
+        "tx_bytes",
+        "rx_bytes",
+        "tx_dropped",
+        "rx_dropped",
+        "peak_utilization_ratio"
+      ],
+      "properties": {
+        "capacity_bps": { "type": "integer", "minimum": 1 },
+        "throughput_bps": { "type": ["number", "null"], "minimum": 0 },
+        "utilization_ratio": { "type": ["number", "null"], "minimum": 0 },
+        "tx_bytes": { "type": "integer", "minimum": 0 },
+        "rx_bytes": { "type": "integer", "minimum": 0 },
+        "tx_dropped": { "type": "integer", "minimum": 0 },
+        "rx_dropped": { "type": "integer", "minimum": 0 },
+        "peak_utilization_ratio": { "type": ["number", "null"], "minimum": 0 }
+      }
+    }
+  }
+}

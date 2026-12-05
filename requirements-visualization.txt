@@ -1,0 +1,14 @@
+# MapleLeaf M2C — Figure Generation Python Dependencies
+#
+# Target environment:
+#   - Ubuntu 24.04 LTS emulation host only (NOT the ZimaOS T3 dev container).
+#
+# IMPORTANT:
+#   Offline unit and integration tests require ONLY the Python standard
+#   library. This file must NEVER be installed on the ZimaOS T3 development
+#   container; tests/test_visualization.py skips rendering tests when
+#   matplotlib is unavailable. Figure generation runs on the Ubuntu host:
+#     .venv/bin/pip install -r requirements-visualization.txt
+
+matplotlib==3.9.2
+networkx==3.4.2

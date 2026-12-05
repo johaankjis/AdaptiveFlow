@@ -1,0 +1,26 @@
+# MapleLeaf M2B — Ubuntu 24.04.5 LTS Live Emulation Python Dependencies
+#
+# Target environment:
+#   - OS: Ubuntu 24.04.5 LTS (amd64), Python 3.12
+#   - Virtualenv: created via `python3 -m venv --system-site-packages .venv`
+#     by `scripts/setup_ubuntu.sh` so APT-installed `mininet` (2.3.0-1.1) is
+#     accessible while `os-ken` and its dependencies remain isolated from
+#     Ubuntu's PEP 668 externally managed system Python.
+#
+# IMPORTANT:
+#   Offline unit and integration tests (`PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v`)
+#   require ONLY the Python standard library (Python 3.11+ / 3.12+) and require
+#   ZERO packages from this file. Do NOT install this file on the ZimaOS T3
+#   development container.
+#
+# Version note:
+#   `os-ken==5.0.0` (released 2026-11-18) uses native Python 3.12 threading
+#   without `eventlet`, avoiding Python 3.12 eventlet incompatibilities and
+#   blacklisted 2.11.0/2.11.1 releases. Note that os-ken >= 4.0 removed the
+#   `osken-manager` CLI entirely (the 5.0.0 wheel ships zero console-script
+#   entry points); MapleLeaf ships `scripts/osken_launcher.py`, which drives
+#   the supported `os_ken.base.app_manager.AppManager.run_apps` API.
+#   `scripts/setup_ubuntu.sh` freezes the exact resolved dependency set into
+#   `.venv/emulation-versions.txt` after installation for full provenance.
+
+os-ken==5.0.0

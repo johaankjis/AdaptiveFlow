@@ -1,0 +1,102 @@
+{
+  "generator": {
+    "derivation": "sha256",
+    "function": "generate_workload",
+    "module": "mapleleaf.workload"
+  },
+  "packet_size_unit": "byte",
+  "phases": [
+    {
+      "duration_s": 20,
+      "end_s": 30,
+      "flows": [
+        {
+          "dst": "h2",
+          "dst_port": 5001,
+          "flow_id": "f1",
+          "offered_rate_bps": 1550000,
+          "packet_size_bytes": 1024,
+          "src": "h1"
+        },
+        {
+          "dst": "h2",
+          "dst_port": 5002,
+          "flow_id": "f2",
+          "offered_rate_bps": 1400000,
+          "packet_size_bytes": 1024,
+          "src": "h1"
+        },
+        {
+          "dst": "h2",
+          "dst_port": 5003,
+          "flow_id": "f3",
+          "offered_rate_bps": 1600000,
+          "packet_size_bytes": 1024,
+          "src": "h1"
+        },
+        {
+          "dst": "h2",
+          "dst_port": 5004,
+          "flow_id": "f4",
+          "offered_rate_bps": 1800000,
+          "packet_size_bytes": 1024,
+          "src": "h1"
+        }
+      ],
+      "phase_id": "uncongested",
+      "start_s": 10,
+      "total_offered_rate_bps": 6350000
+    },
+    {
+      "duration_s": 20,
+      "end_s": 60,
+      "flows": [
+        {
+          "dst": "h2",
+          "dst_port": 5001,
+          "flow_id": "f1",
+          "offered_rate_bps": 3600000,
+          "packet_size_bytes": 1024,
+          "src": "h1"
+        },
+        {
+          "dst": "h2",
+          "dst_port": 5002,
+          "flow_id": "f2",
+          "offered_rate_bps": 3700000,
+          "packet_size_bytes": 1024,
+          "src": "h1"
+        },
+        {
+          "dst": "h2",
+          "dst_port": 5003,
+          "flow_id": "f3",
+          "offered_rate_bps": 3150000,
+          "packet_size_bytes": 1024,
+          "src": "h1"
+        },
+        {
+          "dst": "h2",
+          "dst_port": 5004,
+          "flow_id": "f4",
+          "offered_rate_bps": 3000000,
+          "packet_size_bytes": 1024,
+          "src": "h1"
+        }
+      ],
+      "phase_id": "congested",
+      "start_s": 40,
+      "total_offered_rate_bps": 13450000
+    }
+  ],
+  "protocol": "udp",
+  "rate_unit": "bit/s",
+  "reference_bottleneck_bps": 10000000,
+  "schema": "mapleleaf.workload-v1",
+  "seed": 7,
+  "time_origin": "run-start",
+  "time_unit": "second",
+  "trial_duration_s": 60,
+  "workload_id": "diamond-baseline-udp-v1",
+  "workload_version": 1
+}

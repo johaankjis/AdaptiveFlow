@@ -1,0 +1,24 @@
+{
+  "cpu_count": 4,
+  "kernel": "Linux version 6.8.0-45-generic (buildd) SMP PREEMPTIVE_DYNAMIC",
+  "loadavg": "0.31 0.24 0.19 1/987 12345",
+  "meminfo": "MemTotal: 16332060 kB\nMemFree: 12000432 kB",
+  "os_release": "NAME=\"Ubuntu\"\nID=ubuntu\nVERSION_ID=\"24.04\"",
+  "python_version": "3.11.2",
+  "scaling_governors": {
+    "0": "performance",
+    "1": "performance",
+    "2": "performance",
+    "3": "performance"
+  },
+  "schema": "mapleleaf.environment-snapshot-v1",
+  "stage": "after",
+  "tool_versions": {
+    "iperf3": "iperf 3.9+ (cJSON 1.7.17)",
+    "iproute2": "iproute2-5.15.0",
+    "mininet": "2.3.0",
+    "openvswitch": "ovs-vsctl (Open vSwitch) 2.17.5",
+    "os-ken": "4.2.0"
+  },
+  "unreadable_fields": {}
+}

@@ -1,0 +1,18 @@
+{
+  "end": {
+    "sum_sent": {
+      "bytes": 5468400,
+      "packets": 3906,
+      "seconds": 20.0
+    }
+  },
+  "start": {
+    "test_start": {
+      "protocol": "UDP"
+    },
+    "timestamp": {
+      "timesecs": 1796000010
+    },
+    "version": "iperf 3.16"
+  }
+}
