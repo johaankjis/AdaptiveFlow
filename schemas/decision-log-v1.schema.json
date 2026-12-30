@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "schemas/decision-log-v1.schema.json",
+  "title": "MapleLeaf reactive routing decision log record (v1)",
+  "description": "One JSONL record per reactive routing decision, written by the reactive controller. Validated offline by mapleleaf.decision_log.validate_decision_record.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "policy_id",
+    "timestamp_s",
+    "monotonic_s",
+    "action",
+    "route",
+    "previous_route",
+    "trigger_link_id",
+    "trigger_utilization",
+    "high_threshold",
+    "low_threshold",
+    "decision_latency_s",
+    "reason"
+  ],
+  "properties": {
+    "schema": { "const": "mapleleaf.decision-log-v1" },
+    "policy_id": { "type": "string", "minLength": 1 },
+    "timestamp_s": { "type": "number" },
+    "monotonic_s": { "type": "number", "minimum": 0 },
+    "action": { "enum": ["keep-route", "switch-route"] },
+    "route": {
+      "type": "array", "minItems": 2,
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "previous_route": {
+      "type": "array", "minItems": 2,
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "trigger_link_id": { "type": ["string", "null"] },
+    "trigger_utilization": { "type": ["number", "null"], "minimum": 0 },
+    "high_threshold": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
+    "low_threshold": { "type": "number", "minimum": 0, "maximum": 1 },
+    "decision_latency_s": { "type": "number", "minimum": 0 },
+    "reason": { "type": "string", "minLength": 1 }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "action": { "const": "switch-route" } } },
+      "then": {
+        "properties": {
+          "trigger_link_id": { "type": "string", "minLength": 1 },
+          "trigger_utilization": { "type": "number", "minimum": 0 }
+        }
+      }
+    }
+  ]
+}
