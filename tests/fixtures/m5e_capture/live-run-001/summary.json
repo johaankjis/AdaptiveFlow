@@ -1,0 +1,187 @@
+{
+  "baseline_checks": {
+    "congested_bottleneck_confirmed": true,
+    "static_route_retained": false,
+    "teardown_clean": true,
+    "uncongested_delivered": true
+  },
+  "bottleneck_capacity_bps": 10000000,
+  "bottleneck_link_id": "s2-s4",
+  "controller": {
+    "connected_switches": 4,
+    "initial_rules_installed": 14,
+    "mid_trial_rule_changes": 4,
+    "static_route_retained": false,
+    "total_rule_changes": 18
+  },
+  "execution_mode": "live-mininet",
+  "expected_route": [
+    "h1",
+    "s1",
+    "s2",
+    "s4",
+    "h2"
+  ],
+  "experiment_id": "m5e-live-capture-fixture",
+  "measurement_intervals": {
+    "link_poll_interval_s": 2.0,
+    "probe_interval_s": 0.5
+  },
+  "phases": {
+    "congested": {
+      "aggregate": {
+        "goodput_bps": 11835392.0,
+        "loss_pct": 12.00208075,
+        "offered_rate_bps": 13450000
+      },
+      "flows": [
+        {
+          "flow_id": "f1",
+          "jitter_ms": 0.42,
+          "loss_pct": 12.003641,
+          "measured_goodput_bps": 3167846.4,
+          "offered_rate_bps": 3600000
+        },
+        {
+          "flow_id": "f2",
+          "jitter_ms": 0.42,
+          "loss_pct": 12.000443,
+          "measured_goodput_bps": 3255910.4,
+          "offered_rate_bps": 3700000
+        },
+        {
+          "flow_id": "f3",
+          "jitter_ms": 0.42,
+          "loss_pct": 12.002601,
+          "measured_goodput_bps": 2771763.2,
+          "offered_rate_bps": 3150000
+        },
+        {
+          "flow_id": "f4",
+          "jitter_ms": 0.42,
+          "loss_pct": 12.001638,
+          "measured_goodput_bps": 2639872.0,
+          "offered_rate_bps": 3000000
+        }
+      ],
+      "links": {
+        "s1-s3": {
+          "capacity_bps": 100000000,
+          "peak_utilization_ratio": 0.06,
+          "rx_bytes": 12500000,
+          "rx_dropped": 0,
+          "throughput_bps": 5000000,
+          "tx_bytes": 12500000,
+          "tx_dropped": 0,
+          "utilization_ratio": 0.05
+        },
+        "s2-s4": {
+          "capacity_bps": 10000000,
+          "peak_utilization_ratio": 0.94,
+          "rx_bytes": 23000000,
+          "rx_dropped": 0,
+          "throughput_bps": 9200000,
+          "tx_bytes": 23000000,
+          "tx_dropped": 0,
+          "utilization_ratio": 0.92
+        }
+      },
+      "probe_rtt": {
+        "loss_pct": 0.0,
+        "received": 40,
+        "rtt_avg_ms": 2.295,
+        "rtt_max_ms": 2.6,
+        "rtt_min_ms": 2.0,
+        "rtt_p95_ms": 2.6,
+        "transmitted": 40
+      }
+    },
+    "uncongested": {
+      "aggregate": {
+        "goodput_bps": 6318080.0,
+        "loss_pct": 0.50302075,
+        "offered_rate_bps": 6350000
+      },
+      "flows": [
+        {
+          "flow_id": "f1",
+          "jitter_ms": 0.25,
+          "loss_pct": 0.502114,
+          "measured_goodput_bps": 1542144.0,
+          "offered_rate_bps": 1550000
+        },
+        {
+          "flow_id": "f2",
+          "jitter_ms": 0.25,
+          "loss_pct": 0.497367,
+          "measured_goodput_bps": 1393049.6,
+          "offered_rate_bps": 1400000
+        },
+        {
+          "flow_id": "f3",
+          "jitter_ms": 0.25,
+          "loss_pct": 0.512033,
+          "measured_goodput_bps": 1591705.6,
+          "offered_rate_bps": 1600000
+        },
+        {
+          "flow_id": "f4",
+          "jitter_ms": 0.25,
+          "loss_pct": 0.500569,
+          "measured_goodput_bps": 1791180.8,
+          "offered_rate_bps": 1800000
+        }
+      ],
+      "links": {
+        "s1-s3": {
+          "capacity_bps": 100000000,
+          "peak_utilization_ratio": 0.04,
+          "rx_bytes": 7500000,
+          "rx_dropped": 0,
+          "throughput_bps": 3000000,
+          "tx_bytes": 7500000,
+          "tx_dropped": 0,
+          "utilization_ratio": 0.03
+        },
+        "s2-s4": {
+          "capacity_bps": 10000000,
+          "peak_utilization_ratio": 0.47,
+          "rx_bytes": 11250000,
+          "rx_dropped": 0,
+          "throughput_bps": 4500000,
+          "tx_bytes": 11250000,
+          "tx_dropped": 0,
+          "utilization_ratio": 0.45
+        }
+      },
+      "probe_rtt": {
+        "loss_pct": 0.0,
+        "received": 40,
+        "rtt_avg_ms": 1.0,
+        "rtt_max_ms": 1.0,
+        "rtt_min_ms": 1.0,
+        "rtt_p95_ms": 1.0,
+        "transmitted": 40
+      }
+    }
+  },
+  "policy_execution": {
+    "configured_policy": "reactive-congestion-v1",
+    "decision_record_count": 27,
+    "execution_verified": true,
+    "route_change_count": 2
+  },
+  "policy_id": "reactive-congestion-v1",
+  "policy_version": 1,
+  "run_id": "live-run-001",
+  "schema": "mapleleaf.summary-v1",
+  "seed": 7,
+  "teardown": {
+    "clean": true,
+    "leftover_bridges": [],
+    "leftover_interfaces": []
+  },
+  "topology_id": "diamond-v1",
+  "trial_index": 1,
+  "workload_id": "diamond-baseline-udp-v1"
+}

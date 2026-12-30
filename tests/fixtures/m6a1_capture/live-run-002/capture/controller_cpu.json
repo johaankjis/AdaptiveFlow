@@ -1,0 +1,11 @@
+{
+  "clock_ticks_per_s": 100,
+  "monotonic_end_s": 5060.0,
+  "monotonic_start_s": 5000.0,
+  "pid": 4242,
+  "schema": "mapleleaf.controller-cpu-v1",
+  "stime_ticks_end": 1600,
+  "stime_ticks_start": 1200,
+  "utime_ticks_end": 3800,
+  "utime_ticks_start": 3000
+}

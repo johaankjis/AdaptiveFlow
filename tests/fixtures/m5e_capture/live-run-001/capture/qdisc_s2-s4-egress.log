@@ -1,0 +1,248 @@
+# mono 5000.000000
+qdisc htb 8001: root refcnt 2 r2q 10 default 30 direct_packets_stat 0 direct_qlen 4294
+ Sent 1000000 bytes 1000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+qdisc netem 8002: parent 8001:30 limit 1000 delay 10.0ms
+ Sent 1000000 bytes 1000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+class htb 8001:30 root leaf 8002: prio 0 rate 10Mbit ceil 10Mbit burst 1600b cburst 1600b
+# mono 5002.000000
+qdisc htb 8001: root refcnt 2 r2q 10 default 30 direct_packets_stat 0 direct_qlen 4294
+ Sent 2000000 bytes 2000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+qdisc netem 8002: parent 8001:30 limit 1000 delay 10.0ms
+ Sent 2000000 bytes 2000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+class htb 8001:30 root leaf 8002: prio 0 rate 10Mbit ceil 10Mbit burst 1600b cburst 1600b
+# mono 5004.000000
+qdisc htb 8001: root refcnt 2 r2q 10 default 30 direct_packets_stat 0 direct_qlen 4294
+ Sent 3000000 bytes 3000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+qdisc netem 8002: parent 8001:30 limit 1000 delay 10.0ms
+ Sent 3000000 bytes 3000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+class htb 8001:30 root leaf 8002: prio 0 rate 10Mbit ceil 10Mbit burst 1600b cburst 1600b
+# mono 5006.000000
+qdisc htb 8001: root refcnt 2 r2q 10 default 30 direct_packets_stat 0 direct_qlen 4294
+ Sent 4000000 bytes 4000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+qdisc netem 8002: parent 8001:30 limit 1000 delay 10.0ms
+ Sent 4000000 bytes 4000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+class htb 8001:30 root leaf 8002: prio 0 rate 10Mbit ceil 10Mbit burst 1600b cburst 1600b
+# mono 5008.000000
+qdisc htb 8001: root refcnt 2 r2q 10 default 30 direct_packets_stat 0 direct_qlen 4294
+ Sent 5000000 bytes 5000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+qdisc netem 8002: parent 8001:30 limit 1000 delay 10.0ms
+ Sent 5000000 bytes 5000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+class htb 8001:30 root leaf 8002: prio 0 rate 10Mbit ceil 10Mbit burst 1600b cburst 1600b
+# mono 5010.000000
+qdisc htb 8001: root refcnt 2 r2q 10 default 30 direct_packets_stat 0 direct_qlen 4294
+ Sent 6000000 bytes 6000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+qdisc netem 8002: parent 8001:30 limit 1000 delay 10.0ms
+ Sent 6000000 bytes 6000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 2048b 2p requeues 0
+class htb 8001:30 root leaf 8002: prio 0 rate 10Mbit ceil 10Mbit burst 1600b cburst 1600b
+# mono 5012.000000
+qdisc htb 8001: root refcnt 2 r2q 10 default 30 direct_packets_stat 0 direct_qlen 4294
+ Sent 7000000 bytes 7000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+qdisc netem 8002: parent 8001:30 limit 1000 delay 10.0ms
+ Sent 7000000 bytes 7000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 2048b 2p requeues 0
+class htb 8001:30 root leaf 8002: prio 0 rate 10Mbit ceil 10Mbit burst 1600b cburst 1600b
+# mono 5014.000000
+qdisc htb 8001: root refcnt 2 r2q 10 default 30 direct_packets_stat 0 direct_qlen 4294
+ Sent 8000000 bytes 8000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+qdisc netem 8002: parent 8001:30 limit 1000 delay 10.0ms
+ Sent 8000000 bytes 8000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 2048b 2p requeues 0
+class htb 8001:30 root leaf 8002: prio 0 rate 10Mbit ceil 10Mbit burst 1600b cburst 1600b
+# mono 5016.000000
+qdisc htb 8001: root refcnt 2 r2q 10 default 30 direct_packets_stat 0 direct_qlen 4294
+ Sent 9000000 bytes 9000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+qdisc netem 8002: parent 8001:30 limit 1000 delay 10.0ms
+ Sent 9000000 bytes 9000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 2048b 2p requeues 0
+class htb 8001:30 root leaf 8002: prio 0 rate 10Mbit ceil 10Mbit burst 1600b cburst 1600b
+# mono 5018.000000
+qdisc htb 8001: root refcnt 2 r2q 10 default 30 direct_packets_stat 0 direct_qlen 4294
+ Sent 10000000 bytes 10000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+qdisc netem 8002: parent 8001:30 limit 1000 delay 10.0ms
+ Sent 10000000 bytes 10000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 2048b 2p requeues 0
+class htb 8001:30 root leaf 8002: prio 0 rate 10Mbit ceil 10Mbit burst 1600b cburst 1600b
+# mono 5020.000000
+qdisc htb 8001: root refcnt 2 r2q 10 default 30 direct_packets_stat 0 direct_qlen 4294
+ Sent 11000000 bytes 11000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+qdisc netem 8002: parent 8001:30 limit 1000 delay 10.0ms
+ Sent 11000000 bytes 11000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 2048b 2p requeues 0
+class htb 8001:30 root leaf 8002: prio 0 rate 10Mbit ceil 10Mbit burst 1600b cburst 1600b
+# mono 5022.000000
+qdisc htb 8001: root refcnt 2 r2q 10 default 30 direct_packets_stat 0 direct_qlen 4294
+ Sent 12000000 bytes 12000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+qdisc netem 8002: parent 8001:30 limit 1000 delay 10.0ms
+ Sent 12000000 bytes 12000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 2048b 2p requeues 0
+class htb 8001:30 root leaf 8002: prio 0 rate 10Mbit ceil 10Mbit burst 1600b cburst 1600b
+# mono 5024.000000
+qdisc htb 8001: root refcnt 2 r2q 10 default 30 direct_packets_stat 0 direct_qlen 4294
+ Sent 13000000 bytes 13000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+qdisc netem 8002: parent 8001:30 limit 1000 delay 10.0ms
+ Sent 13000000 bytes 13000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 2048b 2p requeues 0
+class htb 8001:30 root leaf 8002: prio 0 rate 10Mbit ceil 10Mbit burst 1600b cburst 1600b
+# mono 5026.000000
+qdisc htb 8001: root refcnt 2 r2q 10 default 30 direct_packets_stat 0 direct_qlen 4294
+ Sent 14000000 bytes 14000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+qdisc netem 8002: parent 8001:30 limit 1000 delay 10.0ms
+ Sent 14000000 bytes 14000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 2048b 2p requeues 0
+class htb 8001:30 root leaf 8002: prio 0 rate 10Mbit ceil 10Mbit burst 1600b cburst 1600b
+# mono 5028.000000
+qdisc htb 8001: root refcnt 2 r2q 10 default 30 direct_packets_stat 0 direct_qlen 4294
+ Sent 15000000 bytes 15000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+qdisc netem 8002: parent 8001:30 limit 1000 delay 10.0ms
+ Sent 15000000 bytes 15000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 2048b 2p requeues 0
+class htb 8001:30 root leaf 8002: prio 0 rate 10Mbit ceil 10Mbit burst 1600b cburst 1600b
+# mono 5030.000000
+qdisc htb 8001: root refcnt 2 r2q 10 default 30 direct_packets_stat 0 direct_qlen 4294
+ Sent 16000000 bytes 16000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+qdisc netem 8002: parent 8001:30 limit 1000 delay 10.0ms
+ Sent 16000000 bytes 16000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 2048b 2p requeues 0
+class htb 8001:30 root leaf 8002: prio 0 rate 10Mbit ceil 10Mbit burst 1600b cburst 1600b
+# mono 5032.000000
+qdisc htb 8001: root refcnt 2 r2q 10 default 30 direct_packets_stat 0 direct_qlen 4294
+ Sent 17000000 bytes 17000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+qdisc netem 8002: parent 8001:30 limit 1000 delay 10.0ms
+ Sent 17000000 bytes 17000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 2048b 2p requeues 0
+class htb 8001:30 root leaf 8002: prio 0 rate 10Mbit ceil 10Mbit burst 1600b cburst 1600b
+# mono 5034.000000
+qdisc htb 8001: root refcnt 2 r2q 10 default 30 direct_packets_stat 0 direct_qlen 4294
+ Sent 18000000 bytes 18000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+qdisc netem 8002: parent 8001:30 limit 1000 delay 10.0ms
+ Sent 18000000 bytes 18000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 2048b 2p requeues 0
+class htb 8001:30 root leaf 8002: prio 0 rate 10Mbit ceil 10Mbit burst 1600b cburst 1600b
+# mono 5036.000000
+qdisc htb 8001: root refcnt 2 r2q 10 default 30 direct_packets_stat 0 direct_qlen 4294
+ Sent 19000000 bytes 19000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+qdisc netem 8002: parent 8001:30 limit 1000 delay 10.0ms
+ Sent 19000000 bytes 19000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 2048b 2p requeues 0
+class htb 8001:30 root leaf 8002: prio 0 rate 10Mbit ceil 10Mbit burst 1600b cburst 1600b
+# mono 5038.000000
+qdisc htb 8001: root refcnt 2 r2q 10 default 30 direct_packets_stat 0 direct_qlen 4294
+ Sent 20000000 bytes 20000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+qdisc netem 8002: parent 8001:30 limit 1000 delay 10.0ms
+ Sent 20000000 bytes 20000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 2048b 2p requeues 0
+class htb 8001:30 root leaf 8002: prio 0 rate 10Mbit ceil 10Mbit burst 1600b cburst 1600b
+# mono 5040.000000
+qdisc htb 8001: root refcnt 2 r2q 10 default 30 direct_packets_stat 0 direct_qlen 4294
+ Sent 21000000 bytes 21000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+qdisc netem 8002: parent 8001:30 limit 1000 delay 10.0ms
+ Sent 21000000 bytes 21000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 1024b 1p requeues 0
+class htb 8001:30 root leaf 8002: prio 0 rate 10Mbit ceil 10Mbit burst 1600b cburst 1600b
+# mono 5042.000000
+qdisc htb 8001: root refcnt 2 r2q 10 default 30 direct_packets_stat 0 direct_qlen 4294
+ Sent 22000000 bytes 22000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+qdisc netem 8002: parent 8001:30 limit 1000 delay 10.0ms
+ Sent 22000000 bytes 22000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 2048b 2p requeues 0
+class htb 8001:30 root leaf 8002: prio 0 rate 10Mbit ceil 10Mbit burst 1600b cburst 1600b
+# mono 5044.000000
+qdisc htb 8001: root refcnt 2 r2q 10 default 30 direct_packets_stat 0 direct_qlen 4294
+ Sent 23000000 bytes 23000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+qdisc netem 8002: parent 8001:30 limit 1000 delay 10.0ms
+ Sent 23000000 bytes 23000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 3072b 3p requeues 0
+class htb 8001:30 root leaf 8002: prio 0 rate 10Mbit ceil 10Mbit burst 1600b cburst 1600b
+# mono 5046.000000
+qdisc htb 8001: root refcnt 2 r2q 10 default 30 direct_packets_stat 0 direct_qlen 4294
+ Sent 24000000 bytes 24000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+qdisc netem 8002: parent 8001:30 limit 1000 delay 10.0ms
+ Sent 24000000 bytes 24000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 4096b 4p requeues 0
+class htb 8001:30 root leaf 8002: prio 0 rate 10Mbit ceil 10Mbit burst 1600b cburst 1600b
+# mono 5048.000000
+qdisc htb 8001: root refcnt 2 r2q 10 default 30 direct_packets_stat 0 direct_qlen 4294
+ Sent 25000000 bytes 25000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+qdisc netem 8002: parent 8001:30 limit 1000 delay 10.0ms
+ Sent 25000000 bytes 25000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 5120b 5p requeues 0
+class htb 8001:30 root leaf 8002: prio 0 rate 10Mbit ceil 10Mbit burst 1600b cburst 1600b
+# mono 5050.000000
+qdisc htb 8001: root refcnt 2 r2q 10 default 30 direct_packets_stat 0 direct_qlen 4294
+ Sent 26000000 bytes 26000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+qdisc netem 8002: parent 8001:30 limit 1000 delay 10.0ms
+ Sent 26000000 bytes 26000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 6144b 6p requeues 0
+class htb 8001:30 root leaf 8002: prio 0 rate 10Mbit ceil 10Mbit burst 1600b cburst 1600b
+# mono 5052.000000
+qdisc htb 8001: root refcnt 2 r2q 10 default 30 direct_packets_stat 0 direct_qlen 4294
+ Sent 27000000 bytes 27000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+qdisc netem 8002: parent 8001:30 limit 1000 delay 10.0ms
+ Sent 27000000 bytes 27000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 7168b 7p requeues 0
+class htb 8001:30 root leaf 8002: prio 0 rate 10Mbit ceil 10Mbit burst 1600b cburst 1600b
+# mono 5054.000000
+qdisc htb 8001: root refcnt 2 r2q 10 default 30 direct_packets_stat 0 direct_qlen 4294
+ Sent 28000000 bytes 28000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+qdisc netem 8002: parent 8001:30 limit 1000 delay 10.0ms
+ Sent 28000000 bytes 28000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 8192b 8p requeues 0
+class htb 8001:30 root leaf 8002: prio 0 rate 10Mbit ceil 10Mbit burst 1600b cburst 1600b
+# mono 5056.000000
+qdisc htb 8001: root refcnt 2 r2q 10 default 30 direct_packets_stat 0 direct_qlen 4294
+ Sent 29000000 bytes 29000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+qdisc netem 8002: parent 8001:30 limit 1000 delay 10.0ms
+ Sent 29000000 bytes 29000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 9216b 9p requeues 0
+class htb 8001:30 root leaf 8002: prio 0 rate 10Mbit ceil 10Mbit burst 1600b cburst 1600b
+# mono 5058.000000
+qdisc htb 8001: root refcnt 2 r2q 10 default 30 direct_packets_stat 0 direct_qlen 4294
+ Sent 30000000 bytes 30000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+qdisc netem 8002: parent 8001:30 limit 1000 delay 10.0ms
+ Sent 30000000 bytes 30000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 10240b 10p requeues 0
+class htb 8001:30 root leaf 8002: prio 0 rate 10Mbit ceil 10Mbit burst 1600b cburst 1600b
+# mono 5060.000000
+qdisc htb 8001: root refcnt 2 r2q 10 default 30 direct_packets_stat 0 direct_qlen 4294
+ Sent 31000000 bytes 31000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+qdisc netem 8002: parent 8001:30 limit 1000 delay 10.0ms
+ Sent 31000000 bytes 31000 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 11264b 11p requeues 0
+class htb 8001:30 root leaf 8002: prio 0 rate 10Mbit ceil 10Mbit burst 1600b cburst 1600b

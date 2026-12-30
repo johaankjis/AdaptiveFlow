@@ -1,0 +1,5 @@
+{
+  "capture_kind": "synthetic",
+  "description": "Synthetic live-format fixture built deterministically by tests/test_m5e_measurement.py::build_live_run. This directory is not a live-mininet run; every metric derived from it stays synthetic.",
+  "schema": "mapleleaf.fixture-marker-v1"
+}

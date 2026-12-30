@@ -1,0 +1,8 @@
+{
+  "qdisc_sample_interval_s": 2.0,
+  "queue_ids": [
+    "s2-s4-egress",
+    "s3-s4-egress"
+  ],
+  "schema": "mapleleaf.capture-plan-v1"
+}
