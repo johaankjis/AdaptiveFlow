@@ -1,0 +1,240 @@
+{
+  "fluid_outage_curve": [
+    {
+      "congested_loss_pct": 6.930607139666378,
+      "outage_s": 0.0
+    },
+    {
+      "congested_loss_pct": 6.936894283416928,
+      "outage_s": 0.0001
+    },
+    {
+      "congested_loss_pct": 6.949468570918049,
+      "outage_s": 0.0003
+    },
+    {
+      "congested_loss_pct": 6.9934785771719525,
+      "outage_s": 0.001
+    },
+    {
+      "congested_loss_pct": 7.1192214521831225,
+      "outage_s": 0.003
+    },
+    {
+      "congested_loss_pct": 7.5593215147222175,
+      "outage_s": 0.01
+    },
+    {
+      "congested_loss_pct": 8.816750264833884,
+      "outage_s": 0.03
+    },
+    {
+      "congested_loss_pct": 16.722645531007895,
+      "outage_s": 0.1
+    },
+    {
+      "congested_loss_pct": 27.643463389107993,
+      "outage_s": 0.3
+    }
+  ],
+  "outage_bound": {
+    "0.005": {
+      "curve": [
+        {
+          "congested_loss_pct": 0.0,
+          "outage_s": 0.0
+        },
+        {
+          "congested_loss_pct": 0.007499999999999176,
+          "outage_s": 0.0001
+        },
+        {
+          "congested_loss_pct": 0.02250000000000168,
+          "outage_s": 0.0003
+        },
+        {
+          "congested_loss_pct": 0.07500000000000004,
+          "outage_s": 0.001
+        },
+        {
+          "congested_loss_pct": 0.2250000000000002,
+          "outage_s": 0.003
+        },
+        {
+          "congested_loss_pct": 0.7500000000000008,
+          "outage_s": 0.01
+        },
+        {
+          "congested_loss_pct": 2.2500000000000013,
+          "outage_s": 0.03
+        },
+        {
+          "congested_loss_pct": 7.499999999999998,
+          "outage_s": 0.1
+        },
+        {
+          "congested_loss_pct": 19.5,
+          "outage_s": 0.3
+        }
+      ],
+      "kind": "inference-from-evaluation-data",
+      "largest_consistent_grid_outage_s": 0.0,
+      "model": "queue",
+      "recorded_loss_pct": 0.0,
+      "resolution_pct": 0.005,
+      "smallest_inconsistent_grid_outage_s": 0.0001
+    },
+    "0.5": {
+      "curve": [
+        {
+          "congested_loss_pct": 0.0,
+          "outage_s": 0.0
+        },
+        {
+          "congested_loss_pct": 0.007499999999999176,
+          "outage_s": 0.0001
+        },
+        {
+          "congested_loss_pct": 0.02250000000000168,
+          "outage_s": 0.0003
+        },
+        {
+          "congested_loss_pct": 0.07500000000000004,
+          "outage_s": 0.001
+        },
+        {
+          "congested_loss_pct": 0.2250000000000002,
+          "outage_s": 0.003
+        },
+        {
+          "congested_loss_pct": 0.7500000000000008,
+          "outage_s": 0.01
+        },
+        {
+          "congested_loss_pct": 2.2500000000000013,
+          "outage_s": 0.03
+        },
+        {
+          "congested_loss_pct": 7.499999999999998,
+          "outage_s": 0.1
+        },
+        {
+          "congested_loss_pct": 19.5,
+          "outage_s": 0.3
+        }
+      ],
+      "kind": "inference-from-evaluation-data",
+      "largest_consistent_grid_outage_s": 0.003,
+      "model": "queue",
+      "recorded_loss_pct": 0.0,
+      "resolution_pct": 0.5,
+      "smallest_inconsistent_grid_outage_s": 0.01
+    }
+  },
+  "validation_against_reported": {
+    "fitted_parameters": [],
+    "inputs": "demand reconstructed from the workload plan (seed 42) x frame factor 1.0410; recorded values as reported by the operator",
+    "kind": "simulated-versus-recorded-summary",
+    "outage_selection": "zero outage motivated by operator-reported reactive loss",
+    "rows": [
+      {
+        "loss_error_pp": 2.9530356983318704,
+        "model": "fluid",
+        "policy": "conventional",
+        "recorded_congested_loss_pct": 31.7,
+        "recorded_route_changes": 0,
+        "set": "calibration",
+        "simulated_congested_loss_pct": 34.65303569833187,
+        "simulated_route_changes": 0,
+        "switch_outage_s": 0.0
+      },
+      {
+        "loss_error_pp": 2.9530356983318704,
+        "model": "fluid",
+        "policy": "conventional",
+        "recorded_congested_loss_pct": 31.7,
+        "recorded_route_changes": 0,
+        "set": "calibration",
+        "simulated_congested_loss_pct": 34.65303569833187,
+        "simulated_route_changes": 0,
+        "switch_outage_s": 0.1
+      },
+      {
+        "loss_error_pp": 0.16664114050874446,
+        "model": "queue",
+        "policy": "conventional",
+        "recorded_congested_loss_pct": 31.7,
+        "recorded_route_changes": 0,
+        "set": "calibration",
+        "simulated_congested_loss_pct": 31.866641140508744,
+        "simulated_route_changes": 0,
+        "switch_outage_s": 0.0
+      },
+      {
+        "loss_error_pp": 0.16664114050874446,
+        "model": "queue",
+        "policy": "conventional",
+        "recorded_congested_loss_pct": 31.7,
+        "recorded_route_changes": 0,
+        "set": "calibration",
+        "simulated_congested_loss_pct": 31.866641140508744,
+        "simulated_route_changes": 0,
+        "switch_outage_s": 0.1
+      },
+      {
+        "loss_error_pp": 6.930607139666378,
+        "model": "fluid",
+        "policy": "reactive",
+        "recorded_congested_loss_pct": 0.0,
+        "recorded_route_changes": 15,
+        "set": "evaluation",
+        "simulated_congested_loss_pct": 6.930607139666378,
+        "simulated_route_changes": 16,
+        "switch_outage_s": 0.0
+      },
+      {
+        "loss_error_pp": 16.722645531007895,
+        "model": "fluid",
+        "policy": "reactive",
+        "recorded_congested_loss_pct": 0.0,
+        "recorded_route_changes": 15,
+        "set": "evaluation",
+        "simulated_congested_loss_pct": 16.722645531007895,
+        "simulated_route_changes": 13,
+        "switch_outage_s": 0.1
+      },
+      {
+        "loss_error_pp": 0.0,
+        "model": "queue",
+        "policy": "reactive",
+        "recorded_congested_loss_pct": 0.0,
+        "recorded_route_changes": 15,
+        "set": "evaluation",
+        "simulated_congested_loss_pct": 0.0,
+        "simulated_route_changes": 16,
+        "switch_outage_s": 0.0
+      },
+      {
+        "loss_error_pp": 7.499999999999998,
+        "model": "queue",
+        "policy": "reactive",
+        "recorded_congested_loss_pct": 0.0,
+        "recorded_route_changes": 15,
+        "set": "evaluation",
+        "simulated_congested_loss_pct": 7.499999999999998,
+        "simulated_route_changes": 16,
+        "switch_outage_s": 0.1
+      }
+    ],
+    "stranded_backlog_sensitivity": [
+      {
+        "simulated_congested_loss_pct": 6.930607139666375,
+        "switch_outage_s": 0.0
+      },
+      {
+        "simulated_congested_loss_pct": 10.930607139666373,
+        "switch_outage_s": 0.1
+      }
+    ]
+  }
+}
